@@ -11,7 +11,7 @@ from .tools import ToolLimits
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from .checkpoint import Pending
+    from .checkpoint import Pending, WriteReceipt
     from .model import ToolCall
     from .tools import CallCheck
 
@@ -44,6 +44,11 @@ class AgentResult:
     waiting: tuple[Pending, ...] = field(default=(), repr=False)
     input_tokens: int | None = None
     output_tokens: int | None = None
+
+    task_id: str = ""
+    calls: int = 0
+    elapsed: float = 0.0
+    writes: tuple[WriteReceipt, ...] = field(default=(), repr=False)
 
     def cost(self, input_rate: float, output_rate: float) -> float | None:
         """Prices per reported token. No guess when either counter is missing."""

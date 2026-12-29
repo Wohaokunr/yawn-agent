@@ -1,0 +1,258 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    AgentSession,
+    Budget,
+    Checkpoint,
+    ModelError,
+    Reply,
+    ToolCall,
+    ToolOutput,
+    Wait,
+    tool,
+)
+
+
+def write(identifier="save"):
+    return Reply(tool_calls=(ToolCall(identifier, "save", "{}"),), tokens=2)
+
+
+class Offline:
+    def __init__(self, *replies):
+        self.replies = iter(replies)
+        self.requests = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        result = next(self.replies)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+class Recovery(unittest.IsolatedAsyncioTestCase):
+    async def test_continue_original_task_or_intentionally_repeat(self):
+        writes = []
+
+        def save():
+            writes.append(1)
+            return "receipt"
+
+        model = Offline(
+            write("1"),
+            ModelError("offline"),
+            write("3"),
+            Reply("ok"),
+            write("1"),
+            Reply("again"),
+        )
+        agent = Agent(model, (tool(save, writes=True),), Budget(rounds=4, tool_calls=2))
+        session = AgentSession()
+        first = AgentRun(agent, session)
+        with self.assertRaises(ModelError):
+            await first.run("save once")
+        self.assertEqual((writes, session.messages), ([1], []))
+        state = session.checkpoint
+        self.assertIsNotNone(state)
+        self.assertEqual((state.rounds, state.calls, state.tokens), (2, 1, None))
+        self.assertEqual(state.history[-1].text, "receipt")
+        with self.assertRaises(RuntimeError):
+            await AgentRun(agent, session).run("save once")
+        restored = AgentRun(agent, session)
+        answer = await restored.resume()
+        self.assertEqual((answer.text, answer.rounds, answer.calls), ("ok", 4, 2))
+        self.assertEqual((len(writes), len(model.requests)), (1, 4))
+        self.assertEqual(answer.task_id, first.task_id)
+        self.assertNotEqual(restored.run_id, first.run_id)
+        self.assertEqual(answer.writes, state.writes)
+        self.assertIsNone(session.checkpoint)
+        repeated = await AgentRun(agent, session).run("save once")
+        self.assertEqual(
+            (repeated.text, len(writes), len(model.requests)), ("again", 2, 6)
+        )
+        self.assertNotEqual(repeated.task_id, answer.task_id)
+        self.assertNotEqual(repeated.writes[0].id, answer.writes[0].id)
+
+    async def test_projection_failure_is_success_and_inference_only_is_read_only(self):
+        effects = []
+
+        def save():
+            effects.append(1)
+            return "sensitive"
+
+        def project(*args):
+            raise ValueError("projection")
+
+        model = Offline(write(), Reply("saved"))
+        agent = Agent(model, (tool(save, writes=True),), project=project)
+        session = AgentSession()
+        with self.assertRaisesRegex(ValueError, "projection"):
+            await AgentRun(agent, session).run("save")
+        self.assertIsNone(session.uncertain)
+        state = session.checkpoint
+        self.assertEqual((state.writes[0].status, state.calls), ("success", 1))
+        self.assertNotIn("sensitive", state.dumps(lambda _: True))
+        result = await AgentRun(agent, session).resume(inference_only=True)
+        self.assertEqual((result.text, effects), ("saved", [1]))
+        self.assertFalse(model.requests[-1].tools)
+        self.assertEqual(model.requests[-1].messages[-1].call_id, "save")
+
+    async def test_unknown_must_be_resolved_even_after_restore(self):
+        attempts = []
+        for applied in (True, False):
+            attempts.clear()
+
+            def save():
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise ConnectionError
+                return "ok"
+
+            agent = Agent(
+                Offline(write(), write("new"), Reply("ok")), (tool(save, writes=True),)
+            )
+            session = AgentSession()
+            result = await AgentRun(agent, session).run("save")
+            self.assertEqual(result.reason, "unknown")
+            operation = result.writes[0]
+            state = session.checkpoint
+            snapshot = state.dumps(lambda _: True)
+            session = AgentSession(
+                checkpoint=Checkpoint.load(snapshot, lambda *_: True)
+            )
+            session.reconcile(operation.id, outcome="unknown")
+            with self.assertRaises(RuntimeError):
+                await AgentRun(agent, session).resume()
+            self.assertEqual(len(attempts), 1)
+            session.reconcile(
+                operation.id, outcome="success" if applied else "not_executed"
+            )
+            with self.assertRaises(ValueError):
+                session.reconcile(operation.id, outcome="success")
+            result = await AgentRun(agent, session).resume()
+            self.assertEqual((result.text, len(attempts)), ("ok", 1 if applied else 2))
+            self.assertEqual(result.calls, 2)
+
+    async def test_receipt_requires_live_binding_and_permission_before_inference(self):
+        for changed in ("version", "permit", "clear"):
+
+            def save():
+                return "receipt"
+
+            model = Offline(write(), ModelError("offline"))
+            agent = Agent(model, (tool(save, writes=True),))
+            session = AgentSession()
+
+            def run(allowed=True, revision="v1", agent=agent, session=session):
+                return AgentRun(
+                    agent,
+                    session,
+                    scope="owner",
+                    permit=AsyncMock(return_value=allowed),
+                    review=lambda _: Wait("confirm", "approve?", revision),
+                )
+
+            (request,) = (await run().run("save")).waiting
+            with self.assertRaises(ModelError):
+                await run().resume({request.id: True})
+            state = session.checkpoint
+            if changed == "clear":
+                session.clear()
+                with self.assertRaises(ValueError):
+                    await run().resume()
+                with self.assertRaises(ValueError):
+                    await AgentRun(
+                        agent,
+                        AgentSession(checkpoint=state),
+                        scope="owner",
+                        permit=AsyncMock(return_value=True),
+                        review=lambda _: None,
+                    ).resume()
+            else:
+                result = await run(
+                    changed != "permit", "v2" if changed == "version" else "v1"
+                ).resume()
+                self.assertEqual(result.reason, "revoked")
+            self.assertEqual(len(model.requests), 2)
+            self.assertFalse(session.checkpoint)
+
+    async def test_commit_error_and_unserializable_output_do_not_reissue(self):
+        class Unavailable(list):
+            def __setitem__(self, index, value):
+                raise OSError("offline")
+
+        calls = []
+
+        def save():
+            calls.append(1)
+            return object() if len(calls) == 2 else {"ok": True}
+
+        model = Offline(
+            write(), Reply("uncommitted"), Reply("ok"), write(), Reply("verified")
+        )
+        agent = Agent(model, (tool(save, writes=True),))
+        session = AgentSession(Unavailable())
+        with self.assertRaises(OSError):
+            await AgentRun(agent, session).run("start")
+        session.messages = []
+        self.assertEqual((await AgentRun(agent, session).resume()).text, "ok")
+        self.assertNotIn("uncommitted", [m.text for m in model.requests[2].messages])
+        with self.assertRaisesRegex(ValueError, "serialize"):
+            await AgentRun(agent, session).run("again")
+        self.assertIsNone(session.uncertain)
+        self.assertEqual((await AgentRun(agent, session).resume()).text, "verified")
+        self.assertEqual(len(calls), 2)
+
+    async def test_failure_uses_reported_tokens_and_never_refreshes_unknown_usage(self):
+        def save():
+            return "ok"
+
+        for reported in (None, 3):
+            model = Offline(
+                write(), ModelError("offline", tokens=reported), Reply("ok", tokens=1)
+            )
+            agent = Agent(model, (tool(save, writes=True),), Budget(tokens=6, rounds=3))
+            session = AgentSession()
+            with self.assertRaises(ModelError):
+                await AgentRun(agent, session).run("save")
+            answer = await AgentRun(agent, session).resume()
+            if reported:
+                self.assertEqual(
+                    (answer.text, answer.tokens, answer.rounds), ("ok", 6, 3)
+                )
+                self.assertEqual(model.requests[-1].remaining_tokens, 1)
+            else:
+                self.assertEqual(
+                    (answer.reason, len(model.requests)), ("usage_missing", 2)
+                )
+
+    async def test_failed_write_is_retryable_and_external_cancel_is_unknown(self):
+        count = []
+        started = asyncio.Event()
+
+        async def save():
+            count.append(1)
+            if len(count) == 1:
+                return ToolOutput("retry", status="failed", retryable=True)
+            started.set()
+            await asyncio.Event().wait()
+
+        agent = Agent(
+            Offline(write(), write("second"), Reply("verified")),
+            (tool(save, writes=True),),
+        )
+        session = AgentSession()
+        waiting = asyncio.create_task(AgentRun(agent, session).run("save"))
+        await started.wait()
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertEqual(session.checkpoint.calls, 2)
+        (op,) = session.checkpoint.writes
+        session.reconcile(op.id, outcome="success")
+        answer = await AgentRun(agent, session).resume()
+        self.assertEqual((len(count), answer.text), (2, "verified"))

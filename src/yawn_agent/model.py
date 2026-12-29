@@ -85,3 +85,16 @@ class Model(Protocol):
 
 class ModelError(Exception):
     """Classified failure without upstream payloads or secrets."""
+
+    def __init__(
+        self,
+        reason: str = "",
+        *,
+        tokens: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.tokens = tokens
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens

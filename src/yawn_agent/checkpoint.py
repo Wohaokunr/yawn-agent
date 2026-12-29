@@ -46,6 +46,17 @@ class Pending:
         return replace(self, answer=value)
 
 
+@dataclass(frozen=True, slots=True)
+class WriteReceipt:
+    """One dispatch within a task. Never stores the unprojected tool result."""
+
+    call: ToolCall = field(repr=False)
+    step: int
+    key: str = field(repr=False)
+    status: Literal["success", "unknown", "not_executed"]
+    id: str = field(default_factory=lambda: uuid4().hex)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Checkpoint:
     """Only the unexecuted suffix can be resumed. No clients, callbacks or provider state."""
@@ -71,7 +82,32 @@ class Checkpoint:
     shared_id: str
     parent_id: str
     id: str = field(default_factory=lambda: uuid4().hex)
-    writes: tuple[tuple[str, int], ...] = ()
+    writes: tuple[WriteReceipt, ...] = ()
+    task_id: str = field(default_factory=lambda: uuid4().hex)
+    _spent: bool = field(default=False, init=False, compare=False)
+
+    def _consume(self) -> None:
+        if self._spent:
+            raise ValueError("Stale checkpoint")
+        object.__setattr__(self, "_spent", True)
+
+    def resolved(self, outcome: Literal["success", "not_executed"]) -> Checkpoint:
+        last = self.writes[-1]
+        if last.status != "unknown" or outcome not in ("success", "not_executed"):
+            raise ValueError("Expected a verified outcome")
+        success = outcome == "success"
+        writes = (*self.writes[:-1], replace(last, status=outcome))
+        text = "Verified completed." if success else "Verified not executed."
+        history = tuple(
+            replace(m, text=text)
+            if index >= self.protected_from
+            and m.role == "tool"
+            and m.call_id == last.call.id
+            else m
+            for index, m in enumerate(self.history)
+        )
+        self._consume()
+        return replace(self, id=uuid4().hex, writes=writes, history=history)
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
         if set(answers) - {p.id for p in self.waiting}:
@@ -82,9 +118,11 @@ class Checkpoint:
 
     def dumps(self, accept: Callable[[Checkpoint], bool]) -> str:
         """Only store a snapshot if its content is safe for the target store."""
-        if accept(self) is not True:
+        if self._spent or accept(self) is not True:
             raise ValueError("Snapshot rejected")
-        return json.dumps(asdict(self), default=sorted, allow_nan=False)
+        data = asdict(self)
+        del data["_spent"]
+        return json.dumps(data, default=sorted, allow_nan=False)
 
     @classmethod
     def load(cls, source: str, claim: Callable[[str, str], bool]) -> Checkpoint:
@@ -93,7 +131,12 @@ class Checkpoint:
         opts = data["budget"]
         opts["batch"] = ToolLimits(**opts["batch"])
         data["budget"] = Budget(**opts)
-        data["writes"] = tuple((key, step) for key, step in data["writes"])
+        if "task_id" not in data:
+            raise ValueError("Resolve legacy checkpoints before upgrading")
+        data["writes"] = tuple(
+            WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
+            for item in data["writes"]
+        )
         for key in ("groups", "allowed", "seen"):
             if data[key] is not None:
                 data[key] = frozenset(data[key])

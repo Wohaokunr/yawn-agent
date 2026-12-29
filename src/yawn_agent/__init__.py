@@ -3,7 +3,7 @@
 from .agent import Agent, AgentRun, AgentSession
 from .batch import RunPlan
 from .budget import SharedBudget
-from .checkpoint import Checkpoint, Pending, Wait
+from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
 from .context import (
     ContextOverflow,
     ContextWindow,
@@ -80,6 +80,7 @@ __all__ = [
     "WorkerPool",
     "WriteInProgress",
     "WriteLedger",
+    "WriteReceipt",
     "anchored_window",
     "call_key",
     "clip_message",

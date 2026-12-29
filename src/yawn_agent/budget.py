@@ -8,7 +8,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .engine import Budget
-from .model import Reply
+from .model import ModelError, Reply
 
 
 class Exhausted(Exception):
@@ -64,5 +64,5 @@ class SharedBudget:
             raise Exhausted
         self.rounds += 1
 
-    def settle(self, message: Reply | None) -> None:
+    def settle(self, message: Reply | ModelError | None) -> None:
         self.tokens = accumulate(self.tokens, message.tokens if message else None)

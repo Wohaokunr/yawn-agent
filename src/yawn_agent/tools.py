@@ -73,6 +73,10 @@ def _parameter(annotation: Any) -> dict[str, Any]:
     raise TypeError("Use an explicit ToolSpec for unsupported annotations")
 
 
+class OutputError(ValueError):
+    """The function returned successfully but its result was not serializable."""
+
+
 def tool(
     function: Callable[..., Any],
     *,
@@ -115,7 +119,10 @@ def tool(
             result = await result
         if isinstance(result, (str, ToolOutput)):
             return result
-        return json.dumps(result, ensure_ascii=False, allow_nan=False)
+        try:
+            return json.dumps(result, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise OutputError("Unable to serialize tool output") from exc
 
     return Tool(
         spec,
