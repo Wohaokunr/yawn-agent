@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .tools import ToolLimits, accept_calls
+from .tools import InvalidToolCall, ToolLimits, accept_calls
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -18,49 +18,85 @@ class AgentRound:
     index: int
     final: bool
     stopped_early: bool
+    remaining_tokens: int | None = None
+    remaining_calls: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AgentResult:
-    text: str = ""
+    text: str = field(default="", repr=False)
     exhausted: bool = False
     reason: str = "stop"
+    rounds: int = 0
+    tokens: int | None = None
 
 
 @dataclass(slots=True)
 class AgentEngine:
-    """一次请求一个实例，工具按回合串行执行。工具发现可以调整剩余轮数。"""
+    """One loop per request. Hosts may extend the round limit during discovery."""
 
     round_limit: int
     complete: Callable[[AgentRound], Awaitable[Reply | None]]
     execute: Callable[[Reply, AgentRound], Awaitable[bool]]
     stop_tools: Callable[[], bool] | None = None
     regenerate: Callable[[str], bool] | None = None
-
-    limits: ToolLimits = ToolLimits()
+    limits: ToolLimits = field(default_factory=ToolLimits)
+    token_limit: int | None = None
+    call_limit: int | None = None
 
     async def run(self) -> AgentResult:
         index = 0
+        tokens: int | None = 0
+        remaining = self.token_limit
         seen: set[str] = set()
+
+        def end(reason: str, text: str = "") -> AgentResult:
+            return AgentResult(text, reason == "budget", reason, index, tokens)
+
         while index < self.round_limit:
             stopped = index > 0 and self.stop_tools is not None and self.stop_tools()
-            step = AgentRound(index, stopped or index + 1 == self.round_limit, stopped)
+            step = AgentRound(
+                index,
+                stopped or index + 1 == self.round_limit,
+                stopped,
+                remaining,
+                self.call_limit - len(seen) if self.call_limit is not None else None,
+            )
             message = await self.complete(step)
-            if message is None:
-                return AgentResult(reason="unavailable")
-            if message.finish not in {"stop", "tool_calls", "function_call"}:
-                return AgentResult(reason=message.finish)
-            if not message.tool_calls and message.finish != "stop":
-                return AgentResult(reason="invalid_calls")
             index += 1
+            if message is None:
+                tokens = None
+                return end("unavailable")
+            usage = message.tokens
+            if type(usage) is not int or usage < 0:
+                tokens = None
+            elif tokens is not None:
+                tokens += usage
+            if message.finish not in {"stop", "tool_calls", "function_call"}:
+                return end(message.finish)
+            if self.token_limit is not None:
+                if tokens is None:
+                    return end("usage_missing")
+                remaining = self.token_limit - tokens
+                if remaining < 0 or (remaining == 0 and message.tool_calls):
+                    return end("budget")
             if message.tool_calls:
                 if not accept_calls(message.tool_calls, seen, self.limits):
-                    return AgentResult(reason="invalid_calls")
-                if not await self.execute(message, step):
-                    return AgentResult(reason="stopped")
+                    return end("invalid_calls")
+                if self.call_limit is not None and len(seen) > self.call_limit:
+                    return end("budget")
+                try:
+                    if await self.execute(message, step) is not True:
+                        return end("stopped")
+                except InvalidToolCall:
+                    return end("invalid_calls")
                 continue
+            if message.finish != "stop":
+                return end("invalid_calls")
             text = (message.content or "").strip()
             if not step.final and self.regenerate is not None and self.regenerate(text):
+                if remaining == 0:
+                    return end("budget")
                 continue
-            return AgentResult(text)
-        return AgentResult(exhausted=True, reason="budget")
+            return end("stop" if text else "empty", text)
+        return end("budget")

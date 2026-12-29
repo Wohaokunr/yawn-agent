@@ -13,22 +13,25 @@ from .model import (
     ToolSpec,
 )
 from .tools import (
+    InvalidToolCall,
     Tool,
     ToolLimits,
     decode_arguments,
     parse_arguments,
+    parse_batch,
     unique_json_fields,
 )
 
 __all__ = [
     "Agent",
-    "AgentRun",
-    "AgentSession",
     "AgentEngine",
     "AgentResult",
     "AgentRound",
+    "AgentRun",
+    "AgentSession",
     "Budget",
     "Event",
+    "InvalidToolCall",
     "Media",
     "Message",
     "Model",
@@ -41,5 +44,6 @@ __all__ = [
     "ToolSpec",
     "decode_arguments",
     "parse_arguments",
+    "parse_batch",
     "unique_json_fields",
 ]

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from .schema import Check, compile_schema
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -17,12 +20,30 @@ if TYPE_CHECKING:
 class Tool:
     spec: ToolSpec
     execute: Callable[[dict[str, object]], Awaitable[str]]
+    accepts: Check = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "accepts", compile_schema(self.spec.parameters, root=True)
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class ToolLimits:
     calls: int = 16
     arguments: int = 65536
+
+    def __post_init__(self) -> None:
+        if any(type(n) is not int or n < 0 for n in (self.calls, self.arguments)):
+            raise ValueError("Tool limits must be nonnegative integers")
+
+
+class InvalidToolCall(ValueError):
+    """The batch was rejected before invoking any handler."""
+
+    def __init__(self, index: int):
+        super().__init__(f"Invalid tool call at index {index}")
+        self.index = index
 
 
 def unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -34,17 +55,23 @@ def unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _invalid(value: str) -> None:
-    raise ValueError("Nonfinite number")
+def _finite(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Nonfinite number")
+    return number
 
 
 def parse_arguments(raw: str) -> dict[str, object]:
     """Reject ambiguous inputs and preserve parse detail for callers that can repair a request."""
     value = json.loads(
-        raw, object_pairs_hook=unique_json_fields, parse_constant=_invalid
+        raw,
+        object_pairs_hook=unique_json_fields,
+        parse_constant=_finite,
+        parse_float=_finite,
     )
     if not isinstance(value, dict):
-        raise ValueError("Tool arguments must be an object")
+        raise TypeError("Tool arguments must be an object")
     return value
 
 
@@ -53,6 +80,17 @@ def decode_arguments(raw: str) -> dict[str, object] | None:
         return parse_arguments(raw)
     except (ValueError, RecursionError, TypeError):
         return None
+
+
+def parse_batch(calls: tuple[ToolCall, ...]) -> tuple[dict[str, object], ...]:
+    """Parse a complete batch or report the first bad index without logging input."""
+    arguments = []
+    for index, call in enumerate(calls):
+        values = decode_arguments(call.arguments)
+        if values is None:
+            raise InvalidToolCall(index)
+        arguments.append(values)
+    return tuple(arguments)
 
 
 def accept_calls(

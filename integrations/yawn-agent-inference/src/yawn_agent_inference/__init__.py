@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -34,7 +35,7 @@ def _media(part: Media) -> dict[str, Any]:
     raise ModelError("unsupported_media")
 
 
-def _message(item: Message) -> dict[str, Any]:
+def _message(item: Message, include_reasoning: bool) -> dict[str, Any]:
     if item.role not in {"system", "developer", "user", "assistant", "tool"}:
         raise ModelError("unsupported_role")
     data: dict[str, Any] = {"role": item.role, "content": item.text}
@@ -56,7 +57,7 @@ def _message(item: Message) -> dict[str, Any]:
             raise ModelError("unsupported_calls")
         return assistant_message(
             Reply(item.text, item.calls, continuation=item.continuation),
-            include_reasoning=True,
+            include_reasoning=include_reasoning,
         )
     return data
 
@@ -90,16 +91,16 @@ def assistant_message(
     return assistant_turn(reply.continuation, data)
 
 
-def translate(request: ModelRequest) -> Request:
+def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Request:
     return Request(
-        tuple(_message(item) for item in request.messages),
+        tuple(_message(item, include_reasoning) for item in request.messages),
         tuple(
             {
                 "type": "function",
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": dict(tool.parameters),
+                    "parameters": tool.parameters,
                 },
             }
             for tool in request.tools
@@ -137,15 +138,19 @@ class InferenceModel:
     client: Client
     route: str = "default"
     streaming: bool = False
+    include_reasoning: bool = False
 
     async def complete(self, request: ModelRequest) -> Reply:
-        data = translate(request)
+        data = translate(request, include_reasoning=self.include_reasoning)
         try:
-            if not self.streaming:
+            if not self.streaming and request.on_text is None:
                 return reply(await self.client.complete(data, route=self.route))
             collector = StreamCollector()
-            async for delta in self.client.stream(data, route=self.route):
-                collector.feed(delta)
+            async with aclosing(self.client.stream(data, route=self.route)) as stream:
+                async for delta in stream:
+                    collector.feed(delta)
+                    if delta.text and request.on_text is not None:
+                        await request.on_text(delta.text)
             return reply(collector.result())
         except InferenceError as exc:
             raise ModelError(exc.kind) from None
@@ -153,8 +158,8 @@ class InferenceModel:
 
 __all__ = [
     "InferenceModel",
-    "translate",
-    "reply",
-    "provider_reply",
     "assistant_message",
+    "provider_reply",
+    "reply",
+    "translate",
 ]

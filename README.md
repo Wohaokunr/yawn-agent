@@ -2,7 +2,18 @@
 
 Asynchronous agent runs, tool orchestration and model ports.
 
-The model provides one asynchronous complete(request) method. Definitions contain a model, budgets and tools. Each AgentRun owns its event log and runs once. History belongs to the explicit AgentSession. Tools execute sequentially after batch validation. Supply permit for request-specific authorization. Cancelling a run releases the session, but does not undo external side effects. JSON schema is sent to the model. Validate business inputs in the tool itself.
+Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. For a text-only interaction use `await AgentRun(agent, session).run("Hello")`. Create a fresh run for each message. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit.
+
+## Run controls
+
+- `allowed_tools` restricts both discovery and execution. An empty set disables all tools. Pass `current` for revocable session access and `permit` for a final per-call decision. Both are async callbacks and must return True. The host owns business permissions, persistent state, confirmation and idempotency.
+- `Budget` limits rounds, seconds, total tokens, calls per batch and calls per run. The last round is reserved for text. Models receive the remaining token limit. Unknown usage stops a token-limited run. The budget checks reported usage after each response and cannot prevent upstream charges.
+- `AgentResult` reports text, reason, rounds and tokens. A missing token count stays unknown. Empty answers, invalid calls, revocation and exhausted budgets do not commit a turn. Explicit permission denial returns `stopped`. Timeouts and cancellation propagate and release the session. Earlier tool effects cannot be rolled back by the library.
+- Pass an async `on_text` callback for provisional text from streaming models. Model implementations may await `request.on_text(chunk)` when present. Verify the final result before sending or persisting output. The event list stores model steps, tool names and call identifiers without messages or arguments.
+
+## Parameter validation
+
+Executable tools accept a JSON Schema subset. Use object properties, required fields, boolean additionalProperties, arrays with items and length bounds, strings with length bounds, booleans, nulls, integers, numbers with inclusive bounds and scalar enums. Unsupported constraints fail at registration. Use `additionalProperties: false` to close an object. Parameters are snapshotted at definition and checked for the entire batch before the first handler. Business rules and resource access remain the responsibility of the handler. Hosts using the low-level `AgentEngine` can call `parse_batch(reply.tool_calls)` inside their execute callback. Catch `InvalidToolCall` to return correction feedback for all call IDs, or let the engine terminate with `invalid_calls`.
 
 ## Local build
 

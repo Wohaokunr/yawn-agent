@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Mapping, Protocol
+from typing import Literal, Protocol
 
 
 @dataclass(frozen=True, slots=True)
 class Media:
     kind: Literal["image", "audio", "file"]
-    source: str
+    source: str = field(repr=False)
     format: str = ""
 
 
@@ -17,24 +19,39 @@ class Media:
 class ToolCall:
     id: str
     name: str
-    arguments: str
+    arguments: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class Message:
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    text: str
+    text: str = field(repr=False)
     media: tuple[Media, ...] = ()
     calls: tuple[ToolCall, ...] = ()
     call_id: str = ""
     continuation: object = field(default=None, repr=False, compare=False)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ToolSpec:
+    """Capture once. Mutating a provider's schema cannot change a later request."""
+
     name: str
     description: str
-    parameters: Mapping[str, object]
+    _schema: str = field(repr=False)
+
+    def __init__(self, name: str, description: str, parameters: Mapping[str, object]):
+        if not name.strip() or name != name.strip():
+            raise ValueError("Invalid tool name")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "description", description)
+        object.__setattr__(
+            self, "_schema", json.dumps(dict(parameters), allow_nan=False)
+        )
+
+    @property
+    def parameters(self) -> dict[str, object]:
+        return json.loads(self._schema)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +59,14 @@ class ModelRequest:
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
     remaining_tokens: int | None = None
+    on_text: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class Reply:
-    content: str = ""
+    content: str = field(default="", repr=False)
     tool_calls: tuple[ToolCall, ...] = ()
     finish: str = "stop"
     tokens: int | None = None
