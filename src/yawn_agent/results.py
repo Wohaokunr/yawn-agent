@@ -13,11 +13,12 @@ import re
 import time
 from collections.abc import Callable
 from hashlib import sha256
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from .tools import Invocation, ToolOutput
 
 _STRIDE = 256
