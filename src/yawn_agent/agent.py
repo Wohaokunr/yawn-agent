@@ -10,7 +10,7 @@ from hashlib import sha256
 from inspect import iscoroutine
 from itertools import islice
 from time import monotonic
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
 
 from .batch import Batch, RunPlan, ToolPlan, prepare
@@ -38,8 +38,12 @@ from .tools import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    from .engine import Budget
     from .model import ToolCall, ToolSpec
-    from .tools import Tool
+    from .tools import Structured, Tool
+
+T = TypeVar("T")
+U = TypeVar("U")
 
 
 class _Revoked(Exception):
@@ -47,8 +51,8 @@ class _Revoked(Exception):
 
 
 @dataclass(slots=True)
-class AgentRun:
-    agent: Agent | RunPlan
+class AgentRun(Generic[T]):
+    agent: Agent[T] | RunPlan
     session: AgentSession = field(default_factory=AgentSession)
     permit: Callable[[ToolCall], Awaitable[bool]] | None = None
     allowed_tools: frozenset[str] | None = None
@@ -79,7 +83,7 @@ class AgentRun:
     _protected_from: int = field(default=0, init=False)
     scope: str = field(default="", kw_only=True, repr=False)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
-    result: AgentResult | None = field(default=None, init=False)
+    result: AgentResult[T] | None = field(default=None, init=False)
     _stream: asyncio.Queue[Event | None] | None = field(
         default=None, init=False, repr=False
     )
@@ -117,6 +121,10 @@ class AgentRun:
     _rounds: int = field(default=0, init=False)
     _tokens: int | None = field(default=0, init=False)
     _inference_only: bool = field(default=False, init=False)
+    _context_rows: tuple[Message, ...] = field(default=(), init=False, repr=False)
+    _feedback: Message | None = field(default=None, init=False, repr=False)
+    _contract: Structured[T] | None = field(default=None, init=False, repr=False)
+    _budget: Budget = field(init=False, repr=False)
     _round_limit: int = field(init=False, repr=False)
     _plan: ToolPlan = field(init=False, repr=False, compare=False)
 
@@ -126,19 +134,20 @@ class AgentRun:
             self.allowed_tools = frozenset(self.allowed_tools)
         if (self.review or self.persist) and not isinstance(self.agent, Agent):
             raise ValueError("Prepared plans own their confirmation transactions")
-        budget = self.agent.budget
-        self._round_limit = budget.rounds
+        self._budget = self.agent.budget
+        self._round_limit = self._budget.rounds
         if isinstance(self.agent, Agent):
+            self._contract = self.agent.output
             self._tools = {}
             self.activate(*self.active_groups)
 
     def child(
         self,
-        agent: Agent,
+        agent: Agent[U],
         *,
         allowed_tools: set[str] | frozenset[str] = frozenset(),
         checkpoint: Checkpoint | None = None,
-    ) -> AgentRun:
+    ) -> AgentRun[U]:
         """Delegate an explicit subset of the parent's bindings, with an empty session."""
         if (
             not self.shared
@@ -401,6 +410,8 @@ class AgentRun:
         """Extend a live run after discovery without changing the reusable definition."""
         if type(limit) is not int or limit < 1:
             raise ValueError("Invalid round limit")
+        if isinstance(self.agent, Agent) and limit > self._budget.rounds:
+            raise ValueError("Cannot expand an agent budget")
         self._round_limit = max(limit, self._round_limit)
 
     def forget_reads(self, call_ids: set[str]) -> None:
@@ -473,13 +484,32 @@ class AgentRun:
             self._tools[c.name]._binding for c in operations if c.name in self._tools
         )
 
+    def _contract_key(self) -> str:
+        # The host rebinds business predicates and ephemeral context on resume.
+        # A plain turn must never resume a task that required validation.
+        spec = self._contract
+        if spec is None and not self._context_rows:
+            return ""
+        signature = (
+            (
+                spec.instructions,
+                spec.validate is not None,
+                spec.repairs,
+                sorted(spec.rules.items()),
+            )
+            if spec
+            else None,
+            bool(self._context_rows),
+        )
+        return sha256(repr(signature).encode()).hexdigest()
+
     def _snapshot(self, operations: tuple[ToolCall, ...] = ()) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         bound = operations + tuple(w.call for w in self._writes)
         return Checkpoint(
             self.run_id,
             self.scope,
-            self.agent.budget,
+            self._budget,
             self._rounds,
             self.calls,
             self._tokens,
@@ -502,6 +532,7 @@ class AgentRun:
             writes=tuple(self._writes),
             repairs=self._repairs,
             selected=self._selected,
+            contract=self._contract_key(),
             attempts=self._attempts,
             proposals=self._proposals,
             dispatched=self._dispatched,
@@ -521,7 +552,7 @@ class AgentRun:
 
     async def _park(
         self, operations: tuple[ToolCall, ...] = (), batch: Batch | None = None
-    ) -> AgentResult:
+    ) -> AgentResult[T]:
         await self._authorize()
         self._stage("waiting")
         waiting = tuple(p for p in self._answers if p.answer is None)
@@ -563,7 +594,7 @@ class AgentRun:
         answers: dict[str, bool | str] | None = None,
         *,
         inference_only: bool = False,
-    ) -> AgentResult:
+    ) -> AgentResult[T]:
         """Resume once on a fresh run with freshly bound model, tools and live checks."""
         state = self.session.checkpoint
         if (
@@ -581,11 +612,12 @@ class AgentRun:
             or self.dry_run
             or not isinstance(self.agent, Agent)
             or state.scope != self.scope
-            or self.agent.budget.tightened(state.budget) != self.agent.budget
+            or self._budget.tightened(state.budget) != self._budget
             or state.allowed != self.allowed_tools
             or state.shared_id != (self.shared.id if self.shared else "")
             or state.parent_id != (self._parent.run_id if self._parent else "")
             or state.guards != self._guards()
+            or state.contract != self._contract_key()
             or self._used
             or self.session._running
         ):
@@ -596,7 +628,7 @@ class AgentRun:
         if state.binding != self._binding(bound) or len(state.binding) != len(bound):
             raise ValueError("Tool binding changed")
         if any(p.wait.kind == "external" for p in state.waiting):
-            cap = self.agent.budget
+            cap = self._budget
             _, left = cap.remaining(
                 rounds=state.rounds,
                 tool_calls=state.calls,
@@ -675,7 +707,7 @@ class AgentRun:
         self._stage("inference")
         try:
             duration = minimum(
-                agent.budget.model_seconds,
+                self._budget.model_seconds,
                 shared.limit.model_seconds if shared else None,
             )
             message = await bounded(call(), duration)
@@ -700,7 +732,7 @@ class AgentRun:
         )
         self._tokens = accumulate(self._tokens, message.tokens if message else None)
 
-    async def _run(self) -> AgentResult:
+    async def _run(self) -> AgentResult[T]:
         self._owner = asyncio.current_task()
         budget = self._plan.budget
         state = self._resume
@@ -715,7 +747,7 @@ class AgentRun:
             else None
         )
 
-        def end(reason: str, text: str = "") -> AgentResult:
+        def end(reason: str, text: str = "") -> AgentResult[T]:
             return AgentResult(
                 text, reason == "budget", reason, self._rounds, self._tokens
             )
@@ -791,6 +823,7 @@ class AgentRun:
                 self._publish
                 if (self.on_text is not None or self._stream is not None)
                 and not self.dry_run
+                and self._contract is None
                 else None,
                 self.current,
                 minimum(remaining, budget.max_output_tokens),
@@ -890,7 +923,7 @@ class AgentRun:
                     return end("budget")
                 continue
             value = None
-            if isinstance(self.agent, Agent) and (output := self.agent.output):
+            if output := self._contract:
                 try:
                     value = output.parse(text)
                 except ArgumentError as error:
@@ -901,7 +934,7 @@ class AgentRun:
                     ):
                         return end("invalid_output")
                     self._repairs += 1
-                    self._pending.append(Message("user", str(error)))
+                    self._feedback = Message("user", str(error))
                     continue
             if text and isinstance(self.agent, Agent):
                 self._pending.append(
@@ -922,9 +955,11 @@ class AgentRun:
             if self.agent.instructions
             else ()
         )
-        if self.agent.output:
-            prefix += (Message("system", self.agent.output.instructions),)
-        messages = (*prefix, *self._pending, *context)
+        if self._contract:
+            prefix += (Message("system", self._contract.instructions),)
+        messages = (*prefix, *self._pending, *context, *self._context_rows)
+        if self._feedback:
+            messages += (self._feedback,)
         if self.agent.window:
             selected = self.agent.window.fit(
                 messages, protected_from=len(prefix) + self._protected_from
@@ -947,7 +982,7 @@ class AgentRun:
     ) -> ModelRequest:
         self._offered = (
             {}
-            if step.final or step.remaining_calls == 0 or agent.budget.batch.calls == 0
+            if step.final or step.remaining_calls == 0 or self._budget.batch.calls == 0
             else self._tools
         )
         request = ModelRequest(
@@ -1478,7 +1513,7 @@ class AgentRun:
         await self._replay(reply, outputs)
         return terminal
 
-    def _result(self, result: AgentResult) -> AgentResult:
+    def _result(self, result: AgentResult) -> AgentResult[T]:
         return replace(
             result,
             rounds=self._rounds,
@@ -1495,7 +1530,7 @@ class AgentRun:
             writes=tuple(self._writes) if result.reason != "revoked" else (),
         )
 
-    async def run(self, message: Message | str | None = None) -> AgentResult:
+    async def run(self, message: Message | str | None = None) -> AgentResult[T]:
         if self._used or self.session._running:
             raise RuntimeError("Run consumed or session busy")
         if isinstance(self.agent, RunPlan) and (
@@ -1520,7 +1555,7 @@ class AgentRun:
                 execute=self._handle,
                 preflight=self._accepts,
                 replay=self._append,
-                budget=self.agent.budget,
+                budget=self._budget,
             )
         )
         self.session._running = self
@@ -1552,7 +1587,7 @@ class AgentRun:
             self._protected_from = state.protected_from if state else len(self._pending)
             if message is not None:
                 self._pending.append(message)
-            timeout = self.agent.budget.seconds
+            timeout = self._budget.seconds
             if timeout is not None and state:
                 timeout -= state.elapsed
             with self.shared.active() if self.shared else nullcontext(None) as left:
@@ -1615,6 +1650,9 @@ class AgentRun:
             self._answers = ()
             self._prefix = None
             self._pending.clear()
+            self._context_rows = ()
+            self._feedback = None
+            self._contract = None
             self._reads.clear()
             self._writes.clear()
             self._suffix = ()

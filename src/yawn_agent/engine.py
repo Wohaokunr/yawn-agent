@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from .tools import ToolLimits
 
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .tools import CallCheck
 
 
+T = TypeVar("T")
 N = TypeVar("N", int, float)
 
 
@@ -41,7 +42,7 @@ class AgentRound:
 
 
 @dataclass(frozen=True, slots=True)
-class AgentResult:
+class AgentResult(Generic[T]):
     text: str = field(default="", repr=False)
     exhausted: bool = False
     reason: str = "stop"
@@ -62,7 +63,15 @@ class AgentResult:
     proposals: int = 0
     dispatched: int = 0
     reused: int = 0
-    value: object = field(default=None, repr=False)
+    value: T | None = field(default=None, repr=False)
+
+    def require(self) -> T:
+        """Return the validated output, or raise without exposing provider text."""
+        if self.reason != "stop" or self.value is None:
+            from .model import ModelError
+
+            raise ModelError(self.reason if self.reason != "stop" else "missing_output")
+        return self.value
 
     def cost(self, input_rate: float, output_rate: float) -> float | None:
         """Prices per reported token. No guess when either counter is missing."""

@@ -3,7 +3,18 @@ from unittest.mock import AsyncMock
 
 from test_typed import Evidence, Report
 
-from yawn_agent import Agent, Budget, Reply, Structured, ToolCall, tool
+from yawn_agent import (
+    Agent,
+    ArgumentError,
+    Budget,
+    Message,
+    ModelError,
+    Reply,
+    Structured,
+    ToolCall,
+    Wait,
+    tool,
+)
 
 
 class TypedDelivery(IsolatedAsyncioTestCase):
@@ -51,3 +62,85 @@ class TypedDelivery(IsolatedAsyncioTestCase):
             )
             self.assertEqual(model.complete.await_count, rounds)
             self.assertFalse(session.messages)
+
+    async def test_private_context_and_registered_feedback_last_one_turn(self):
+        model, events = AsyncMock(), []
+        model.complete.side_effect = [
+            Reply('{"line":99}', continuation="invalid-private"),
+            Reply('{"line":8}'),
+            Reply("normal"),
+        ]
+        session = Agent(model).session(on_event=events.append)
+        rules = {"source": ("$.line", "Use the verified line.")}
+        spec = Structured(
+            Evidence, validate=lambda e: e.line == 8 or "source", rules=rules
+        )
+        rules["source"] = ("$.line", "SECRET")
+        turn = session.turn(output=spec, context=[Message("user", "private-view")])
+        async with turn.stream("read") as stream:
+            observed = [e async for e in stream]
+        assert turn.result is not None
+        self.assertEqual(turn.result.require().line, 8)
+        self.assertFalse(any(e.text for e in observed + events))
+        requests = [c.args[0] for c in model.complete.await_args_list]
+        self.assertTrue(all(r.on_text is None for r in requests))
+        self.assertEqual(
+            requests[1].messages[-1].text,
+            "Invalid argument $.line (source) Use the verified line.",
+        )
+        self.assertNotIn("99", "".join(m.text for m in requests[1].messages))
+        self.assertEqual([m.text for m in session.messages], ["read", '{"line":8}'])
+        plain = await session.run("next")
+        self.assertEqual(plain.text, "normal")
+        self.assertEqual(len(model.complete.await_args.args[0].messages), 3)
+        with self.assertRaises(ModelError):
+            plain.require()
+        for check in (lambda _: "SECRET", lambda _: int("SECRET")):
+            with self.assertRaisesRegex(
+                ArgumentError, r"^Invalid argument \$ \(validation\)$"
+            ):
+                Structured(Evidence, validate=check).parse('{"line":1}')
+
+    async def test_budget_and_tool_ceiling_rechecked_on_resume(self):
+        def read():
+            return "ok"
+
+        def private():
+            raise AssertionError
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("a", "read", "{}"),)),
+            Reply('{"line":9}'),
+            Reply("done"),
+        ]
+        session = Agent(
+            model, [tool(read), tool(private)], Budget(rounds=3, max_output_tokens=20)
+        ).session(
+            allowed_tools=frozenset({"read"}),
+            review=lambda _: Wait("confirm", "read?", "v1"),
+        )
+        output = Structured(Evidence)
+        options = {
+            "output": output,
+            "allowed_tools": frozenset({"private", "read"}),
+            "budget": Budget(rounds=2, max_output_tokens=100),
+        }
+        result = await session.run("read", **options)
+        req = model.complete.await_args.args[0]
+        self.assertEqual(
+            ([t.name for t in req.tools], req.max_output_tokens), (["read"], 20)
+        )
+        with self.assertRaises(ValueError):
+            await session.turn(budget=options["budget"]).resume()
+        self.assertEqual(
+            (await session.turn(**options).resume({result.waiting[0].id: True}))
+            .require()
+            .line,
+            9,
+        )
+        self.assertEqual(
+            (await session.run("normal", allowed_tools=frozenset({"private"}))).text,
+            "done",
+        )
+        self.assertFalse(model.complete.await_args.args[0].tools)

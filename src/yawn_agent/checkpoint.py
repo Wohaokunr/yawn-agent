@@ -129,6 +129,7 @@ class Checkpoint:
     reused: int = 0
     repairs: int = 0
     selected: frozenset[str] = frozenset()
+    contract: str = ""
     _spent: bool = field(default=False, init=False, compare=False)
 
     def _consume(self) -> None:

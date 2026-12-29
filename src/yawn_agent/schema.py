@@ -91,13 +91,22 @@ class ArgumentError(ValueError):
     """A failed constraint, without the supplied argument value."""
 
     def __init__(
-        self, field: str, rule: str, expected: Any, *, length: int | None = None
+        self,
+        field: str,
+        rule: str,
+        expected: Any,
+        *,
+        length: int | None = None,
+        hint: str = "",
     ):
         self.field = field
         self.rule = rule
         self.expected = expected
         self.length = length
-        super().__init__(f"Invalid argument {field} ({rule})")
+        self.hint = hint
+        super().__init__(
+            f"Invalid argument {field} ({rule})" + (f" {hint}" if hint else "")
+        )
 
 
 Scalar = Callable[[Any, dict[str, Any], str], Any]

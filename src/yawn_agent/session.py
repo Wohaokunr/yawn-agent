@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 from .context import retain_history
 from .engine import Budget
@@ -22,8 +22,12 @@ if TYPE_CHECKING:
     from .tools import Invocation, Structured, Tool, ToolOutput
 
 
+T = TypeVar("T")
+U = TypeVar("U")
+
+
 @dataclass(frozen=True, slots=True)
-class Agent:
+class Agent(Generic[T]):
     model: Model
     tools: Sequence[Tool] = ()
     budget: Budget = field(default_factory=Budget)
@@ -34,7 +38,7 @@ class Agent:
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
     project: Callable[[Invocation, ToolOutput], str] | None = None
 
-    output: Structured[Any] | None = None
+    output: Structured[T] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tools", tuple(self.tools))
@@ -55,11 +59,13 @@ class Agent:
         on_event: Callable[[Event], None] | None = None,
         history_chars: int | None = None,
         checkpoint: Checkpoint | None = None,
-    ) -> AgentSession:
+    ) -> AgentSession[T]:
         """Bind the reusable definition and host checks once for a conversation."""
         from .agent import AgentRun
 
-        session = AgentSession(history_chars=history_chars, checkpoint=checkpoint)
+        session: AgentSession[T] = AgentSession(
+            history_chars=history_chars, checkpoint=checkpoint
+        )
         session._scope = scope
         session._factory = partial(
             AgentRun,
@@ -78,7 +84,7 @@ class Agent:
 
 
 @dataclass(slots=True)
-class AgentSession:
+class AgentSession(Generic[T]):
     messages: list[Message] = field(default_factory=list, repr=False)
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
@@ -98,21 +104,85 @@ class AgentSession:
         ):
             raise ValueError("Expected a positive history limit")
 
-    def turn(self) -> AgentRun:
-        """Create one addressable run for stream(), steer() or delegation."""
+    @overload
+    def turn(
+        self,
+        *,
+        output: Structured[U],
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> AgentRun[U]: ...
+
+    @overload
+    def turn(
+        self,
+        *,
+        output: None = None,
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> AgentRun[T]: ...
+
+    def turn(
+        self,
+        *,
+        output: Structured[Any] | None = None,
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> AgentRun[Any]:
+        """Create one addressable run. Additional limits only narrow its grant."""
         if self._factory is None:
             raise ValueError("Use agent.session() to bind an agent")
-        return self._factory(self)
+        run = self._factory(self)
+        run._context_rows = tuple(context)
+        if output is not None:
+            run._contract = output
+        if budget is not None:
+            run._budget = budget.tightened(run._budget)
+            run._round_limit = run._budget.rounds
+        if allowed_tools is not None:
+            names = frozenset(allowed_tools)
+            run.allowed_tools = (
+                names if run.allowed_tools is None else run.allowed_tools & names
+            )
+            run.activate(*run.active_groups)
+        return run
 
-    async def run(self, message: Message | str | None = None) -> AgentResult:
-        return await self.turn().run(message)
+    @overload
+    async def run(
+        self,
+        message: Message | str | None = None,
+        *,
+        output: Structured[U],
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> AgentResult[U]: ...
+
+    @overload
+    async def run(
+        self,
+        message: Message | str | None = None,
+        *,
+        output: None = None,
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> AgentResult[T]: ...
+
+    async def run(
+        self, message: Message | str | None = None, **options: Any
+    ) -> AgentResult[Any]:
+        return await self.turn(**options).run(message)
 
     async def resume(
         self,
         answers: dict[str, bool | str] | None = None,
         *,
         inference_only: bool = False,
-    ) -> AgentResult:
+    ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
     def _commit(self, pending: list[Message]) -> None:

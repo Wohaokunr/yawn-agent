@@ -8,8 +8,10 @@ import math
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from hashlib import sha256
 from inspect import Parameter, getdoc, isawaitable, iscoroutinefunction, signature
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -25,7 +27,7 @@ from .schema import ArgumentError, check_definition, validate
 from .typed import binding, default, encode
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from .checkpoint import Wait
     from .engine import AgentRound
@@ -288,13 +290,33 @@ def parse_arguments(raw: str) -> dict[str, object]:
 T = TypeVar("T")
 
 
+@lru_cache(maxsize=64)
+def _shape(result: type) -> tuple[dict[str, Any], Callable[[Any], Any], str]:
+    # Only the static dataclass contract is reusable. Never capture a validator,
+    # a user value or a turn's repair instructions in this cache.
+    schema, decode = binding(result)
+    check_definition(schema, root=True)
+    prompt = "Return only a JSON object matching this schema in your final answer. "
+    return (
+        schema,
+        decode,
+        prompt
+        + json.dumps(
+            schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class Structured(Generic[T]):
     """Require a JSON object with a trusted dataclass shape and optional evidence check."""
 
     result: type[T]
-    validate: Callable[[T], bool] | None = None
+    validate: Callable[[T], bool | str] | None = None
     repairs: int = 1
+    rules: Mapping[str, tuple[str, str]] = field(
+        default_factory=dict, kw_only=True, repr=False, hash=False
+    )
     instructions: str = field(init=False, repr=False)
     _schema: dict[str, Any] = field(init=False, repr=False, compare=False)
     _decode: Callable[[Any], T] = field(init=False, repr=False, compare=False)
@@ -302,16 +324,21 @@ class Structured(Generic[T]):
     def __post_init__(self) -> None:
         if type(self.repairs) is not int or self.repairs < 0:
             raise ValueError("Expected a nonnegative repair limit")
-        schema, decode = binding(self.result)
-        check_definition(schema, root=True)
+        schema, decode, instructions = _shape(self.result)
         object.__setattr__(self, "_schema", schema)
         object.__setattr__(self, "_decode", decode)
-        prompt = "Return only a JSON object matching this schema in your final answer. "
-        object.__setattr__(
-            self,
-            "instructions",
-            prompt + json.dumps(schema, ensure_ascii=False, allow_nan=False),
-        )
+        object.__setattr__(self, "instructions", instructions)
+        rules = {}
+        for code, (path, hint) in self.rules.items():
+            if not (
+                re.fullmatch(r"[a-z][a-z0-9_]{0,47}", code)
+                and re.fullmatch(r"\$(?:\.\w+|\[\d+\])*", path)
+                and 0 < len(hint) <= 256
+                and hint.isprintable()
+            ):
+                raise ValueError("Invalid output rule")
+            rules[code] = (path, hint)
+        object.__setattr__(self, "rules", MappingProxyType(rules))
 
     def parse(self, text: str) -> T:
         try:
@@ -324,10 +351,14 @@ class Structured(Generic[T]):
             raise ArgumentError(exc.field, exc.rule, None) from None
         try:
             result = self._decode(data)
-            if self.validate is None or self.validate(result) is True:
-                return result
+            verdict = self.validate(result) if self.validate is not None else True
         except (ValueError, TypeError, OverflowError):
-            pass
+            raise ArgumentError("$", "validation", None) from None
+        if verdict is True:
+            return result
+        if type(verdict) is str and verdict in self.rules:
+            path, hint = self.rules[verdict]
+            raise ArgumentError(path, verdict, None, hint=hint)
         raise ArgumentError("$", "validation", None)
 
 
