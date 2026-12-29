@@ -1,7 +1,12 @@
+import asyncio
 import json
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from examples.werewolf import Offline, Village
+from examples.werewolf import Offline, Save, Village
 from yawn_agent import ModelError, ModelRequest, Reply
 
 
@@ -11,9 +16,17 @@ class Werewolf(unittest.IsolatedAsyncioTestCase):
             async def complete(self, request: ModelRequest) -> Reply:
                 # Inspect exactly what a provider would receive, including old turns.
                 views = [
-                    json.loads(m.text) for m in request.messages if m.role == "user"
+                    json.loads(m.text)
+                    for m in request.messages
+                    if m.role == "user" and m.text.startswith("{")
                 ]
+                assert len(views) == 1
                 current = views[-1]
+                text = "\n".join(m.text for m in request.messages)
+                if current["身份"] != "狼人":
+                    assert "狼队私信" not in text
+                assert request.on_text is None
+                assert not any(m.continuation is not None for m in request.messages)
                 for view in views:
                     self_seat = view["座位"]
                     assert self_seat == current["座位"] and self_seat in view["存活"]
@@ -24,10 +37,17 @@ class Werewolf(unittest.IsolatedAsyncioTestCase):
                     elif view["阶段"] != "守护":
                         assert self_seat not in view["候选"]
                 if current["阶段"] == "投票":
-                    assert not any(s.startswith("投票") for s in current["新增公报"])
+                    today = text.rsplit(f"第 {current['第几天']} 夜", 1)[-1]
+                    assert "投票　" not in today
                 return await super().complete(request)
 
-        for seed, expected in ((7, "狼人"), (1, "好人"), (8, "平局")):
+        for seed, expected in (
+            (7, "狼人"),
+            (1, "狼人"),
+            (8, "狼人"),
+            (4, "好人"),
+            (279, "平局"),
+        ):
             with self.subTest(seed=seed):
                 lines = []
                 game = Village(Observer(seed), seed, lines.append)
@@ -81,3 +101,124 @@ class Werewolf(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(game.alive, before)
         self.assertFalse(any(s.startswith("投票") for s in game.public))
         self.assertEqual(game.budget.rounds, 7 + 7 + 1)
+
+    async def test_repair_has_specific_feedback_without_exposing_draft(self):
+        class Mistake(Offline):
+            async def complete(self, request):
+                last = request.messages[-1].text
+                if last.startswith("Invalid argument"):
+                    assert "$.target (candidate)" in last and "99" not in last
+                    assert not request.tools
+                    return await super().complete(request)
+                return Reply('{"target":99}')
+
+        game = Village(Mistake(7), 7, lambda _: None)
+        seat = game.living("狼人")[0]
+        result = await game.ask(seat, "袭击", {1, 3})
+        self.assertIn(result.target, {1, 3})
+        self.assertEqual(game.budget.rounds, 2)
+        history = game.team[seat].snapshot()["messages"]
+        self.assertEqual(len(history), 2)
+        self.assertNotIn("Invalid argument", str(history))
+        self.assertNotIn("狼队", str(history))
+
+    async def test_process_loss_during_secret_ballot_and_stale_owner(self):
+        # Exit a disposable interpreter after five actual commits. No finally runs.
+        script = """
+import asyncio, os, sys
+from pathlib import Path
+from examples.werewolf import Save, Village, Offline
+class Interrupt(Save):
+    def write(self, account, state=None):
+        super().write(account, state)
+        if state and state["phase"]=="投票" and len(state["moves"])==5:
+            os._exit(23)
+asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
+"""
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "game.db"
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", script, str(path)],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 23, proc.stderr)
+            saved, account = Save(path, resume=True).load()
+            self.assertEqual((account["rounds"], len(saved["moves"])), (16, 5))
+            self.assertFalse(any(line.startswith("投票") for line in saved["public"]))
+            for seat, session in saved["seats"].items():
+                self.assertEqual(session["scope"], f"{account['id']}/seat/{seat}")
+                if seat != "4":
+                    self.assertNotIn("狼队私信", str(session))
+                self.assertNotIn('"身份"', str(session))
+                self.assertNotIn("continuation", str(session))
+
+            class Resume(Offline):
+                async def complete(self, request):
+                    view = json.loads(request.messages[-1].text)
+                    if view["阶段"] == "投票" and view["第几天"] == 1:
+                        assert str(view["座位"]) not in saved["moves"]
+                    return await super().complete(request)
+
+            def restore():
+                return Village(
+                    Resume(7),
+                    7,
+                    lambda _: None,
+                    save=Save(path, resume=True),
+                    resume=True,
+                )
+
+            stale, game = restore(), restore()
+            with self.assertRaisesRegex(ModelError, "其他裁判"):
+                stale.commit()
+            reference = Village(Offline(7), 7, lambda _: None)
+            self.assertEqual(await game.play(), await reference.play())
+            self.assertEqual(game.public, reference.public)
+            self.assertEqual(game.budget.rounds, reference.budget.rounds + 1)
+            finished = restore()
+            await finished.play()
+            self.assertEqual(finished.budget.rounds, game.budget.rounds)
+            self.assertEqual(finished.public, game.public)
+
+    async def test_timeout_and_cancellation_preserve_completed_decisions(self):
+        class Block(Offline):
+            async def complete(self, request):
+                view = json.loads(request.messages[-1].text)
+                if view["阶段"] == "投票" and view["座位"] == 7:
+                    await asyncio.Event().wait()
+                return await super().complete(request)
+
+        for cancel in (True, False):
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "game.db"
+                game = Village(
+                    Block(7),
+                    7,
+                    lambda _: None,
+                    save=Save(path),
+                    timeout=60 if cancel else 0.3,
+                )
+                task = asyncio.create_task(game.play())
+                if cancel:
+                    while len(game.moves) < 5 and not task.done():
+                        await asyncio.sleep(0.005)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                else:
+                    with self.assertRaisesRegex(ModelError, "timeout"):
+                        await task
+                self.assertEqual(set(game.moves), game.alive - {7})
+                restored = Village(
+                    Offline(7),
+                    7,
+                    lambda _: None,
+                    save=Save(path, resume=True),
+                    resume=True,
+                )
+                self.assertEqual(restored.moves, game.moves)
+                self.assertEqual(await restored.play(), "狼人")
+                self.assertEqual(restored.budget.rounds, 20)

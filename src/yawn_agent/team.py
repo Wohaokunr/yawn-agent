@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         Hashable,
         Iterable,
         Mapping,
+        Sequence,
     )
     from collections.abc import Set as AbstractSet
     from typing import Any
@@ -259,6 +260,7 @@ class Team(Generic[K]):
         prompts: Mapping[K, str],
         *,
         output: Structured[T] | Callable[[K], Structured[T]] | None = None,
+        context: Callable[[K], Sequence[Message]] | None = None,
         timeout: float | None = None,
         on_result: Callable[[K, AgentResult[T]], None] | None = None,
     ) -> dict[K, AgentResult[T]]:
@@ -281,7 +283,9 @@ class Team(Generic[K]):
             if self._members.get(name) is not session or session._revoked:
                 return AgentResult(reason="revoked")
             contract = output(name) if callable(output) else output
-            result = await session.run(text, output=contract)
+            result = await session.run(
+                text, output=contract, context=context(name) if context else ()
+            )
             if result.reason == "stop" and not await self._current(name, session):
                 return AgentResult(reason="revoked")
             return result
