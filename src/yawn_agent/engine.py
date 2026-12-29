@@ -41,10 +41,9 @@ class AgentRound:
     max_output_tokens: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AgentResult(Generic[T]):
-    text: str = field(default="", repr=False)
-    exhausted: bool = False
+    text: str = field(default="", repr=False, kw_only=False)
     reason: str = "stop"
     rounds: int = 0
     tokens: int | None = None
@@ -64,6 +63,10 @@ class AgentResult(Generic[T]):
     dispatched: int = 0
     reused: int = 0
     value: T | None = field(default=None, repr=False)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.reason == "budget"
 
     def require(self) -> T:
         """Return the validated output, or raise without exposing provider text."""

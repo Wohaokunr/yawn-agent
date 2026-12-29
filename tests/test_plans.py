@@ -137,6 +137,21 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.settled_tools, {"read", "other", "write", "send"})
         self.assertEqual([e.kind for e in run.events].count("reused"), 1)
 
+    async def test_read_cache_hit_is_not_a_dispatch_of_another_tool(self):
+        execute = AsyncMock(return_value=ToolOutput("ok"))
+        run = AgentRun(
+            RunPlan(
+                complete=AsyncMock(side_effect=[batch("read", "alias"), Reply("ok")]),
+                preflight=lambda _: True,
+                execute=execute,
+                replay=lambda *_: None,
+            ),
+            reads=ReadCache(lambda *_: "same-resource", lambda _: "see above"),
+        )
+        self.assertEqual((await run.run()).reused, 1)
+        self.assertEqual(run.settled_tools, {"read"})
+        execute.assert_awaited_once()
+
     async def test_settlement_needs_successful_replay_and_commit(self):
         async def commit():
             self.assertFalse(run.settled_tools)
