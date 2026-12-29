@@ -2,10 +2,62 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    AgentSession,
+    Budget,
+    Reply,
+    SharedBudget,
+    ToolCall,
+    tool,
+)
 from yawn_agent.team import WorkerPool, ready_tasks, run_team
 
 
 class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parent_clear_at_dispatch_stops_nested_child_only_in_old_scope(self):
+        calls = []
+
+        @tool
+        def read():
+            calls.append("read")
+            return "data"
+
+        class Model:
+            async def complete(self, request):
+                if request.messages[-1].role == "tool":
+                    return Reply("done")
+                return Reply(tool_calls=(ToolCall("id", "read", "{}"),))
+
+        session = AgentSession()
+        agent = Agent(Model(), (read,))
+        shared = SharedBudget(Budget())
+        allowed = frozenset({"read"})
+        event = ""
+
+        def observe(item):
+            nonlocal event
+            event = item.kind
+            if event == "tool" and interrupt == "tool":
+                session.clear()
+
+        async def current():
+            if event == "permission" and interrupt == "permission":
+                await asyncio.sleep(0)
+                session.clear()
+            return True
+
+        for interrupt in ("permission", "tool", ""):
+            parent = AgentRun(
+                agent, session, current=current, shared=shared, on_event=observe
+            )
+            child = parent.child(agent, allowed_tools=allowed)
+            worker = child.child(agent, allowed_tools=allowed)
+            result = await worker.run("request")
+            self.assertEqual(result.reason, "revoked" if interrupt else "stop")
+            self.assertEqual(calls, [] if interrupt else ["read"])
+
     async def test_rechecks_limits_and_skips_only_saturated_keys(self):
         limits = 2, 1
         pool = WorkerPool(lambda: limits)
