@@ -29,7 +29,8 @@ def batch(*names):
 class Plans(unittest.IsolatedAsyncioTestCase):
     def test_claimant_owns_release_and_settled_snapshots(self):
         ledger = WriteLedger()
-        args = {"items": [1]}
+        items = [1]
+        args: dict[str, object] = {"items": items}
         key = call_key("write", args)
         self.assertIsNone(ledger.claim(key))
         with self.assertRaises(WriteInProgress):
@@ -37,9 +38,11 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         ledger.release(key)
         self.assertIsNone(ledger.claim(key))
         ledger.record(key, args)
-        args["items"].append(2)
+        items.append(2)
         ledger.release(key)
-        ledger.claim(key)["items"].append(3)
+        stored = ledger.claim(key)
+        assert stored is not None
+        stored["items"].append(3)
         self.assertEqual(ledger.claim(key), {"items": [1]})
 
     async def test_prepared_run_carries_live_check_and_remaining_budget(self):
@@ -272,6 +275,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             ["read", "progress", "finish"],
         )
         self.assertEqual(replay.call_args_list[0].args[1], ("ok", "budget", "ok"))
+        assert complete.await_args is not None
         self.assertEqual(complete.await_args.args[0].remaining_calls, 0)
 
     async def test_final_and_budget_guards(self):

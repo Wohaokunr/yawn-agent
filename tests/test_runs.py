@@ -40,7 +40,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         class Model:
             async def complete(self, request):
                 event.set()
-                await asyncio.Event().wait()
+                return await asyncio.Future[Reply]()
 
         session = AgentSession()
         task = asyncio.create_task(AgentRun(Agent(Model()), session).run(PROMPT))

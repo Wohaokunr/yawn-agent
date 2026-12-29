@@ -51,7 +51,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         call = ToolCall("id", "load", '{"n":"1"}')
         seen = []
 
-        def normalize(item):
+        def normalize(item) -> dict[str, object]:
             seen.append(item.arguments)
             return {"n": int(item.arguments["n"])}
 
@@ -151,7 +151,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             async def complete(self, request):
                 try:
                     await request.on_text("private")
-                    await asyncio.Event().wait()
+                    return await asyncio.Future[Reply]()
                 finally:
                     released.set()
 
@@ -265,6 +265,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             )
         with self.assertRaises(ValueError):
             await run().resume({"other": True})
+        assert session.checkpoint is not None
         with self.assertRaises(ValueError):
             session.checkpoint.dumps(lambda _: False)
         exported = session.checkpoint.dumps(lambda _: True)
@@ -342,6 +343,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
         run = AgentRun(agent, session, permit=permit)
         self.assertEqual((await run.run("go")).reason, "paused")
+        assert session.checkpoint is not None
         self.assertEqual(session.checkpoint.rounds, 1)
         self.assertEqual(
             (await AgentRun(agent, session, permit=permit).resume()).tokens, 5
@@ -454,6 +456,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
+        assert session.uncertain is not None
         self.assertEqual(session.uncertain.id, "op")
         with self.assertRaises(RuntimeError):
             await AgentRun(agent, session).run("retry")
@@ -470,7 +473,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         class Blocked:
             async def complete(self, request):
                 entered.set()
-                await asyncio.Event().wait()
+                return await asyncio.Future[Reply]()
 
         run = AgentRun(Agent(Blocked()))
         task = asyncio.create_task(run.run("work"))
@@ -621,6 +624,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         agent = Agent(model, (tool(save, writes=True),))
         run = AgentRun(agent, review=review)
         (request,) = (await run.run("save")).waiting
+        assert run.session.checkpoint is not None
         data = run.session.checkpoint.dumps(lambda _: True)
         session = AgentSession(checkpoint=Checkpoint.load(data, lambda *_: True))
         resumed = AgentRun(agent, session, review=review)

@@ -110,7 +110,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_validate_whole_batch_against_original_schema(self):
         handler = AsyncMock(return_value="ok")
         tool = definition(handler)
-        tool.spec.parameters["properties"]["steps"].clear()
+        properties = tool.spec.parameters["properties"]
+        assert isinstance(properties, dict)
+        properties["steps"].clear()
         for invalid in [
             '{"steps":[true]}',
             '{"steps":[4]}',
@@ -207,7 +209,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         class Block:
             async def complete(self, request):
                 entered.set()
-                await asyncio.Event().wait()
+                return await asyncio.Future[Reply]()
 
         session = AgentSession()
         agent = Agent(Block(), budget=Budget(seconds=0.1))
@@ -249,7 +251,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             if args["steps"] == [2]:
                 raise ValueError
             try:
-                await asyncio.Event().wait()
+                return await asyncio.Future[str]()
             finally:
                 cancelled.set()
 
