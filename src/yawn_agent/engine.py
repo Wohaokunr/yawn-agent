@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, TypeVar
 
 from .tools import ToolLimits
 
@@ -14,6 +15,13 @@ if TYPE_CHECKING:
     from .checkpoint import Pending, WriteReceipt
     from .model import ToolCall
     from .tools import CallCheck
+
+
+N = TypeVar("N", int, float)
+
+
+def minimum(*limits: N | None) -> N | None:
+    return min((v for v in limits if v is not None), default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +74,58 @@ class Budget:
     tool_calls: int | None = None
     max_output_tokens: int | None = None
     model_seconds: float | None = None
+
+    def remaining(
+        self,
+        *,
+        rounds: int,
+        tool_calls: int,
+        seconds: float,
+        tokens: int | None = 0,
+        original: Budget | None = None,
+    ) -> tuple[Budget, Budget | None]:
+        """Tighten a host-owned task limit and subtract its cumulative active usage."""
+
+        if (
+            any(type(n) is not int or n < 0 for n in (rounds, tool_calls))
+            or not math.isfinite(seconds)
+            or seconds < 0
+            or (tokens is not None and (type(tokens) is not int or tokens < 0))
+        ):
+            raise ValueError("Invalid cumulative usage")
+        cap = self
+        if original:
+            cap = Budget(
+                rounds=min(self.rounds, original.rounds),
+                tool_calls=minimum(self.tool_calls, original.tool_calls),
+                seconds=minimum(self.seconds, original.seconds),
+                tokens=minimum(self.tokens, original.tokens),
+                max_output_tokens=minimum(
+                    self.max_output_tokens, original.max_output_tokens
+                ),
+                model_seconds=minimum(self.model_seconds, original.model_seconds),
+                batch=ToolLimits(
+                    min(self.batch.calls, original.batch.calls),
+                    min(self.batch.arguments, original.batch.arguments),
+                ),
+            )
+        if cap.seconds is not None and seconds >= cap.seconds:
+            raise asyncio.TimeoutError
+        if rounds >= cap.rounds or (
+            cap.tokens is not None and (tokens is None or tokens >= cap.tokens)
+        ):
+            return cap, None
+        return cap, replace(
+            cap,
+            rounds=cap.rounds - rounds,
+            tool_calls=max(0, cap.tool_calls - tool_calls)
+            if cap.tool_calls is not None
+            else None,
+            seconds=cap.seconds - seconds if cap.seconds is not None else None,
+            tokens=cap.tokens - tokens
+            if cap.tokens is not None and tokens is not None
+            else None,
+        )
 
     def __post_init__(self) -> None:
         if type(self.rounds) is not int or self.rounds < 1:

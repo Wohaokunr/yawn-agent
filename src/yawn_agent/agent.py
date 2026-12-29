@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from time import monotonic
@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from .batch import Batch, RunPlan, prepare
-from .budget import Exhausted, SharedBudget, accumulate, minimum
+from .budget import Exhausted, SharedBudget, accumulate
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
-from .context import ContextOverflow, ContextWindow
-from .engine import AgentResult, AgentRound, Budget
+from .context import ContextOverflow
+from .engine import AgentResult, AgentRound, minimum
 from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
+from .session import Agent, AgentSession
 from .team import cancel_and_join, run_concurrent
 from .tools import (
     CallCheck,
@@ -32,78 +33,8 @@ from .tools import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from .model import Model, ToolCall, ToolSpec
+    from .model import ToolCall, ToolSpec
     from .tools import Tool
-
-
-@dataclass(frozen=True, slots=True)
-class Agent:
-    model: Model
-    tools: tuple[Tool, ...] = ()
-    budget: Budget = field(default_factory=Budget)
-
-    instructions: str = ""
-    window: ContextWindow | None = None
-    estimate_input: Callable[[ModelRequest], int] | None = None
-    context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
-    project: Callable[[Invocation, ToolOutput], str] | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "tools", tuple(self.tools))
-        if len({item.spec.name for item in self.tools}) != len(self.tools):
-            raise ValueError("Duplicate tool definition")
-
-
-@dataclass(slots=True)
-class AgentSession:
-    messages: list[Message] = field(default_factory=list, repr=False)
-    retain_continuations: bool = field(default=False, kw_only=True)
-    checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
-    _running: AgentRun | None = field(init=False, default=None, repr=False)
-    _epoch: int = field(init=False, default=0, repr=False)
-
-    @property
-    def uncertain(self) -> ToolCall | None:
-        if self.checkpoint and self.checkpoint.writes:
-            last = self.checkpoint.writes[-1]
-            if last.status == "unknown":
-                return last.call
-        return None
-
-    def reconcile(
-        self,
-        call_id: str,
-        *,
-        outcome: Literal["success", "not_executed", "unknown"] | None = None,
-    ) -> None:
-        """Verify by operation id. The old call-id form closes the verified task."""
-        state = self.checkpoint
-        if self._running or not state or not self.uncertain:
-            raise ValueError("No matching uncertain operation")
-        if outcome is None and self.uncertain.id == call_id:
-            state._consume()
-            self.checkpoint = None
-        elif outcome is None or state.writes[-1].id != call_id:
-            raise ValueError("Mismatched operation")
-        elif outcome != "unknown":
-            self.checkpoint = state.resolved(outcome)
-
-    def discard(self) -> None:
-        """Explicitly abandon a known task, keeping committed conversation turns."""
-        if self._running or self.uncertain:
-            raise RuntimeError("Task is active or requires reconciliation")
-        if self.checkpoint:
-            self.checkpoint._consume()
-            self.checkpoint = None
-
-    def clear(self) -> None:
-        self._epoch += 1
-        if self._running:
-            self._running._interrupt()
-        self.messages.clear()
-        if self.checkpoint:
-            object.__setattr__(self.checkpoint, "_spent", True)
-            self.checkpoint = None
 
 
 class _Revoked(Exception):
@@ -189,7 +120,11 @@ class AgentRun:
             self._plan = self.agent
 
     def child(
-        self, agent: Agent, *, allowed_tools: frozenset[str] = frozenset()
+        self,
+        agent: Agent,
+        *,
+        allowed_tools: frozenset[str] = frozenset(),
+        checkpoint: Checkpoint | None = None,
     ) -> AgentRun:
         """Delegate an explicit subset of the parent's bindings, with an empty session."""
         if (
@@ -215,6 +150,7 @@ class AgentRun:
 
         child = AgentRun(
             agent,
+            AgentSession(checkpoint=checkpoint),
             shared=self.shared,
             scope=self.scope,
             allowed_tools=allowed_tools,
@@ -1216,25 +1152,14 @@ class AgentRun:
             timeout = self.agent.budget.seconds
             if timeout is not None and state:
                 timeout -= state.elapsed
-            if self.shared and self.shared.limit.seconds is not None:
-                left = self.shared.limit.seconds - (monotonic() - self.shared.started)
-                timeout = min(timeout, left) if timeout is not None else left
-            result = await asyncio.wait_for(self._run(), timeout=timeout)
+            with self.shared.active() if self.shared else nullcontext(None) as left:
+                result = await asyncio.wait_for(
+                    self._run(), timeout=minimum(timeout, left)
+                )
             if not self._live():
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
-                committed = [
-                    replace(item, continuation=None)
-                    if item.continuation is not None
-                    and not self.session.retain_continuations
-                    else item
-                    for item in self._pending
-                ]
-                try:
-                    self.session.messages[:] = committed
-                except BaseException:
-                    self._pending.pop()  # Never replay an uncommitted final reply.
-                    raise
+                self.session._commit(self._pending)
             self.result = self._result(result)
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:

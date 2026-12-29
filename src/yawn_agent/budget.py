@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from time import monotonic
 from uuid import uuid4
@@ -13,10 +15,6 @@ from .model import ModelError, Reply
 
 class Exhausted(Exception):
     """No further business operation may be started."""
-
-
-def minimum(*limits: int | None) -> int | None:
-    return min((v for v in limits if v is not None), default=None)
 
 
 def accumulate(total: int | None, amount: int | None) -> int | None:
@@ -34,8 +32,28 @@ class SharedBudget:
     rounds: int = field(default=0, init=False)
     calls: int = field(default=0, init=False)
     tokens: int | None = field(default=0, init=False)
-    started: float = field(default_factory=monotonic, init=False)
+    elapsed: float = field(default=0, init=False)
+    _started: float = field(default=0, init=False, repr=False)
+    _active: int = field(default=0, init=False, repr=False)
     _meter: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    @contextmanager
+    def active(self) -> Iterator[float | None]:
+        """Meter the union of active runs. Waiting for human input is idle time."""
+        if not self._active:
+            self._started = monotonic()
+        self._active += 1
+        try:
+            limit = self.limit.seconds
+            yield (
+                None
+                if limit is None
+                else limit - self.elapsed - (monotonic() - self._started)
+            )
+        finally:
+            self._active -= 1
+            if not self._active:
+                self.elapsed += monotonic() - self._started
 
     @property
     def remaining_calls(self) -> int | None:

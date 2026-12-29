@@ -1,6 +1,6 @@
 """Public API for independent agent definitions, sessions and runs."""
 
-from .agent import Agent, AgentRun, AgentSession
+from .agent import AgentRun
 from .batch import RunPlan
 from .budget import SharedBudget
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
@@ -25,6 +25,7 @@ from .model import (
     ToolSpec,
 )
 from .schema import ArgumentError, normalize_arguments
+from .session import Agent, AgentSession
 from .team import WorkerPool, ready_tasks, run_team
 from .tools import (
     CallCheck,
