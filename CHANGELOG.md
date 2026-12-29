@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 — local candidate
+
+Opt-in isolated session continuations including final answers. Run explicitly independent typed tool batches concurrently in request order.
+
 ## 0.4.0 — local candidate
 
 AgentRun owns the loop and its budgets. Migrate AgentEngine callers to RunPlan. AgentRound carries the live access check for queued requests. WriteLedger coordinates in-flight and settled effects using a single immutable key.

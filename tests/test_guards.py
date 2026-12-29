@@ -162,3 +162,66 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             await task
         result = await AgentRun(Agent(Script(Reply("recovered"))), session).run("retry")
         self.assertEqual(result.text, "recovered")
+
+    async def test_parallel_reads_keep_order_and_cancel_siblings(self):
+        completed = asyncio.Event()
+
+        async def read(args):
+            if args["steps"] == [1]:
+                await completed.wait()
+                return "first"
+            completed.set()
+            return "second"
+
+        tool = Tool(definition(read, "read").spec, read, parallel_safe=True)
+        calls = (
+            ToolCall("a", "read", '{"steps":[1]}'),
+            ToolCall("b", "read", '{"steps":[2]}'),
+        )
+        model = Script(Reply(tool_calls=calls), Reply("done"))
+        result = await AgentRun(Agent(model, (tool,), Budget(seconds=1))).run("query")
+        self.assertEqual(result.text, "done")
+        self.assertEqual(
+            [(m.call_id, m.text) for m in model.requests[-1].messages[-2:]],
+            [("a", "first"), ("b", "second")],
+        )
+
+        cancelled = asyncio.Event()
+
+        async def fail(args):
+            if args["steps"] == [2]:
+                raise ValueError
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        session = AgentSession()
+        agent = Agent(
+            Script(Reply(tool_calls=calls)),
+            (Tool(tool.spec, fail, parallel_safe=True),),
+            Budget(seconds=1),
+        )
+        with self.assertRaises(ValueError):
+            await AgentRun(agent, session).run("query")
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(session.messages, [])
+
+    async def test_session_retains_only_successful_turns_when_requested(self):
+        session = AgentSession(retain_continuations=True)
+        token, final = object(), object()
+        model = Script(
+            Reply(tool_calls=(CALL,), continuation=token),
+            Reply("ok", continuation=final),
+            Reply("partial", finish="length", continuation=object()),
+        )
+        handler = AsyncMock(return_value="success")
+        agent = Agent(model, (definition(handler),))
+        await AgentRun(agent, session).run("first")
+        self.assertIs(session.messages[1].continuation, token)
+        self.assertIs(session.messages[-1].continuation, final)
+        self.assertEqual(
+            (await AgentRun(agent, session).run("second")).reason, "length"
+        )
+        handler.assert_awaited_once()
+        self.assertEqual(session.messages[-1].text, "ok")

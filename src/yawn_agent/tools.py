@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 class Tool:
     spec: ToolSpec
     execute: Callable[[dict[str, object]], Awaitable[str]]
+    parallel_safe: bool = field(default=False, kw_only=True)
     accepts: Check = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

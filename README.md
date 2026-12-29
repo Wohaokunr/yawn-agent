@@ -2,7 +2,9 @@
 
 Asynchronous agent runs, tool orchestration and model ports.
 
-Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. For a text-only interaction use `await AgentRun(agent, session).run("Hello")`. Create a fresh run for each message. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit.
+Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. For a text-only interaction use `await AgentRun(agent, session).run("Hello")`. Create a fresh run for each message. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
+
+A typed `Tool(..., parallel_safe=True)` promises independent, read-only execution. A validated batch runs concurrently only when all tools opt in and no per-call authorization, revocation callback or read cache is attached. Results retain request order. Side effects, prepared plans and mixed batches remain serial.
 
 ## Run controls
 

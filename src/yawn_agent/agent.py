@@ -65,6 +65,7 @@ class RunPlan:
 @dataclass(slots=True)
 class AgentSession:
     messages: list[Message] = field(default_factory=list, repr=False)
+    retain_continuations: bool = field(default=False, kw_only=True)
     _running: bool = field(init=False, default=False, repr=False)
 
 
@@ -211,6 +212,10 @@ class AgentRun:
                 if remaining == 0:
                     return end("budget")
                 continue
+            if text and isinstance(self.agent, Agent):
+                self._pending.append(
+                    Message("assistant", text, continuation=message.continuation)
+                )
             return end("stop" if text else "empty", text)
         return end("budget")
 
@@ -317,6 +322,28 @@ class AgentRun:
                 self._record(Event("invalid", step.index, call.id))
                 raise InvalidToolCall(index)
 
+        # Only explicitly independent tools can overlap. Prepared plans may share
+        # mutable state or stop on a side effect, so preserve their serial contract.
+        if (
+            len(batch) > 1
+            and isinstance(self.agent, Agent)
+            and self.permit is None
+            and self.current is None
+            and self.reads is None
+            and all(self._tools[item.call.name].parallel_safe for item, _ in batch)
+        ):
+            tasks = [asyncio.create_task(self._invoke(item)) for item, _ in batch]
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            self.calls += len(batch)
+            self._replay(reply, [result.content for result in results])
+            return True
+
         outputs: list[str] = []
         stopped = False
         for item, rejection in batch:
@@ -360,15 +387,12 @@ class AgentRun:
                 self._run(), timeout=self.agent.budget.seconds
             )
             if result.reason == "stop" and isinstance(self.agent, Agent):
-                # Provider state (including reasoning) is private to the current run.
                 self.session.messages[:] = [
-                    *(
-                        replace(item, continuation=None)
-                        if item.continuation is not None
-                        else item
-                        for item in self._pending
-                    ),
-                    Message("assistant", result.text),
+                    replace(item, continuation=None)
+                    if item.continuation is not None
+                    and not self.session.retain_continuations
+                    else item
+                    for item in self._pending
                 ]
             return result
         except _Revoked:
