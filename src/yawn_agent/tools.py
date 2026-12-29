@@ -17,6 +17,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    ParamSpec,
     TypeVar,
     get_type_hints,
 )
@@ -138,6 +139,30 @@ class OutputError(ValueError):
     """The function returned successfully but its result was not serializable."""
 
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+async def run_blocking(
+    function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Offload synchronous work and join its thread before propagating cancellation."""
+    job = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # A Python thread is not cancellable. Retain the slot until it
+        # returns, drain its exception and let the host verify writes.
+        while not job.done():
+            try:
+                await asyncio.wait((job,))
+            except asyncio.CancelledError:
+                continue
+        if not job.cancelled():
+            job.exception()
+        raise
+
+
 def tool(
     function: Callable[..., Any],
     *,
@@ -196,20 +221,7 @@ def tool(
                     f"Invalid argument $.{key} (construction)", status="invalid"
                 )
         if thread_limit:
-            job = asyncio.create_task(asyncio.to_thread(function, **args))
-            try:
-                result = await asyncio.shield(job)
-            except asyncio.CancelledError:
-                # A Python thread is not cancellable. Retain the slot until it
-                # returns, drain its exception and let the host verify writes.
-                while not job.done():
-                    try:
-                        await asyncio.wait((job,))
-                    except asyncio.CancelledError:
-                        continue
-                if not job.cancelled():
-                    job.exception()
-                raise
+            result = await run_blocking(function, **args)
         else:
             result = function(**args)
         if isawaitable(result):
@@ -285,9 +297,6 @@ def parse_arguments(raw: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise TypeError("Tool arguments must be an object")
     return value
-
-
-T = TypeVar("T")
 
 
 @lru_cache(maxsize=64)

@@ -98,22 +98,28 @@ class Save:
                 )
 
     def load(self) -> tuple[dict, dict]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
             row = db.execute("SELECT revision,state,usage FROM game").fetchone()
         if not row:
             raise ValueError("存档未初始化")
         self.revision, state, usage = row
         return json.loads(state), json.loads(usage)
 
+    def current(self) -> bool:
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            return db.execute("SELECT revision FROM game").fetchone() == (
+                self.revision,
+            )
+
     def write(self, account: SharedBudget, state: dict | None = None) -> None:
-        # 请求前只更新账本。进程消失时，这次推理已收费，裁判决策仍待定。
+        # 请求前只更新账本。进程消失时，这次推理已计入预算，裁判决策仍待定。
         usage = json.dumps(account.snapshot(), allow_nan=False)
         body = (
             json.dumps(state, ensure_ascii=False, separators=(",", ":"))
             if state
             else None
         )
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
             if not self.revision:
                 db.execute("INSERT INTO game VALUES (1, ?, ?)", (body, usage))
             elif not db.execute(
@@ -161,7 +167,11 @@ class Village:
         self.saved = state.get("seats", {})
 
         async def current(seat: int) -> bool:
-            return seat in self.alive and self.phase != "结束"
+            return (
+                seat in self.alive
+                and self.phase != "结束"
+                and (not live or save is None or save.current())
+            )
 
         self.team = Team(
             {

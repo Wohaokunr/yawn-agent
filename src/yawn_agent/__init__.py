@@ -44,6 +44,7 @@ from .tools import (
     decode_arguments,
     parse_arguments,
     parse_batch,
+    run_blocking,
     tool,
     unique_json_fields,
 )
@@ -99,6 +100,7 @@ __all__ = [
     "parse_arguments",
     "parse_batch",
     "ready_tasks",
+    "run_blocking",
     "run_team",
     "tool",
     "unique_json_fields",

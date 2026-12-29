@@ -748,6 +748,7 @@ class AgentRun(Generic[T]):
             step = shared.offer(step, preview=self.dry_run)
         owner: AgentRun | None = None
         if isinstance(agent, Agent):
+            model_step = step
             if step.current is not None:
                 owner = self
 
@@ -761,9 +762,9 @@ class AgentRun(Generic[T]):
                         and owner._live()
                     )
 
-                step = replace(step, current=current)
+                model_step = replace(step, current=current)
             call = partial(
-                agent.model.complete, self._model_request(agent, step, messages)
+                agent.model.complete, self._model_request(agent, model_step, messages)
             )
         else:
             call = partial(agent.complete, step)

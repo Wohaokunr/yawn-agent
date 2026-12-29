@@ -196,6 +196,20 @@ class Results:
                 if len(lines) == limit:
                     page["next"] = number
                     break
+                # A sparse block starts on a complete line. Skip absent
+                # keywords in C without walking every unrelated line in Python.
+                if (
+                    needle
+                    and (number - 1) % _STRIDE == 0
+                    and (end is None or end - number >= _STRIDE)
+                ):
+                    block = (number - 1) // _STRIDE + 1
+                    offsets = data["offsets"]
+                    boundary = offsets[block] if block < len(offsets) else size
+                    if source.find(needle, pos, boundary) < 0:
+                        pos = boundary
+                        number += _STRIDE
+                        continue
                 stop = source.find(b"\n", pos)
                 if stop == -1:
                     stop = size
