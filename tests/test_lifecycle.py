@@ -190,7 +190,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             ToolCall(
                 str(i),
                 "save" if n is None else "read",
-                "{}" if n is None else '{"n":%d}' % n,
+                "{}" if n is None else f'{{"n":{n}}}',
             )
             for i, n in enumerate([0, 1, None, 2, 3, None, 4])
         )
@@ -217,7 +217,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
         model = Model(
             *(
-                Reply(tool_calls=(ToolCall(str(i), "read", '{"page":%d}' % page),))
+                Reply(tool_calls=(ToolCall(str(i), "read", f'{{"page":{page}}}'),))
                 for i, page in enumerate((1, 2, 2, 2))
             ),
             Reply("finish"),
@@ -236,7 +236,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             effects.append(n)
             return "done"
 
-        calls = tuple(ToolCall(str(i), "write", '{"n":%d}' % i) for i in range(4))
+        calls = tuple(ToolCall(str(i), "write", f'{{"n":{i}}}') for i in range(4))
         model = Model(
             Reply(tool_calls=calls, tokens=4, continuation=object()),
             Reply("done", tokens=2),
@@ -570,3 +570,60 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         resumed = AgentRun(agent, run.session, shared=meter, review=review)
         self.assertEqual((await resumed.resume({pending.id: "ok"})).text, "done")
         self.assertEqual(meter.calls, 1)
+
+    async def test_review_cannot_redirect_approved_arguments(self):
+        from yawn_agent import Wait
+
+        effects = []
+
+        def send(destinations: list[str]):
+            effects.extend(destinations)
+
+        op = ToolCall("a", "send", '{"destinations":["alice"]}')
+        agent = Agent(
+            Model(Reply(tool_calls=(op,)), Reply("ok")), (tool(send, writes=True),)
+        )
+        approval = Wait("confirm", "Send to Alice?", "alice/v1")
+        run = AgentRun(agent, review=lambda _: approval)
+        (request,) = (await run.run()).waiting
+
+        def changed(item):
+            item.arguments["destinations"][0] = "bob"
+            return approval
+
+        resumed = AgentRun(agent, run.session, review=changed)
+        result = await resumed.resume({request.id: True})
+        self.assertEqual((effects, result.reason), ([], "revoked"))
+
+    async def test_fresh_call_id_does_not_repeat_a_settled_write_after_resume(self):
+        from yawn_agent import AgentSession, Checkpoint, Wait
+
+        effects = []
+
+        def save(n: int):
+            effects.append(n)
+            return "saved"
+
+        def review(item):
+            if item.arguments["n"] == 2:
+                return Wait("confirm", "Save 2?", "2/v1")
+
+        model = Model(
+            Reply(
+                tool_calls=(
+                    ToolCall("a", "save", '{"n":1}'),
+                    ToolCall("b", "save", '{"n":2}'),
+                )
+            ),
+            Reply(tool_calls=(ToolCall("again", "save", '{ "n": 1 }'),)),
+            Reply("done"),
+        )
+        agent = Agent(model, (tool(save, writes=True),))
+        run = AgentRun(agent, review=review)
+        (request,) = (await run.run("save")).waiting
+        data = run.session.checkpoint.dumps(lambda _: True)
+        session = AgentSession(checkpoint=Checkpoint.load(data, lambda *_: True))
+        resumed = AgentRun(agent, session, review=review)
+        self.assertEqual((await resumed.resume({request.id: True})).text, "done")
+        self.assertEqual(effects, [1, 2])
+        self.assertIn("reused", [e.kind for e in resumed.events])

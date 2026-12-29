@@ -17,7 +17,8 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Set
+    from collections.abc import Awaitable, Callable
+    from collections.abc import Set as AbstractSet
 
     from .model import Reply, ToolCall
 
@@ -61,7 +62,7 @@ def prepare(
     step: AgentRound,
     seen: set[str],
     *,
-    allowed: Set[str] | None,
+    allowed: AbstractSet[str] | None,
     limits: ToolLimits,
     offset: int,
     preview: bool,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -127,6 +128,7 @@ class AgentRun:
     _reads: dict[str, tuple[str, int]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _writes: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _round_limit: int = field(init=False, repr=False)
     _plan: RunPlan = field(init=False, repr=False)
 
@@ -206,7 +208,7 @@ class AgentRun:
     def activate(self, *groups: str) -> None:
         """Select optional groups for the next request in registration order."""
         if not isinstance(self.agent, Agent):
-            raise ValueError("A prepared plan owns its tool directory")
+            raise TypeError("A prepared plan owns its tool directory")
         self.active_groups = frozenset(groups)
         self._tools = {
             t.spec.name: t
@@ -421,6 +423,7 @@ class AgentRun:
             self._guards(),
             self.shared.id if self.shared else "",
             self._parent.run_id if self._parent else "",
+            writes=tuple(self._writes.items()),
         )
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
@@ -887,19 +890,44 @@ class AgentRun:
             self._emit("validated", step.index, check.call, check.schema)
         return checks, batch, reason
 
+    def _review(self, item: Invocation) -> tuple[Wait | None, str]:
+        definition = self._offered.get(item.call.name)
+        if not definition:
+            return None, ""
+        wait = None
+        if self.review:
+            before = call_key(item.call.name, item.arguments)
+            wait = self.review(item)
+            if before != call_key(item.call.name, item.arguments):
+                raise _Revoked
+        if not definition.writes or (wait and wait.kind == "ask"):
+            return wait, ""
+        # Keep only a fingerprint of the settled operation, independent of model IDs.
+        key = call_key(
+            item.call.name,
+            {"args": item.arguments, "reference": wait.reference if wait else ""},
+        )
+        return wait, sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+
     async def _reviewed_call(self, item: Invocation, batch: Batch) -> ToolOutput | None:
         """A missing result parks the suffix. Re-evaluate before using any answer."""
         call, step, start = item.call, item.step, item.index
         pending = {p.call.id: p for p in self._answers}
-        request = self.review(item) if self.review else None
+        request, key = self._review(item)
         approval = pending.pop(call.id, None)
         if approval is not None and (approval.call != call or request != approval.wait):
             raise _Revoked
+        # Distinct positions in the original ordered batch can be intentional
+        # (e.g. save, inspect, save). A later model turn cannot replay that batch.
+        if self._writes.get(key, step.index) < step.index:
+            self._answers = tuple(pending.values())
+            self._record(Event("reused", step.index, call.id, call.name))
+            self._progress(item, "reused")
+            return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
             if self.shared and not approval and request.kind == "external":
                 self.shared.claim(1)
             requests = [approval or Pending(call, request)]
-            assert self.review
             # Never expose a later request before its own permission and
             # budget check. Static local reviews can be answered together.
             if self.permit or self.shared or self.current or self.stop_tools:
@@ -908,7 +936,9 @@ class AgentRun:
             for later, _ in batch[start + 1 :]:
                 if previous := pending.get(later.call.id):
                     requests.append(previous)
-                elif needed := self.review(later):
+                    continue
+                needed, other = self._review(later)
+                if needed and self._writes.get(other, step.index) == step.index:
                     requests.append(Pending(later.call, needed))
             self._answers = tuple(requests)
             return None
@@ -916,14 +946,18 @@ class AgentRun:
         if approval and approval.answer is False:
             result = ToolOutput("Request declined.", status="denied")
             self._emit("denied", step.index, call)
+            self._progress(item, "denied")
         elif approval and approval.wait.kind != "confirm":
             assert isinstance(approval.answer, str)
             result = ToolOutput(approval.answer)
             self._emit("tool_done", step.index, call, approval.wait.kind)
+            self._progress(item, "")
         else:
             if self.shared:
                 self.shared.claim(1)
-            return await self._invoke(item)
+            result = await self._invoke(item)
+        if key and result.status == "success":
+            self._writes[key] = step.index
         return result
 
     async def _execute(
@@ -1036,6 +1070,7 @@ class AgentRun:
         state = self._resume
         if state:
             self.calls = state.calls
+            self._writes.update(state.writes)
             self._input, self._output = state.input_tokens, state.output_tokens
             self._started -= state.elapsed
             self.session.checkpoint = None
@@ -1117,3 +1152,4 @@ class AgentRun:
             self._answers = ()
             self._pending.clear()
             self._reads.clear()
+            self._writes.clear()

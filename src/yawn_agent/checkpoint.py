@@ -71,6 +71,7 @@ class Checkpoint:
     shared_id: str
     parent_id: str
     id: str = field(default_factory=lambda: uuid4().hex)
+    writes: tuple[tuple[str, int], ...] = ()
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
         if set(answers) - {p.id for p in self.waiting}:
@@ -92,6 +93,7 @@ class Checkpoint:
         opts = data["budget"]
         opts["batch"] = ToolLimits(**opts["batch"])
         data["budget"] = Budget(**opts)
+        data["writes"] = tuple((key, step) for key, step in data["writes"])
         for key in ("groups", "allowed", "seen"):
             if data[key] is not None:
                 data[key] = frozenset(data[key])
