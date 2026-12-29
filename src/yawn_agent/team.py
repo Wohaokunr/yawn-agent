@@ -1,17 +1,74 @@
-"""Dependency scheduling against explicit snapshots, with no global worker pool."""
+"""Dependency scheduling and concurrency limits owned by the caller."""
 
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager
 from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Hashable,
+        Iterable,
+        Mapping,
+    )
     from collections.abc import Set as AbstractSet
     from typing import Any
 
 T = TypeVar("T")
+
+
+class WorkerPool:
+    """Share capacity on one event loop, in arrival order among eligible keys.
+
+    The limits callback returns (total, per_key) on arrivals and releases.
+    Reducing a limit never interrupts work or discards existing reservations.
+    """
+
+    def __init__(self, limits: Callable[[], tuple[int, int]]) -> None:
+        self._limits = limits
+        self._active: Counter[Hashable] = Counter()
+        self._waiting: dict[asyncio.Event, Hashable] = {}
+
+    def _admit(self) -> None:
+        if not self._waiting:
+            return
+        total, per_key = self._limits()
+        if total < 1 or per_key < 1:
+            raise ValueError("Worker limits must be positive")
+        remaining = total - self._active.total()
+        for gate, key in tuple(self._waiting.items()):
+            if remaining <= 0:
+                break
+            if self._active[key] < per_key:
+                del self._waiting[gate]
+                self._active[key] += 1
+                remaining -= 1
+                gate.set()
+
+    @asynccontextmanager
+    async def slot(self, key: Hashable) -> AsyncIterator[None]:
+        """Acquire both limits together and release even if cancelled on wake."""
+        gate = asyncio.Event()
+        self._waiting[gate] = key
+        try:
+            self._admit()
+            await gate.wait()
+            yield
+        finally:
+            if not gate.is_set():
+                del self._waiting[gate]
+            else:
+                self._active[key] -= 1
+                if not self._active[key]:
+                    del self._active[key]
+                self._admit()
 
 
 def ready_tasks(
