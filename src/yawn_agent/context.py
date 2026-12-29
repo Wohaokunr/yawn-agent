@@ -285,6 +285,7 @@ def _edit(method: Callable[..., Any]) -> Any:
 
     def edit(rows: _History, *args: Any, **kwargs: Any) -> Any:
         rows._ends = None
+        rows._pins = []
         return method(rows, *args, **kwargs)
 
     return edit
@@ -293,12 +294,15 @@ def _edit(method: Callable[..., Any]) -> Any:
 class _History(list[Message]):
     """Session-owned list. One compact cumulative character offset per row."""
 
-    __slots__ = ("_ends", "_special")
+    __slots__ = ("_ends", "_opaque", "_pins", "_special", "_tool_chars")
 
     def __init__(self) -> None:
         super().__init__()
         self._ends: array[int] | None = array("Q", [0])
+        self._pins: list[int] = []
+        self._opaque = False
         self._special = 0
+        self._tool_chars = 0
 
     __setitem__ = _edit(list.__setitem__)
     __delitem__ = _edit(list.__delitem__)
@@ -331,56 +335,100 @@ class _History(list[Message]):
             ends = array("Q", [0])
         if not retain_continuations:
             pending = committed_rows(pending)
-        special = 0 if reset else self._special
         if any(m.calls or m.role == "tool" for m in pending):
             turns, _ = _units(pending, len(pending), committed=True)
-            if not turns or turns[-1][-1] != len(pending) - 1:
-                # Unfinished exchanges must stay intact across appends.
+            if not turns or any(
+                pending[i].role not in ("system", "developer")
+                for i in range(turns[-1][-1] + 1, len(pending))
+            ):
+                # A later append may complete the outstanding exchange.
                 rows = pending if reset else [*self, *pending]
                 self[:] = retain_history(rows, limit) if limit else rows
                 return
 
         self._ends = None  # Never reuse partially extended offsets after an error.
+        if reset:
+            self._pins.clear()
+            self._special = 0
+            self._opaque = False
         cost = ends[-1]
         for m in pending:
-            size = _chars(m)
-            pinned = m.role in ("system", "developer")
-            if not pinned:
+            if m.role in ("system", "developer"):
+                self._pins.append(len(ends) - 1)
+            else:
+                size = _chars(m)
                 cost += max(1, size)
+                # Retention charges at least one character. The model view
+                # charges zero for empty rows and clips *settled* tool results.
+                if not size or (m.role == "tool" and len(m.text) > self._tool_chars):
+                    self._special = cost
             ends.append(cost)
-            if pinned or m.continuation is not None:
-                special = -1  # Non-contiguous retention or opaque replay state.
-            elif special != -1 and (not size or m.calls or m.role == "tool"):
-                special = cost
+            if m.continuation is not None:
+                self._opaque = True
 
         if reset:
             list.clear(self)
         list.extend(self, pending)
-        self._ends, self._special = ends, special
+        self._ends = ends
         if limit and cost - ends[0] > limit:
-            if special == -1:
-                self[:] = retain_history(self, limit)
-                return
-            first = self._boundary(ends, limit)
-            list.__delitem__(self, slice(first))
-            del ends[:first]
+            first = self._boundary(bisect_left(ends, cost - limit))
+            if self._pins:
+                pinned = self._before(first)
+                list.__setitem__(self, slice(first), pinned)
+                ends[:first] = array("Q", [ends[first]]) * len(pinned)
+                self._pins = list(range(len(pinned))) + [
+                    i - first + len(pinned) for i in self._pins if i >= first
+                ]
+            else:
+                list.__delitem__(self, slice(first))
+                del ends[:first]
+            if self._opaque:
+                list.__setitem__(self, slice(None), committed_rows(self))
+                self._opaque = False
 
-    def _boundary(self, ends: array[int], available: int) -> int:
-        # Round a partial fit forward to the next turn. Consecutive user
-        # messages (e.g. announcements followed by a prompt) stay together.
-        first = bisect_left(ends, ends[-1] - available)
-        while 0 < first < len(self) and (
-            self[first].role != "user" or self[first - 1].role == "user"
-        ):
+    def _before(self, first: int) -> list[Message]:
+        return [self[i] for i in self._pins if i < first]
+
+    def _boundary(self, first: int) -> int:
+        # Pinned messages do not separate consecutive user inputs.
+        while 0 < first < len(self):
+            if self[first].role == "user":
+                prev = first - 1
+                while prev >= 0 and self[prev].role in ("system", "developer"):
+                    prev -= 1
+                if prev < 0 or self[prev].role != "user":
+                    break
             first += 1
         return first
 
-    def start(self, available: int) -> int | None:
-        """Exact window for a user-led request following ordinary nonempty history."""
+    def start(self, available: int) -> tuple[int, bool]:
+        """Complete suffix and whether its tool rows need local clipping."""
         ends = self._ends
-        if ends is None or not 0 <= self._special <= ends[0] or available < 0:
-            return None
-        return self._boundary(ends, available)
+        assert ends is not None
+        if self._pins:
+            available -= sum(_chars(self[i]) for i in self._pins)
+        if available < 0:
+            return (0 if len(self) == len(self._pins) else len(self)), True
+        minimum = ends[-1] - available
+        if self._special <= ends[0] or self._special < minimum:
+            return self._boundary(bisect_left(ends, minimum)), False
+
+        # Only near a zero-cost row or oversized tool do the two counts differ.
+        # Walk back to the first non-fitting row, never into the older prefix.
+        clip = False
+        first = len(self)
+        while first:
+            row = self[first - 1]
+            if row.role not in ("system", "developer"):
+                cost = _chars(row)
+                if row.role == "tool" and len(row.text) > self._tool_chars:
+                    cost -= len(row.text) - self._tool_chars
+                    clip = True
+                available -= cost
+                if available < 0:
+                    break
+            first -= 1
+        return self._boundary(first), clip
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -404,6 +452,62 @@ class ContextWindow:
     def __post_init__(self) -> None:
         if any(type(n) is not int or n <= 0 for n in (self.chars, self.tool_chars)):
             raise ValueError("Context limits must be positive integers")
+
+    def _select(
+        self,
+        prefix: tuple[Message, ...],
+        history: Sequence[Message],
+        tail: tuple[Message, ...],
+        resumed: int | None,
+    ) -> tuple[tuple[Message, ...], bool]:
+        """Select committed turns separately from the active, protected input."""
+        changed = False
+        if isinstance(history, _History):
+            if self.tool_chars < history._tool_chars:
+                history._ends = None
+            history._tool_chars = self.tool_chars
+        if (
+            isinstance(history, _History)
+            and history._ends is not None
+            and not self.summarize
+            and tail
+            and tail[0].role == "user"
+        ):
+            savings = 0
+            if any(m.calls or m.role == "tool" for m in tail):
+                _, batches = _units(tail, 0)
+                savings = sum(
+                    max(0, len(tail[i].text) - self.tool_chars)
+                    for batch in batches
+                    for i in batch[1:]
+                )
+            available = self.chars - sum(map(_chars, prefix + tail)) + savings
+            first, clip = history.start(available)
+            if first:
+                rows = history[first:]
+                if history._pins:
+                    rows[:0] = history._before(first)
+                if history._opaque:
+                    # A continuation is only valid before the first removed row.
+                    cut = next(
+                        i
+                        for i in range(first)
+                        if history[i].role not in ("system", "developer")
+                    )
+                    rows[cut:] = committed_rows(rows[cut:])
+                if any(m.continuation is not None for m in tail):
+                    tail = tuple(committed_rows(tail))
+                history = rows
+                changed = True
+            if not clip and not savings:
+                return (*prefix, *history, *tail), changed
+
+        messages = (*prefix, *history, *tail)
+        selected = self.fit(
+            messages,
+            protected_from=len(prefix) + (len(history) if resumed is None else resumed),
+        )
+        return selected, changed or selected is not messages
 
     def fit(
         self, messages: tuple[Message, ...], *, protected_from: int

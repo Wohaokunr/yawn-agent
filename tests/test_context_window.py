@@ -1,9 +1,11 @@
 import unittest
+from unittest.mock import patch
 
-from yawn_agent import Agent, ModelError, Reply
+from yawn_agent import Agent, ModelError, ReadCache, Reply, call_key, tool
 from yawn_agent.context import (
     ContextOverflow,
     ContextWindow,
+    _chars,
     compact_tools,
     retain_history,
 )
@@ -23,6 +25,96 @@ def batch(*ids):
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_settled_batches_do_not_force_a_rescan_or_forget_current_reads(self):
+        seen, calls = [], []
+
+        @tool
+        def read():
+            calls.append(1)
+            return "result"
+
+        class Model:
+            async def complete(self, request):
+                seen.append(request.messages)
+                if len(seen) <= 2:
+                    return Reply(
+                        tool_calls=(ToolCall("ab"[len(seen) - 1], "read", "{}"),)
+                    )
+                return Reply("ok")
+
+        window = ContextWindow(100)
+        session = Agent(Model(), [read], window=window).session(scope="s")
+        session._commit([Message("developer", "fixed")])
+        for i in range(400):
+            session._commit(
+                [Message("user", str(i)), *batch("a"), Message("assistant", "done")]
+            )
+        before = tuple(session.messages)
+        run = session.turn()
+        run.reads = ReadCache(call_key, lambda _: "duplicate")
+        with patch("yawn_agent.context._chars", wraps=_chars) as count:
+            result = await run.run("next")
+        self.assertEqual((result.text, result.reused, calls), ("ok", 1, [1]))
+        self.assertLess(count.call_count, 100)
+        tail = session.messages[len(before) :]
+        for rows, length in zip(seen, (1, 3, 5), strict=True):
+            self.assertEqual(
+                rows, window.fit((*before, *tail[:length]), protected_from=len(before))
+            )
+
+    async def test_indexed_clipping_keeps_the_same_turns_and_continuations_as_fit(self):
+        session = Agent(OfflineStub(), window=ContextWindow(100)).session()
+        session.retain_continuations = True
+        session._commit([Message("system", "pin", continuation=object())])
+        for i in range(4):
+            session._commit(
+                [
+                    Message("user", ""),
+                    Message("developer", str(i), continuation=object()),
+                    Message("user", "file", (Media("file", "path"),)),
+                    *batch("a", "b"),
+                    Message("assistant", "end", continuation=object()),
+                ]
+            )
+        history = session.messages
+        for tool_chars in (2, 20, 1):
+            for chars in (29, 47, 89, 300):
+                for exchange in ((), batch("c"), batch("c", "d")[:2]):
+                    window = ContextWindow(chars, tool_chars=tool_chars)
+                    tail = (Message("user", "now"), *exchange)
+                    rows = (*history, *tail)
+                    try:
+                        expected = window.fit(rows, protected_from=len(history))
+                    except ContextOverflow:
+                        with self.assertRaises(ContextOverflow):
+                            window._select((), history, tail, None)
+                        continue
+                    actual, compressed = window._select((), history, tail, None)
+                    self.assertEqual(compressed, expected is not rows)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(
+                        [row.continuation for row in actual],
+                        [row.continuation for row in expected],
+                    )
+                    session._commit([])
+
+    async def test_retention_tracks_interleaved_pins_and_consecutive_users(self):
+        session = Agent(OfflineStub(), window=ContextWindow(72)).session(
+            history_chars=52
+        )
+        reference = []
+        for i in range(20):
+            rows = [
+                Message("user", "first"),
+                Message("developer", str(i)),
+                Message("user", "second"),
+                *(batch("a") if i % 2 else []),
+                Message("assistant", "ok"),
+            ]
+            session._commit(rows)
+            reference = retain_history([*reference, *rows], 52)
+            self.assertEqual(session.messages, reference)
+
     async def test_retention_only_changes_successfully_committed_history(self):
         class Offline:
             async def complete(self, request):
