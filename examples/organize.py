@@ -320,8 +320,7 @@ async def organize(
             result = await session.run(inventory.text)
         else:
             assert state
-            if session.uncertain:
-                receipt = state.writes[-1]
+            if receipt := session.uncertain:
                 outcome = target.verify(receipt)
                 session.reconcile(receipt.id, outcome=outcome)
                 if session.uncertain:

@@ -25,6 +25,15 @@ def batch(*ids):
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_seeded_index_does_not_restore_private_continuations(self):
+        from yawn_agent import AgentSession
+
+        for cap in (100, None):
+            session = AgentSession(
+                [Message("assistant", "old", continuation=object())], history_chars=cap
+            )
+            self.assertIsNone(session.messages[0].continuation)
+
     async def test_settled_batches_do_not_force_a_rescan_or_forget_current_reads(self):
         seen, calls = [], []
 

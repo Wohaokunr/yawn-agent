@@ -225,6 +225,10 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                     changed != "permit", "v2" if changed == "version" else "v1"
                 ).resume()
                 self.assertEqual(result.reason, "revoked")
+                assert session.checkpoint
+                self.assertTrue(session.checkpoint.reconciliation_only)
+                self.assertFalse(session.checkpoint.history)
+                session.discard()
             self.assertEqual(len(model.requests), 2)
             self.assertFalse(session.checkpoint)
 
@@ -499,3 +503,20 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((effects, state.history[-1].text), ([1], "confirmed"))
         self.assertFalse(session.messages or run.result.committed)
+
+    async def test_clear_inside_persist_cannot_reinstall_approval(self):
+        def save():
+            raise AssertionError("obsolete write")
+
+        def persist(state):
+            session.clear()
+
+        session = Agent(Offline(write()), [tool(save, writes=True)]).session(
+            scope="owner",
+            review=lambda _: Wait("confirm", "ok?", "v1"),
+            persist=persist,
+        )
+        self.assertEqual((await session.run("private")).reason, "revoked")
+        self.assertFalse(session.messages or session.checkpoint)
+        with self.assertRaises(ValueError):
+            await session.resume()

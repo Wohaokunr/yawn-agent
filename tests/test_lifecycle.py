@@ -491,7 +491,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         assert session.uncertain is not None
-        self.assertEqual(session.uncertain.id, "op")
+        self.assertEqual(session.uncertain.call.id, "op")
+        self.assertNotEqual(session.uncertain.id, "op")
         with self.assertRaises(RuntimeError):
             session.clear()
         with self.assertRaises(RuntimeError):

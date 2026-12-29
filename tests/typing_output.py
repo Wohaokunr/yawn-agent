@@ -4,7 +4,16 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from yawn_agent import Agent, AgentRun, Model, Structured, Team, Tool, tool
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    Model,
+    Structured,
+    Team,
+    Tool,
+    WriteReceipt,
+    tool,
+)
 
 
 @dataclass
@@ -43,6 +52,10 @@ if TYPE_CHECKING:
         decisions = await Team({"a": chat}).collect({"a": "vote"}, output=output)
         assert_type(decisions["a"].require(), Answer)
 
+        assert_type(session.uncertain, WriteReceipt | None)
+        if receipt := session.uncertain:
+            session.reconcile(receipt.id, outcome="success")
+            session.reconcile(receipt.id, outcome="ok")  # pyright: ignore[reportArgumentType]
         await session.run("test", output=42)  # pyright: ignore[reportCallIssue,reportArgumentType]
         await group.collect({1: "wrong key"})  # pyright: ignore[reportArgumentType]
         await session.run("test", allowed_tools="private")  # pyright: ignore[reportArgumentType]

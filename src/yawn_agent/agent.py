@@ -28,7 +28,7 @@ from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
 from .schema import ArgumentError
 from .session import Agent, AgentSession
-from .team import bounded, cancel_and_join, run_concurrent
+from .team import _by_deadline, bounded, cancel_and_join, run_concurrent
 from .tools import (
     CallCheck,
     Invocation,
@@ -585,9 +585,15 @@ class AgentRun(Generic[T]):
             self._batch = None
             waiting = ()
         state = self._snapshot()
-        self._save(state)
+        if self.persist:
+            self._stage("persist")
+            self._save(state)
+            if not self._live():
+                state._consume()
+                raise _Revoked
         self.session.checkpoint = state
         if self.persist:
+            self._stage("waiting")
             await verify_waiting()
             if waiting and self._redirect():
                 raise _Revoked
@@ -750,7 +756,10 @@ class AgentRun(Generic[T]):
                         call = agent.model.complete(request)
                     else:
                         call = agent.complete(step)
+                    started = monotonic() if duration is not None else 0
                     report = await bounded(call, duration)
+                    if duration is not None and monotonic() - started >= duration:
+                        raise asyncio.TimeoutError
                     return step, report
                 except ModelError as exc:
                     report = exc
@@ -766,12 +775,12 @@ class AgentRun(Generic[T]):
             owner = None
 
     async def _run(
-        self, inference_only: bool, approved: tuple[Pending, ...]
+        self, inference_only: bool, approved: tuple[Pending, ...] | None
     ) -> AgentResult[T] | tuple[Message, T | None]:
         self._owner = asyncio.current_task()
         budget = self._budget
-        state = self._resume
-        if self._writes:
+        state = self._resume if approved is not None else None
+        if state and self._writes:
             self._offered = self._tools
             await self._verify_writes()
         operations = state.operations if state and not inference_only else ()
@@ -831,7 +840,10 @@ class AgentRun(Generic[T]):
                 minimum(remaining, budget.max_output_tokens),
                 settled_tools=self._settled,
             )
-            step, message = await self._request(step, feedback)
+            try:
+                step, message = await self._request(step, feedback)
+            except ContextOverflow:
+                return self._result("context_limit")
             await self._emit(
                 "model_done",
                 status=message.finish if message else "unavailable",
@@ -1239,8 +1251,10 @@ class AgentRun(Generic[T]):
                 )
             )
         if self.persist and self._live():
+            previous = self._phase
             self._stage("persist")
             self._save(self._snapshot())
+            self._stage(previous)
 
     def _completed(self, key: str, step: int) -> bool:
         if key:
@@ -1428,7 +1442,6 @@ class AgentRun(Generic[T]):
             start = len(outputs)
             end = batch.parallel_end(self._offered, width) if parallel else start
             if end > start + 1:
-                self._usage.calls += end - start
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch.items[start:end]
                 )
@@ -1562,26 +1575,35 @@ class AgentRun(Generic[T]):
             if message is not None:
                 self._pending.append(message)
             timeout = self._budget.seconds
-            if timeout is not None and state:
-                timeout -= state.elapsed
+            if timeout is not None:
+                timeout -= monotonic() - self._started
             with self.shared.active() if self.shared else nullcontext(None) as left:
                 timeout = minimum(timeout, left)
-                started = monotonic() if timeout is not None else 0
-                try:
-                    result = await bounded(self._run(inference_only, approved), timeout)
-                except Exhausted as exc:
-                    result = self._result(exc.reason)
-                except ContextOverflow:
-                    result = self._result("context_limit")
-                # Timed work yields before publication. Recheck after any validator.
-                if self.current is not None and (
-                    isinstance(result, tuple) or result.reason == "stop" or self._stream
-                ):
-                    self._stage("authorization")
-                    self._owner = asyncio.current_task()
-                    if timeout is not None:
-                        timeout -= monotonic() - started
-                    await bounded(self._authorize(), timeout)
+                deadline = (
+                    asyncio.get_running_loop().time() + timeout
+                    if timeout is not None
+                    else None
+                )
+                responses: tuple[Pending, ...] | None = approved
+                while True:
+                    try:
+                        result = await _by_deadline(
+                            self._run(inference_only, responses), deadline
+                        )
+                    except Exhausted as exc:
+                        result = self._result(exc.reason)
+                    if self.current is not None and (
+                        isinstance(result, tuple)
+                        or result.reason == "stop"
+                        or self._stream
+                    ):
+                        self._stage("authorization")
+                        self._owner = asyncio.current_task()
+                        await _by_deadline(self._authorize(), deadline)
+                    if not isinstance(result, tuple) or not self._inputs:
+                        break
+                    # The final check yielded to steering. Never replay the resumed batch.
+                    responses = None
             if not self._live():
                 raise _Revoked
             if self._control() == "cancel":
@@ -1633,8 +1655,7 @@ class AgentRun(Generic[T]):
             if self._writes and self.session.checkpoint is None:
                 if not self._live():
                     # A revoked run must not restore a grant or its private transcript.
-                    if not state or len(self._writes) > len(state.writes):
-                        self.session.checkpoint = self._snapshot()._detach()
+                    self.session.checkpoint = self._snapshot()._detach()
                 elif reason not in {"stop", "stopped"}:
                     self.session.checkpoint = self._snapshot()
             self._owner = None

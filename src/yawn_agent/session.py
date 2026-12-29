@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from .agent import AgentRun
     from .budget import SharedBudget
-    from .checkpoint import Checkpoint, Wait
+    from .checkpoint import Checkpoint, Wait, WriteReceipt
     from .context import ContextWindow
     from .engine import AgentResult, AgentRound
     from .events import Event
@@ -166,17 +166,17 @@ class AgentSession(Generic[T]):
             type(self.history_chars) is not int or self.history_chars < 1
         ):
             raise ValueError("Expected a positive history limit")
-        if self.history_chars and type(self.messages) is list:
-            # A manually seeded transcript gets the same index as a bound session.
-            seed, self.messages = self.messages, _History()
-            if seed:
-                self.messages.extend(seed)
-        elif (
+        if (
             self.messages
             and not self.retain_continuations
             and any(m.continuation is not None for m in self.messages)
         ):
             self.messages = committed_rows(self.messages)
+        if self.history_chars and type(self.messages) is list:
+            # A manually seeded transcript gets the same index as a bound session.
+            seed, self.messages = self.messages, _History()
+            if seed:
+                self.messages.extend(seed)
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
@@ -352,11 +352,12 @@ class AgentSession(Generic[T]):
             self.messages[0 if reset else len(self.messages) :] = rows
 
     @property
-    def uncertain(self) -> ToolCall | None:
+    def uncertain(self) -> WriteReceipt | None:
+        """The operation to verify. Its id, not call.id, belongs to the destination."""
         if self.checkpoint and self.checkpoint.writes:
             last = self.checkpoint.writes[-1]
             if last.status == "unknown":
-                return last.call
+                return last
         return None
 
     def reconcile(

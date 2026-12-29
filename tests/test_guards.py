@@ -318,3 +318,59 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         )
         handler.assert_awaited_once()
         self.assertEqual(session.messages[-1].text, "ok")
+
+    async def test_steer_while_checking_commit_obeys_remaining_budget(self):
+        for allowance in (5, 6):
+            model = Script(Reply("stale", tokens=5), Reply("updated", tokens=1))
+            authorized = False
+
+            def regenerate(text):
+                nonlocal authorized
+                authorized = True
+                return False
+
+            async def current():
+                if authorized and not receipts:
+                    receipts.append(run.steer("change", kind="correct"))
+                return True
+
+            receipts = []
+            run = AgentRun(
+                Agent(model, budget=Budget(tokens=allowance)),
+                current=current,
+                regenerate=regenerate,
+            )
+            result = await run.run("question")
+            self.assertEqual(result.tokens, allowance)
+            self.assertEqual(result.text, "updated" if allowance == 6 else "")
+            self.assertEqual(
+                receipts[0].status, "processed" if allowance == 6 else "unconsumed"
+            )
+            self.assertEqual(len(model.requests), allowance - 4)
+
+    async def test_late_authorization_cannot_publish(self):
+        ready = False
+
+        def regenerate(text):
+            nonlocal ready
+            ready = True
+            return False
+
+        async def current():
+            if ready:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+            return True
+
+        run = AgentRun(
+            Agent(Script(Reply("late", tokens=2)), budget=Budget(seconds=0.05)),
+            current=current,
+            regenerate=regenerate,
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await run.run("question")
+        assert run.result
+        self.assertEqual((run.result.tokens, run.result.phase), (2, "authorization"))
+        self.assertFalse(run.session.messages)
