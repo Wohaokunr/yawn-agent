@@ -45,6 +45,8 @@ class AgentRound:
 class AgentResult(Generic[T]):
     text: str = field(default="", repr=False, kw_only=False)
     reason: str = "stop"
+    phase: str = ""
+    committed: bool = False
     rounds: int = 0
     tokens: int | None = None
     planned: tuple[ToolCall, ...] = field(default=(), repr=False)

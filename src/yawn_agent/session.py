@@ -152,6 +152,7 @@ class AgentSession(Generic[T]):
     messages: list[Message] = field(default_factory=list, repr=False)
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
+    _draft: list[Message] | None = field(init=False, default=None, repr=False)
     _running: AgentRun | None = field(init=False, default=None, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
     _scope: str | None = field(init=False, default=None, repr=False)
@@ -179,7 +180,7 @@ class AgentSession(Generic[T]):
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
-        if self._running or self._revoked:
+        if self._running or self._draft is not None or self._revoked:
             raise RuntimeError("Cannot snapshot an active or revoked session")
         factory = self._factory
         if not factory or not self._scope:
@@ -345,13 +346,14 @@ class AgentSession(Generic[T]):
 
     def discard(self) -> None:
         """Explicitly abandon a known task, keeping committed conversation turns."""
-        if self._running or self.uncertain:
+        if self._running or self._draft is not None or self.uncertain:
             raise RuntimeError("Task is active or requires reconciliation")
         if self.checkpoint:
             self.checkpoint._consume()
             self.checkpoint = None
 
     def _invalidate(self) -> None:
+        self._draft = None
         self._epoch += 1
         if self.checkpoint and not self.checkpoint._spent:
             self.checkpoint._consume()

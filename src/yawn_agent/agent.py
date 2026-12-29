@@ -264,6 +264,7 @@ class AgentRun(Generic[T]):
 
     def _stage(self, phase: str) -> None:
         if self.on_event is None and self._stream is None:
+            self._phase = phase
             return
         now = monotonic()
         if self._phase:
@@ -1541,7 +1542,11 @@ class AgentRun(Generic[T]):
             waiting=waiting,
             task_id=self.task_id,
             elapsed=monotonic() - self._started,
-            writes=tuple(self._writes) if reason != "revoked" else (),
+            phase=self._phase,
+            committed=reason == "stop" and isinstance(self.agent, Agent),
+            writes=tuple(self._writes)
+            if reason not in {"revoked", "timeout", "failed", "cancelled"}
+            else (),
             **vars(self._usage),
         )
 
@@ -1549,9 +1554,13 @@ class AgentRun(Generic[T]):
         return await self._start(message, False)
 
     async def _start(
-        self, message: Message | str | None, inference_only: bool
+        self,
+        message: Message | str | None,
+        inference_only: bool,
+        *,
+        staged: bool = False,
     ) -> AgentResult[T]:
-        if self._started or self.session._running:
+        if self._started or self.session._running or self.session._draft is not None:
             raise RuntimeError("Run consumed or session busy")
         # Runs are configurable between turn() and run(). Check the final grant.
         self._check_binding()
@@ -1614,7 +1623,16 @@ class AgentRun(Generic[T]):
             if not self._live():
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
-                self.session._commit(self._pending, reset=state is not None)
+                if staged:
+                    # The seat remains busy until Team has accepted or rejected it.
+                    result = replace(result, committed=False)
+                    if self._writes:
+                        final = self._pending.pop()
+                        self.session.checkpoint = self._snapshot()
+                        self._pending.append(final)
+                    self.session._draft, self._pending = self._pending, []
+                else:
+                    self.session._commit(self._pending, reset=state is not None)
             self.result = result
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:
@@ -1626,12 +1644,17 @@ class AgentRun(Generic[T]):
             if revoked and not self.dry_run and self._epoch == self.session._epoch:
                 self.session._invalidate()
             why = "revoked" if revoked else "cancelled"
+            self.result = self._result(why)
             await self._emit(why)
             if not revoked and self._control() != "cancel":
                 raise
-            self.result = self._result(why)
             return self.result
-        except BaseException:
+        except BaseException as error:
+            self.result = self._result(
+                "timeout"
+                if isinstance(error, (asyncio.TimeoutError, TimeoutError))
+                else "failed"
+            )
             await self._emit("failed")
             raise
         finally:
@@ -1671,7 +1694,7 @@ class AgentRun(Generic[T]):
             if (
                 self.persist
                 and self.session.checkpoint
-                and not self.result
+                and reason in {"failed", "timeout", "cancelled"}
                 and not self.session.uncertain
             ):
                 self._save(self.session.checkpoint)

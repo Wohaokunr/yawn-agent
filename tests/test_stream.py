@@ -58,7 +58,8 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(read(), 1)
         self.assertTrue(model.released.is_set())
         self.assertFalse(session.messages)
-        self.assertIsNone(run.result)
+        assert run.result
+        self.assertEqual((run.result.reason, run.result.committed), ("cancelled", False))
         self.assertEqual((await session.run("retry")).text, "complete")
 
     async def test_early_disconnect_after_write_preserves_receipt(self):
