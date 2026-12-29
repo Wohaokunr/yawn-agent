@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0rc3 — local candidate
+
+- Append committed rows once, index cumulative sizes compactly and select ordinary text windows before building the request. Keep full validation for complex history.
+- Share batch preparation, replay and metering on resume. Expire retained callbacks, recheck final authority and reject malformed recovery data before claiming. Uncertain writes block clear and require an operation ID and verified outcome.
+- Pass a dataclass directly for typed turns. AgentResult accepts only its text positionally and derives exhausted from reason. Prepared hosts can require replayed evidence through settled_tools.
+- Team supports joining, steering active seats, bounded pooled collection, explicit delivery receipts and partial snapshots. Join already-stopping tasks with cancel_and_join(pending=...). Werewolf uses save format v2 and cumulative ballot evidence.
+- See [migration](docs/api-rc3.zh.md) and [measurements](docs/performance-rc3.zh.md). The matching host uses inference 0.1.12 and the unchanged 0.7.0rc1 adapter.
+
 ## 0.7.0rc2 — local candidate
 
 - Add typed per-turn outputs, request-only context, narrower limits and approved field-specific repairs. Suppress unvalidated streaming drafts.
