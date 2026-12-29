@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — local candidate
+
+- Bind typed functions and scoped tool groups to the same validation pass as prepared plans and previews. Show raw intent separately from static checks and live permission.
+- Run contiguous independent reads in order around serial writes. Stop identical failures and cache loops, block unverified writes and drain cancelled children.
+- Add scoped in-flight inputs, confirmation and external result receipts, data-only checkpoints, context windows, usage breakdowns and shared task budgets.
+- Stream events from one run and provide an offline file organizer in examples/organize.py. Existing Agent, AgentSession, RunPlan and explicit ToolSpec usage remains supported.
+
 ## 0.4.5 — local candidate
 
 Add read-only turn previews, explicit control tools at the call limit, a shared worker pool and argument normalization for prepared plans. Settle only completed calls on partial permission denial and discard the pending exchange if session access is revoked.
