@@ -242,6 +242,12 @@ class _Seat:
     worker: asyncio.Task | None = None
     pending: bool = True
 
+    @property
+    def current(self) -> Callable[[], Awaitable[bool]] | None:
+        factory = self.session._factory
+        assert factory is not None
+        return factory.keywords["current"]
+
 
 def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:
     """Keep execution facts even if the decision is no longer publishable."""
@@ -376,9 +382,7 @@ class Team(Generic[K]):
     ) -> bool:
         if not self._owns(name, member):
             return False
-        factory = member.session._factory
-        assert factory is not None
-        check = factory.keywords["current"]
+        check = member.current
         if check is None:
             return True
         if await _by_deadline(check(), deadline) is True:
@@ -567,8 +571,11 @@ class Team(Generic[K]):
         self._busy.update(members)
         try:
             await visit(work)
-            deadline = None if timeout is None else loop.time() + timeout
-            await visit(recheck)
+            # Without async guards the ownership pass below is the entire
+            # publication check. No second wave of tasks is necessary.
+            if any(seat.current is not None for seat in members.values()):
+                deadline = None if timeout is None else loop.time() + timeout
+                await visit(recheck)
             ordered = {}
             for key, member in members.items():
                 result = results.pop(key)
