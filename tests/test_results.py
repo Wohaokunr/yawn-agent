@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from examples.investigate import SIZE, investigate
-from yawn_agent import Agent, Reply, ToolCall, Wait, tool
+from yawn_agent import Agent, Reply, ToolCall, ToolOutput, Wait, tool
 from yawn_agent.results import Results
 
 
@@ -122,6 +122,42 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         after = await session.resume({result.waiting[0].id: True})
         self.assertEqual(
             (after.reason, calls, model.complete.await_count), ("revoked", [], 2)
+        )
+
+    async def test_failed_output_keeps_status_but_not_the_error_dump(self):
+        store = self.reopen()
+        error = "PRIVATE ERROR LOG\n" * 5000
+
+        @tool
+        def inspect():
+            return ToolOutput(error, status="failed")
+
+        def retry():
+            raise AssertionError("not approved")
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("a", "inspect", "{}"),)),
+            Reply(tool_calls=(ToolCall("b", "retry", "{}"),)),
+        ]
+        session = Agent(
+            model,
+            [
+                inspect,
+                tool(retry, confirm=lambda _: Wait("confirm", "retry?", store.scope)),
+            ],
+            project=store.project,
+        ).session(scope=store.scope, current=store.current)
+        waiting = await session.run("check")
+        state = session.checkpoint
+        assert state and waiting.reason == "waiting"
+        body = state.dumps(lambda snap: snap.scope == store.scope)
+        self.assertNotIn("PRIVATE", body)
+        self.assertLess(len(body), 4096)
+        summary = json.loads(model.complete.await_args.args[0].messages[-1].text)
+        self.assertEqual((summary["status"], summary["chars"]), ("failed", len(error)))
+        self.assertEqual(
+            (self.root / "store" / summary["ref"]).read_text(encoding="utf-8"), error
         )
 
     async def test_investigation_approved_and_declined(self):

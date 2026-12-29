@@ -146,12 +146,16 @@ class Results:
 
     def project(self, item: Invocation, result: ToolOutput) -> str:
         """Keep small outputs unchanged. Never shorten a failure into a success."""
-        if result.status != "success" or len(result.content) <= self._threshold:
+        if len(result.content) <= self._threshold:
             return result.content
-        ref = self.save(result.content)
-        return json.dumps(
-            {"ref": ref, "chars": len(result.content), "tool": item.call.name}
-        )
+        summary = {
+            "ref": self.save(result.content),
+            "chars": len(result.content),
+            "tool": item.call.name,
+        }
+        if result.status != "success":
+            summary["status"] = result.status
+        return json.dumps(summary)
 
     def query(
         self,
