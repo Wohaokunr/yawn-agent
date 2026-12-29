@@ -11,6 +11,7 @@ from inspect import iscoroutine
 from itertools import chain
 from typing import TYPE_CHECKING, Generic, TypeVar
 
+from .context import _History
 from .engine import AgentResult
 from .model import Message, ModelError
 
@@ -297,6 +298,8 @@ def _accept(
         elif not accepted:
             if backup is not None:
                 session.messages[:] = backup
+            elif isinstance(session.messages, _History):
+                session.messages.truncate(previous)
             else:
                 del session.messages[previous:]
             session.checkpoint = state

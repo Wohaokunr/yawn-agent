@@ -317,6 +317,16 @@ class _History(list[Message]):
     sort = _edit(list.sort)
     clear = _edit(list.clear)
 
+    def truncate(self, first: int) -> None:
+        """Undo a tentative append without invalidating the unchanged prefix."""
+        list.__delitem__(self, slice(first, None))
+        if self._ends is not None:
+            del self._ends[first + 1 :]
+            del self._pins[bisect_left(self._pins, first) :]
+            # Conservative hints only. A removed exception can at most trigger
+            # a local check within the visible suffix, never a prefix rescan.
+            self._special = min(self._special, self._ends[-1])
+
     def commit(
         self,
         pending: list[Message],

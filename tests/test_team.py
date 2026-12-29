@@ -1,12 +1,13 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from yawn_agent import (
     Agent,
     AgentRun,
     AgentSession,
     Budget,
+    ContextWindow,
     Message,
     ModelError,
     Reply,
@@ -16,6 +17,7 @@ from yawn_agent import (
     Wait,
     tool,
 )
+from yawn_agent.context import _chars
 from yawn_agent.team import WorkerPool, ready_tasks, run_team
 
 
@@ -422,6 +424,23 @@ class Members(unittest.IsolatedAsyncioTestCase):
 
         await check(None)
         await check(lambda *_: None)
+
+    async def test_rejected_suffix_does_not_recount_unlimited_history(self):
+        session = Agent(ReadModel(), window=ContextWindow(24)).session(scope="a")
+        team = Team({"a": session})
+        session.messages.extend(
+            [Message("user", "old"), Message("assistant", "ok")] * 100
+        )
+        await session.run("seed")
+        before = session.messages.copy()
+        with patch("yawn_agent.context._chars", wraps=_chars) as count:
+            for prompt in ("first", "second"):
+                result = await team.collect({"a": prompt}, on_result=lambda *_: False)
+                self.assertEqual(result["a"].reason, "rejected")
+                self.assertEqual(session.messages, before)
+            accepted = await team.collect({"a": "next"})
+        self.assertEqual(accepted["a"].text, "next")
+        self.assertLess(count.call_count, 40)
 
     async def test_commit_abort_and_rejection_restore_evicted_history(self):
         async def check(limit):
