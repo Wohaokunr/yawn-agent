@@ -128,6 +128,7 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
             {"text", *(part.kind for msg in request.messages for part in msg.media)}
         ),
         current=request.current,
+        token_budget=request.remaining_tokens,
     )
 
 
@@ -196,6 +197,10 @@ class InferenceModel:
                 result = await collect_stream(stream, on_text=on_text)
             return replace(reply(result), attempts=attempts)
         except InferenceError as exc:
+            if exc.kind in {"budget", "usage_missing"}:
+                return Reply(
+                    "", (), finish=exc.kind, attempts=attempts, **_counts(exc.usage)
+                )
             raise ModelError(exc.kind, attempts=attempts, **_counts(exc.usage)) from exc
         except ModelError as exc:
             exc.attempts = attempts

@@ -76,7 +76,7 @@ class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
                 (result.attempts, result.proposals, result.dispatched), (4, 1, 1)
             )
             self.assertEqual(client.usage["total_tokens"], 9)
-            self.assertEqual([c.max_tokens for c in calls], [10, 7, 7, 3])
+            self.assertEqual([c.max_tokens for c in calls], [10, 7, 5, 3])
             self.assertFalse(calls[-1].tools)
             self.assertEqual(writes, ["saved"])
 
@@ -106,3 +106,26 @@ class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(error.attempts, 1)
         Stream.close.assert_awaited_once()
+
+    async def test_retry_never_starts_on_unknown_or_exhausted_usage(self):
+        for charge, reason in [(None, "usage_missing"), (5, "budget"), (7, "budget")]:
+            counts = {} if charge is None else {"total_tokens": charge}
+
+            class Transport:
+                complete = AsyncMock(side_effect=InferenceError("server", usage=counts))
+
+            async with Client(
+                {"default": Route("m", "https://example.invalid", "k")},
+                transport=Transport(),
+                retries=2,
+            ) as client:
+                result = (
+                    await Agent(InferenceModel(client), budget=Budget(tokens=5))
+                    .session()
+                    .run("test")
+                )
+                self.assertEqual(
+                    (result.attempts, result.rounds, result.tokens, result.reason),
+                    (1, 1, charge, reason),
+                )
+                Transport.complete.assert_awaited_once()
