@@ -1,31 +1,39 @@
 """Organize a single fixture in a temporary workspace. No network or account."""
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
 from yawn_agent import (
     Agent,
-    AgentRun,
     AgentSession,
     Budget,
     Checkpoint,
     Event,
     Invocation,
+    ModelError,
     ModelRequest,
     Reply,
     SharedBudget,
     ToolCall,
+    ToolContext,
     Wait,
     tool,
 )
 
 
 class Offline:
+    disconnected = False
+
     async def complete(self, request: ModelRequest) -> Reply:
         last = request.messages[-1]
         if last.role == "tool":
+            if last.call_id == "move" and not self.disconnected:
+                self.disconnected = True
+                raise ModelError("offline", tokens=1)
             return Reply(last.text, tokens=3)
         if last.text == "List files":
             return Reply(tool_calls=(ToolCall("scan", "inventory", "{}"),), tokens=2)
@@ -46,26 +54,39 @@ async def organize(folder: Path) -> None:
         """List plain files directly in this workspace."""
         return ", ".join(p.name for p in folder.iterdir() if p.is_file())
 
-    def archive(name: Literal["notes.txt"]) -> str:
+    receipts: list[str] = []
+
+    def archive(name: Literal["notes.txt"], ctx: ToolContext) -> str:
         """Move the approved note into the archive."""
+        if target.exists():
+            raise FileExistsError
         (folder / name).rename(target)
+        receipts.append(ctx.operation_id)
         return f"Archived {name}"
 
     async def permit(call: ToolCall) -> bool:
-        return call.name == "inventory" or (source.is_file() and not target.exists())
+        # The host authorizes reading the receipt after the same file moved.
+        return call.name == "inventory" or (source.is_file() != target.is_file())
 
     def review(item: Invocation) -> Wait | None:
         if item.call.name == "archive":
             return Wait(
                 "confirm",
                 "Archive notes.txt?",
-                f"archive/notes.txt@{source.stat().st_mtime_ns}",
+                f"archive/notes.txt@{(source if source.exists() else target).stat().st_mtime_ns}",
             )
         return None
 
     def observe(event: Event) -> None:
         if event.kind in {"waiting", "tool_done", "end"}:
-            print(event.run_id[:6], event.kind, event.tool, event.status)
+            print(
+                event.task_id[:6],
+                event.run_id[:6],
+                event.step,
+                event.kind,
+                event.tool,
+                event.status,
+            )
 
     model = Offline()
     account = SharedBudget(Budget(rounds=6, tokens=30, tool_calls=2))
@@ -74,20 +95,19 @@ async def organize(folder: Path) -> None:
         (inventory, tool(archive, writes=True)),
         instructions="Organize only listed files.",
     )
-    session = AgentSession()
 
-    def turn() -> AgentRun:
-        return AgentRun(
-            assistant,
-            session,
+    def bind(checkpoint: Checkpoint | None = None) -> AgentSession:
+        return assistant.session(
             scope="demo",
             permit=permit,
             shared=account,
             review=review,
             on_event=observe,
+            checkpoint=checkpoint,
         )
 
-    run = turn()
+    session = bind()
+    run = session.turn()
     scout = run.child(
         Agent(model, (inventory,)), allowed_tools=frozenset({"inventory"})
     )
@@ -104,15 +124,41 @@ async def organize(folder: Path) -> None:
     stored = snapshot.dumps(
         lambda c: c.scope == "demo" and not any(m.media for m in c.history)
     )
-    claims = {snapshot.id: "demo"}
-    session = AgentSession(
-        checkpoint=Checkpoint.load(
-            stored, lambda owner, key: claims.pop(key, None) == owner
-        )
-    )
-    result = await turn().resume({confirmation.id: True})  # Simulated owner reply
-    assert result.tokens == 7 and target.is_file() and not source.exists()
-    answer = await turn().run("What changed?")
+    # Only the example owns storage. The live account stays in this process.
+    with closing(sqlite3.connect(folder / "claims.db")) as db:
+        db.execute("CREATE TABLE pending (owner TEXT, id TEXT PRIMARY KEY, body TEXT)")
+        with db:
+            db.execute(
+                "INSERT INTO pending VALUES (?,?,?)", ("demo", snapshot.id, stored)
+            )
+        session.discard()
+
+        def claim(owner: str, key: str) -> bool:
+            if owner != "demo":
+                return False
+            with db:
+                return (
+                    db.execute(
+                        "DELETE FROM pending WHERE owner=? AND id=?", (owner, key)
+                    ).rowcount
+                    == 1
+                )
+
+        (body,) = db.execute("SELECT body FROM pending WHERE owner='demo'").fetchone()
+        session = bind(Checkpoint.load(body, claim))
+        assert not claim("demo", snapshot.id)
+
+    try:
+        await session.resume({confirmation.id: True})
+    except ModelError as error:
+        assert str(error) == "offline" and session.checkpoint
+        assert not session.messages and len(receipts) == 1
+        result = await session.resume(inference_only=True)
+    else:
+        raise AssertionError("Expected the simulated disconnect")
+    assert result.tokens == 8 and target.is_file() and not source.exists()
+    assert receipts == [result.writes[0].id]
+    answer = await session.run("What changed?")
     assert answer.text == "Archived notes.txt" and account.calls == 2
     print(answer.text)
 

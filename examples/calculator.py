@@ -4,9 +4,6 @@ import asyncio
 
 from yawn_agent import (
     Agent,
-    AgentRun,
-    AgentSession,
-    Message,
     ModelRequest,
     Reply,
     Tool,
@@ -31,7 +28,7 @@ class CalculatorModel:
 async def add(args: dict[str, object]) -> str:
     a, b = args["a"], args["b"]
     if not isinstance(a, int) or not isinstance(b, int):
-        raise ValueError("Expected two integers")
+        raise TypeError("Expected two integers")
     return str(a + b)
 
 
@@ -46,9 +43,8 @@ async def main() -> None:
         },
     )
     definition = Agent(CalculatorModel(), (Tool(spec, add),))
-    session = AgentSession()
-    run = AgentRun(definition, session)
-    result = await run.run(Message("user", "14 + 28"))
+    run = definition.session().turn()
+    result = await run.run("14 + 28")
     assert result.text == "42"
     assert [e.kind for e in run.events] == ["model", "tool", "model"]
     print(result.text)

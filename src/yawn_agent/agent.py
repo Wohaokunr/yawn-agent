@@ -1267,4 +1267,5 @@ class AgentRun:
                 "end",
                 self._step,
                 status=self.result.reason if self.result else "interrupted",
+                tokens=self._tokens,
             )
