@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, replace
 from graphlib import TopologicalSorter
 from inspect import iscoroutine
 from itertools import chain
@@ -49,7 +50,9 @@ class WorkerPool:
     def __init__(
         self, limits: Callable[[], tuple[int, int]], *, max_waiting: int | None = None
     ) -> None:
-        if max_waiting is not None and (type(max_waiting) is not int or max_waiting < 0):
+        if max_waiting is not None and (
+            type(max_waiting) is not int or max_waiting < 0
+        ):
             raise ValueError("Expected a nonnegative waiting limit")
         self._limits = limits
         self._max_waiting = max_waiting
@@ -232,6 +235,61 @@ async def run_team(
         await cancel_and_join(active.values())
 
 
+@dataclass(slots=True)
+class _Seat:
+    session: AgentSession
+    epoch: int
+    worker: asyncio.Task | None = None
+    pending: bool = True
+
+
+def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:
+    """Keep execution facts even if the decision is no longer publishable."""
+    return replace(
+        result,
+        reason=reason,
+        text="",
+        value=None,
+        writes=(),
+        waiting=(),
+        planned=(),
+        checks=(),
+    )
+
+
+def _accept(
+    session: AgentSession,
+    result: AgentResult[T],
+    notify: Callable[[], bool | None] | None = None,
+) -> AgentResult[T]:
+    """Synchronously expose a consistent snapshot to the host or undo the append."""
+    pending, session._draft = session._draft, None
+    assert pending is not None
+    previous, epoch = len(session.messages), session._epoch
+    # Only a bounded transcript can evict earlier turns during this append.
+    backup = list(session.messages) if notify and session.history_chars else None
+    state, session.checkpoint = session.checkpoint, None
+    accepted = False
+    try:
+        session._commit(pending)
+        if notify is not None and notify() is False:
+            return _hidden(result, "rejected")
+        accepted = True
+        return replace(result, committed=True)
+    finally:
+        if session._epoch != epoch:
+            if state:
+                session.checkpoint = state._detach()
+        elif not accepted:
+            if backup is not None:
+                session.messages[:] = backup
+            else:
+                del session.messages[previous:]
+            session.checkpoint = state
+        elif state:
+            state._consume()
+
+
 class Team(Generic[K]):
     """Named, independent sessions. Only explicit host messages cross owners."""
 
@@ -241,7 +299,7 @@ class Team(Generic[K]):
         self._members = dict(sessions)
         self._check_members(self._members.values())
         self._pool = pool
-        self._busy: dict[K, tuple[AgentSession, int]] = {}
+        self._busy: dict[K, _Seat] = {}
 
     @staticmethod
     def _check_members(sessions: Iterable[AgentSession]) -> None:
@@ -262,7 +320,12 @@ class Team(Generic[K]):
 
     def join(self, name: K, session: AgentSession) -> None:
         """Bind an idle session explicitly. Never recycle a departed seat's history."""
-        if name in self._members or session._running or session._revoked:
+        if (
+            name in self._members
+            or session._running
+            or session._revoked
+            or session._draft is not None
+        ):
             raise ValueError("Use a free name and an idle, authorized session")
         self._check_members(chain(self._members.values(), (session,)))
         self._members[name] = session
@@ -270,11 +333,13 @@ class Team(Generic[K]):
     def leave(self, name: K) -> None:
         """Revoke running work and fence queued requests even on same-session rejoin."""
         session = self._members.pop(name)
-        self._busy.pop(name, None)
+        seat = self._busy.pop(name, None)
         if run := session._running:
             run.steer(kind="revoke", scope=run.scope)
         else:
-            session._epoch += 1
+            session._invalidate()
+            if seat and seat.worker and seat.worker is not asyncio.current_task():
+                seat.worker.cancel()
 
     def snapshot(self, *, only: Iterable[K] | None = None) -> dict[K, dict[str, Any]]:
         """Export idle members together, or just the seats committing a decision.
@@ -285,33 +350,37 @@ class Team(Generic[K]):
         if isinstance(only, (str, bytes)):
             raise TypeError("Pass an iterable of member names")
         names = self._members if only is None else dict.fromkeys(only)
-        if any(k in self._busy for k in names):
+        if any(k in self._busy and self._busy[k].pending for k in names):
             raise RuntimeError("Decision still pending")
         return {k: self[k].snapshot() for k in names}
 
-    def _member(self, name: K) -> tuple[AgentSession, int]:
+    def _member(self, name: K) -> _Seat:
         session = self[name]
-        return session, session._epoch
+        return _Seat(session, session._epoch)
 
-    def _owns(self, name: K, member: tuple[AgentSession, int]) -> bool:
-        session, epoch = member
+    def _owns(self, name: K, member: _Seat) -> bool:
+        session = member.session
         return (
             self._members.get(name) is session
-            and session._epoch == epoch
+            and session._epoch == member.epoch
             and not session._revoked
         )
 
     async def _current(
-        self, name: K, member: tuple[AgentSession, int], timeout: float | None = None
+        self, name: K, member: _Seat, timeout: float | None = None
     ) -> bool:
         if not self._owns(name, member):
             return False
-        factory = member[0]._factory
+        factory = member.session._factory
         assert factory is not None
         check = factory.keywords["current"]
-        return check is None or (
-            await bounded(check(), timeout) is True and self._owns(name, member)
-        )
+        if check is None:
+            return True
+        if await bounded(check(), timeout) is True:
+            return self._owns(name, member)
+        if self._busy.get(name) is member and self._owns(name, member):
+            member.session._invalidate()
+        return False
 
     async def tell(
         self, text: str, *, to: Iterable[K] | None = None
@@ -325,14 +394,19 @@ class Team(Generic[K]):
                 raise ModelError("revoked")
         # Check the entire broadcast before publishing, with no intervening await.
         for key, member in recipients.items():
-            session = member[0]
-            if not self._owns(key, member) or session.checkpoint:
+            session = member.session
+            if (
+                not self._owns(key, member)
+                or session.checkpoint
+                or session._draft is not None
+            ):
                 raise RuntimeError("Recipient left or waiting")
             if run := session._running:
                 run._check_steer(text, "note", run.scope)
         message = Message("user", text)
         receipts = {}
-        for key, (session, _) in recipients.items():
+        for key, member in recipients.items():
+            session = member.session
             if run := session._running:
                 receipts[key] = run.steer(text, scope=run.scope)
             else:
@@ -352,13 +426,17 @@ class Team(Generic[K]):
 
         Timeout covers admission, inference and authorization before on_result.
         The final access check for the aggregate has one more shared timeout.
-        Return True from synchronous on_result only after actual delivery.
+        Synchronous on_result accepts a decision with None (or True if delivered).
+        False rejects it. Without a callback only the final verified answers commit.
         """
         prompts = dict(prompts)
         members = {k: self._member(k) for k in prompts}
         if any(
-            k in self._busy or s._running or s.checkpoint
-            for k, (s, _) in members.items()
+            k in self._busy
+            or seat.session._running
+            or seat.session.checkpoint
+            or seat.session._draft is not None
+            for k, seat in members.items()
         ):
             raise RuntimeError("Member busy or waiting")
         width = (
@@ -371,82 +449,136 @@ class Team(Generic[K]):
         def remaining() -> float | None:
             return None if deadline is None else deadline - loop.time()
 
-        async def admitted(name: K) -> AgentRun[T] | None:
-            async with self._pool.slot(name) if self._pool else nullcontext():
-                member = members[name]
-                if not self._owns(name, member):
-                    return None
-                contract = (
-                    output(name)
-                    if callable(output) and not isinstance(output, type)
-                    else output
-                )
-                extra = context(name) if context else ()
-                if not self._owns(name, member):
-                    return None
-                run = member[0].turn(output=contract, context=extra)
-                await run.run(prompts[name])
-            return run if await self._current(name, member) else None
-
         async def work(name: K) -> None:
             member = members[name]
-            run = None
+            session = member.session
+            run: AgentRun[T] | None = None
+
+            async def admitted() -> str:
+                nonlocal run
+                if not self._owns(name, member):
+                    return "revoked"
+                async with self._pool.slot(name) if self._pool else nullcontext():
+                    if not self._owns(name, member):
+                        return "revoked"
+                    contract = (
+                        output(name)
+                        if callable(output) and not isinstance(output, type)
+                        else output
+                    )
+                    extra = context(name) if context else ()
+                    if not self._owns(name, member):
+                        return "revoked"
+                    run = session.turn(output=contract, context=extra)
+                    await run._start(prompts[name], False, staged=True)
+                if on_result is not None and not await self._current(name, member):
+                    return "revoked"
+                return ""
+
             try:
-                run = await bounded(admitted(name), remaining())
-                result = run.result if run else AgentResult(reason="revoked")
-                assert result is not None
+                reason = await bounded(admitted(), remaining())
             except asyncio.TimeoutError:
-                result = AgentResult(reason="timeout")
+                reason = "timeout"
+            except asyncio.QueueFull:
+                if run is not None:
+                    raise
+                reason = "queue_full"
             except ModelError:
-                result = AgentResult(reason="unavailable")
+                reason = "unavailable"
+            except asyncio.CancelledError:
+                if self._owns(name, member):
+                    raise
+                reason = "revoked"
             if not self._owns(name, member):
-                result = AgentResult(reason="revoked")
-            if self._busy.get(name) is member:
-                del self._busy[name]
-            if on_result:
+                reason = "revoked"
+            result: AgentResult[T] = (
+                run.result
+                if run and run.result
+                else AgentResult(reason=reason, phase="queue")
+            )
+            if reason:
+                result = _hidden(result, reason)
+
+            def notify() -> bool | None:
+                assert on_result is not None
                 ack = on_result(name, result)
                 if iscoroutine(ack):
                     ack.close()
+                if ack is not None and type(ack) is not bool:
                     raise TypeError("on_result must commit synchronously")
                 if (
                     ack is True
                     and result.reason == "stop"
-                    and run is not None
+                    and run
                     and self._owns(name, member)
                 ):
                     run._delivered()
+                return ack
+
+            if on_result is not None:
+                member.pending = False
+                if result.reason != "stop" and session._epoch == member.epoch:
+                    session._draft = None
+                if result.reason == "stop":
+                    result = _accept(session, result, notify)
+                else:
+                    notify()
             results[name] = result
 
         async def recheck(name: K) -> None:
-            if results[name].reason in {"revoked", "unavailable", "timeout"}:
+            result = results[name]
+            if result.reason in {
+                "revoked",
+                "unavailable",
+                "timeout",
+                "queue_full",
+                "rejected",
+            }:
                 return
             try:
                 if not await self._current(name, members[name], remaining()):
-                    results[name] = AgentResult(reason="revoked")
+                    results[name] = _hidden(result, "revoked")
             except asyncio.TimeoutError:
-                results[name] = AgentResult(reason="timeout")
+                results[name] = _hidden(result, "timeout")
             except ModelError:
-                results[name] = AgentResult(reason="unavailable")
+                results[name] = _hidden(result, "unavailable")
+            except asyncio.CancelledError:
+                if self._owns(name, members[name]):
+                    raise
+                results[name] = _hidden(result, "revoked")
 
         async def visit(each: Callable[[K], Awaitable[None]]) -> None:
             queue = iter(members)
 
             async def drain() -> None:
+                worker = asyncio.current_task()
+                assert worker is not None
                 for name in queue:
-                    await each(name)
+                    members[name].worker = worker
+                    try:
+                        await each(name)
+                    finally:
+                        members[name].worker = None
 
             await run_concurrent(drain() for _ in range(width))
 
         self._busy.update(members)
         try:
             await visit(work)
+            deadline = None if timeout is None else loop.time() + timeout
+            await visit(recheck)
+            ordered = {}
+            for key, member in members.items():
+                result = results[key]
+                if not self._owns(key, member):
+                    result = _hidden(result, "revoked")
+                elif on_result is None and result.reason == "stop":
+                    result = _accept(member.session, result)
+                ordered[key] = result
+            return ordered
         finally:
             for key, member in members.items():
                 if self._busy.get(key) is member:
                     del self._busy[key]
-        deadline = None if timeout is None else loop.time() + timeout
-        await visit(recheck)
-        return {
-            k: results[k] if self._owns(k, member) else AgentResult(reason="revoked")
-            for k, member in members.items()
-        }
+                    if member.session._epoch == member.epoch:
+                        member.session._draft = None

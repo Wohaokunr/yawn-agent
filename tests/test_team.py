@@ -284,6 +284,196 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Members(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_after_inference_keeps_cost_without_replaying_a_draft(self):
+        async def check(callback):
+            ended = False
+            blocked = True
+
+            def event(e):
+                nonlocal ended
+                ended |= e.kind == "end"
+
+            async def current():
+                if ended and blocked:
+                    await asyncio.Event().wait()
+                return True
+
+            model = AsyncMock()
+            model.complete.return_value = Reply(
+                "private", tokens=2, input_tokens=1, output_tokens=1, attempts=1
+            )
+            account = SharedBudget(Budget(tokens=12))
+            session = Agent(model).session(
+                scope="a", current=current, on_event=event, shared=account
+            )
+            team = Team({"a": session})
+            result = (
+                await team.collect({"a": "decide"}, timeout=0.1, on_result=callback)
+            )["a"]
+            self.assertEqual((result.reason, result.text), ("timeout", ""))
+            self.assertTrue(result.task_id)
+            self.assertFalse(result.committed)
+            self.assertEqual((result.tokens, result.rounds), (2, 1))
+            self.assertEqual(
+                (result.attempts, result.input_tokens, result.output_tokens), (1, 1, 1)
+            )
+            self.assertEqual((account.tokens, account.rounds), (2, 1))
+            self.assertEqual(team.snapshot()["a"]["messages"], [])
+            blocked = False
+            fresh = (await team.collect({"a": "decide"}))["a"]
+            self.assertTrue(fresh.committed)
+            self.assertEqual(
+                [m.text for m in model.complete.await_args.args[0].messages],
+                ["decide"],
+            )
+
+        await check(None)
+        await check(lambda *_: None)
+
+    async def test_commit_abort_and_rejection_restore_evicted_history(self):
+        async def check(limit):
+            session = Agent(ReadModel()).session(scope="a", history_chars=limit)
+            team = Team({"a": session})
+            await session.run("old")
+            before = team.snapshot()
+
+            def abort(name, result):
+                self.assertFalse(result.committed)
+                view = team.snapshot(only=[name])[name]["messages"]
+                self.assertEqual(view[-1]["text"], "new")
+                raise LookupError
+
+            with self.assertRaises(LookupError):
+                await team.collect({"a": "new"}, on_result=abort)
+            self.assertEqual(team.snapshot(), before)
+            rejected = (await team.collect({"a": "new"}, on_result=lambda *_: False))[
+                "a"
+            ]
+            self.assertEqual((rejected.reason, rejected.text), ("rejected", ""))
+            self.assertFalse(rejected.committed)
+            self.assertEqual(team.snapshot(), before)
+            self.assertTrue((await team.collect({"a": "new"}))["a"].committed)
+
+        await check(None)
+        await check(8)
+
+    async def test_pending_member_cannot_be_reused_or_change_recipient(self):
+        ended = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def current():
+            if ended.is_set() and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+            return True
+
+        agent = Agent(ReadModel())
+        session = agent.session(
+            scope="old",
+            current=current,
+            on_event=lambda e: ended.set() if e.kind == "end" else None,
+        )
+        team = Team({"a": session})
+        task = asyncio.create_task(team.collect({"a": "private"}))
+        await asyncio.wait_for(entered.wait(), 1)
+        with self.assertRaises(RuntimeError):
+            await session.run("other")
+        with self.assertRaises(RuntimeError):
+            await team.tell("update")
+        with self.assertRaises(RuntimeError):
+            session.snapshot()
+        team.leave("a")
+        team.join("a", agent.session(scope="fresh"))
+        old = (await asyncio.wait_for(task, 1))["a"]
+        self.assertEqual((old.reason, old.rounds, old.text), ("revoked", 1, ""))
+        self.assertFalse(old.committed or session.messages or team["a"].messages)
+        self.assertEqual((await team.collect({"a": "new"}))["a"].text, "new")
+
+    async def test_departure_releases_waiter_without_waiting_for_the_pool(self):
+        pool = WorkerPool(lambda: (1, 1), max_waiting=1)
+        agent = Agent(ReadModel())
+        team = Team({k: agent.session() for k in "AB"}, pool=pool)
+        async with pool.slot("other"):
+            task = asyncio.create_task(team.collect({"A": "private"}))
+            for _ in range(10):
+                if pool._waiting:
+                    break
+                await asyncio.sleep(0)
+            self.assertEqual(len(pool._waiting), 1)
+            self.assertEqual(
+                (await team.collect({"B": "try"}))["B"].reason, "queue_full"
+            )
+            team.leave("A")
+            self.assertEqual((await asyncio.wait_for(task, 1))["A"].reason, "revoked")
+            self.assertFalse(pool._waiting or team._busy)
+
+    async def test_rejected_result_with_confirmed_write_retains_recovery(self):
+        effects = []
+
+        def read():
+            effects.append("write")
+            return "private receipt"
+
+        agent = Agent(ReadModel(), [tool(read, writes=True)])
+        session = agent.session(scope="a")
+        team = Team({"a": session})
+
+        def reject(key, result):
+            self.assertEqual(result.writes[-1].status, "success")
+            self.assertFalse(team.snapshot(only=[key])[key]["pending"])
+            return False
+
+        hidden = (await team.collect({"a": "execute"}, on_result=reject))["a"]
+        self.assertEqual((hidden.reason, hidden.dispatched), ("rejected", 1))
+        self.assertFalse(hidden.writes or hidden.text or session.messages)
+        self.assertTrue(session.checkpoint)
+        self.assertEqual(session.checkpoint.writes[-1].status, "success")
+        self.assertEqual(session.checkpoint.history[-1].role, "tool")
+        with self.assertRaises(RuntimeError):
+            await team.collect({"a": "execute"})
+        self.assertTrue((await session.resume(inference_only=True)).committed)
+        self.assertEqual(effects, ["write"])
+
+    async def test_departure_before_or_during_acceptance_hides_write_payload(self):
+        async def check(action):
+            valid = True
+
+            def read():
+                return "private receipt"
+
+            def observe(event):
+                nonlocal valid
+                if event.kind == "end" and action == "guard":
+                    valid = False
+
+            async def current():
+                return valid
+
+            agent = Agent(ReadModel(), [tool(read, writes=True)])
+            session = agent.session(scope="a", current=current, on_event=observe)
+            team = Team({"a": session})
+            await team.tell("private notice")
+
+            def settle(key, result):
+                if action == "leave":
+                    team.leave(key)
+                elif action == "clear":
+                    session.clear()
+                else:
+                    self.assertEqual(result.reason, "revoked")
+                return False
+
+            result = (await team.collect({"a": "private"}, on_result=settle))["a"]
+            self.assertEqual((result.reason, result.dispatched), ("revoked", 1))
+            self.assertFalse(result.writes or result.text or session.messages)
+            state = session.checkpoint
+            self.assertTrue(state.reconciliation_only)
+            self.assertFalse(state.history or state.writes[0].call.name)
+            self.assertEqual(state.writes[0].status, "success")
+
+        for action in ("guard", "leave", "clear"):
+            await check(action)
+
     async def test_scoped_delivery_and_partial_failure(self):
         seen, events, settled = {}, [], []
         allowed = True
@@ -613,4 +803,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(committed, ["slow", "ok"])
         self.assertEqual(results["slow"].reason, "timeout")
         self.assertFalse(results["slow"].text)
+        self.assertTrue(results["slow"].committed)
+        self.assertEqual(results["slow"].rounds, 1)
+        self.assertEqual(team["slow"].messages[-1].text, "private")
         self.assertEqual(results["ok"].text, "public")
