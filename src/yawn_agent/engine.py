@@ -81,6 +81,24 @@ class Budget:
     max_output_tokens: int | None = None
     model_seconds: float | None = None
 
+    def tightened(self, original: Budget) -> Budget:
+        """Intersect live limits with the original grant across every dimension."""
+        return Budget(
+            rounds=min(self.rounds, original.rounds),
+            tool_calls=minimum(self.tool_calls, original.tool_calls),
+            seconds=minimum(self.seconds, original.seconds),
+            tokens=minimum(self.tokens, original.tokens),
+            max_output_tokens=minimum(
+                self.max_output_tokens, original.max_output_tokens
+            ),
+            model_seconds=minimum(self.model_seconds, original.model_seconds),
+            batch=ToolLimits(
+                min(self.batch.calls, original.batch.calls),
+                min(self.batch.arguments, original.batch.arguments),
+                min(self.batch.parallel, original.batch.parallel),
+            ),
+        )
+
     def remaining(
         self,
         *,
@@ -99,23 +117,7 @@ class Budget:
             or (tokens is not None and (type(tokens) is not int or tokens < 0))
         ):
             raise ValueError("Invalid cumulative usage")
-        cap = self
-        if original:
-            cap = Budget(
-                rounds=min(self.rounds, original.rounds),
-                tool_calls=minimum(self.tool_calls, original.tool_calls),
-                seconds=minimum(self.seconds, original.seconds),
-                tokens=minimum(self.tokens, original.tokens),
-                max_output_tokens=minimum(
-                    self.max_output_tokens, original.max_output_tokens
-                ),
-                model_seconds=minimum(self.model_seconds, original.model_seconds),
-                batch=ToolLimits(
-                    min(self.batch.calls, original.batch.calls),
-                    min(self.batch.arguments, original.batch.arguments),
-                    min(self.batch.parallel, original.batch.parallel),
-                ),
-            )
+        cap = self.tightened(original) if original else self
         if cap.seconds is not None and seconds >= cap.seconds:
             raise asyncio.TimeoutError
         if rounds >= cap.rounds or (

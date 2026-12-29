@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
+from inspect import iscoroutine
 from itertools import islice
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
@@ -14,7 +15,7 @@ from uuid import uuid4
 
 from .batch import Batch, RunPlan, ToolPlan, prepare
 from .budget import Exhausted, SharedBudget, accumulate
-from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
+from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt, paired_history
 from .context import ContextOverflow
 from .engine import AgentResult, AgentRound, minimum
 from .events import Event, Input, InputKind, Receipt, receive
@@ -62,6 +63,9 @@ class AgentRun:
     shared: SharedBudget | None = field(default=None, kw_only=True)
     persist: Callable[[Checkpoint], None] | None = field(
         default=None, kw_only=True, repr=False
+    )
+    _prefix: tuple[Reply, list[str]] | None = field(
+        default=None, init=False, repr=False
     )
     _suffix: tuple[ToolCall, ...] = field(default=(), init=False, repr=False)
     _parent: AgentRun | None = field(default=None, init=False, repr=False)
@@ -140,7 +144,7 @@ class AgentRun:
         self,
         agent: Agent,
         *,
-        allowed_tools: frozenset[str] = frozenset(),
+        allowed_tools: set[str] | frozenset[str] = frozenset(),
         checkpoint: Checkpoint | None = None,
     ) -> AgentRun:
         """Delegate an explicit subset of the parent's bindings, with an empty session."""
@@ -151,6 +155,7 @@ class AgentRun:
             or not isinstance(self.agent, Agent)
         ):
             raise ValueError("Delegation requires a live shared account")
+        allowed_tools = frozenset(allowed_tools)
         tools = {t.spec.name: t for t in agent.tools}
         if any(
             name not in self._tools or tools.get(name) is not self._tools[name]
@@ -421,7 +426,13 @@ class AgentRun:
             and self._control() != "revoke"
             and (
                 not self._parent
-                or (self._parent._live() and not self._parent._redirect())
+                or (
+                    self._parent._live()
+                    and not self._parent._redirect()
+                    and all(
+                        name in self._parent._tools for name in self.allowed_tools or ()
+                    )
+                )
             )
         )
 
@@ -472,27 +483,6 @@ class AgentRun:
 
     def _snapshot(self, operations: tuple[ToolCall, ...] = ()) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
-        history = [
-            replace(m, continuation=None) if m.continuation is not None else m
-            for m in self._pending
-        ]
-        paired = {
-            m.call_id for m in history[self._protected_from :] if m.role == "tool"
-        }
-        for receipt in self._writes:
-            if receipt.call.id not in paired:
-                history.append(Message("assistant", "", calls=(receipt.call,)))
-                history.append(
-                    Message(
-                        "tool",
-                        "Write completed."
-                        if receipt.status == "success"
-                        else "Write not executed."
-                        if receipt.status == "not_executed"
-                        else "Verify before retrying.",
-                        call_id=receipt.call.id,
-                    )
-                )
         bound = operations + tuple(w.call for w in self._writes)
         return Checkpoint(
             self.run_id,
@@ -505,7 +495,9 @@ class AgentRun:
             self._output,
             monotonic() - self._started,
             frozenset(self._seen),
-            tuple(history),
+            paired_history(
+                self._pending, self._protected_from, self._writes, self._prefix
+            ),
             self._protected_from,
             operations,
             self._answers if operations else (),
@@ -525,17 +517,50 @@ class AgentRun:
             task_id=self.task_id,
         )
 
-    async def _park(self, operations: tuple[ToolCall, ...] = ()) -> AgentResult:
+    def _save(self, state: Checkpoint) -> None:
+        if self.persist:
+            outcome = self.persist(state)
+            if outcome is not None:
+                if iscoroutine(outcome):
+                    outcome.close()
+                raise ValueError(
+                    "Persistence must commit synchronously and return None"
+                )
+
+    async def _park(
+        self, operations: tuple[ToolCall, ...] = (), batch: Batch | None = None
+    ) -> AgentResult:
         await self._authorize()
         self._stage("waiting")
-        state = self._snapshot(operations)
-        if self.persist:
-            self.persist(state)
-        self.session.checkpoint = state
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
             await self._emit("waiting", self._step, p.call, p.wait.kind)
         await self._emit("paused", self._step)
+        # An observer or a blocked subscriber may have changed the grant.
+        if batch and waiting:
+            proposals = {item.call.id: item for item, _ in batch}
+            for pending in waiting:
+                item = proposals[pending.call.id]
+                if self.permit and await self.permit(pending.call) is not True:
+                    raise _Revoked
+                if (
+                    self._tools_closed()
+                    or self._tools.get(item.call.name)
+                    is not self._offered.get(item.call.name)
+                    or self._review(item)[0] != pending.wait
+                ):
+                    raise _Revoked
+        await self._authorize()
+        if self._control() == "cancel":
+            return AgentResult(reason="cancelled")
+        if operations and self._redirect():
+            self._answers = ()
+            operations = waiting = ()
+        state = self._snapshot(operations)
+        self._save(state)
+        self.session.checkpoint = state
+        if self.persist:
+            await self._authorize()
         return AgentResult(
             reason="waiting" if waiting else "paused",
             rounds=self._rounds,
@@ -554,21 +579,23 @@ class AgentRun:
         if (
             not state
             or state._spent
-            or (inference_only and state.operations)
+            or (
+                inference_only
+                and state.operations
+                and (
+                    not state.writes
+                    or answers
+                    or any(p.wait.kind == "external" for p in state.waiting)
+                )
+            )
             or self.dry_run
             or not isinstance(self.agent, Agent)
             or state.scope != self.scope
-            or self.agent.budget.remaining(
-                rounds=0, tool_calls=0, seconds=0, original=state.budget
-            )[0]
-            != self.agent.budget
+            or self.agent.budget.tightened(state.budget) != self.agent.budget
             or state.allowed != self.allowed_tools
             or state.shared_id != (self.shared.id if self.shared else "")
             or state.parent_id != (self._parent.run_id if self._parent else "")
-            or any(
-                old and not live
-                for old, live in zip(state.guards, self._guards(), strict=True)
-            )
+            or state.guards != self._guards()
             or self._used
             or self.session._running
         ):
@@ -578,7 +605,27 @@ class AgentRun:
         bound = state.operations + tuple(w.call for w in state.writes)
         if state.binding != self._binding(bound) or len(state.binding) != len(bound):
             raise ValueError("Tool binding changed")
-        self._answers = state.respond(answers or {})
+        if any(p.wait.kind == "external" for p in state.waiting):
+            cap = self.agent.budget
+            _, left = cap.remaining(
+                rounds=state.rounds,
+                tool_calls=state.calls,
+                tokens=state.tokens,
+                seconds=state.elapsed,
+            )
+            if (
+                not left
+                or (
+                    left.tool_calls is not None
+                    and len(state.operations) > left.tool_calls
+                )
+                or len(state.operations) > cap.batch.calls
+                or any(len(c.arguments) > cap.batch.arguments for c in state.operations)
+            ):
+                raise ValueError(
+                    "Verify outstanding external operations before tightening limits"
+                )
+        self._answers = () if inference_only else state.respond(answers or {})
         self._resume = state
         self.task_id = state.task_id
         self._inference_only = inference_only
@@ -699,12 +746,13 @@ class AgentRun:
             if self._answers:
                 return await self._park(
                     message.tool_calls[self.calls - before :],
+                    batch,
                 )
             return None
 
         if remaining is not None and remaining <= 0:
             return end("budget")
-        if state and state.operations:
+        if state and state.operations and not self._inference_only:
             if self._rounds >= self._round_limit:
                 return end("budget")
             await self._authorize()
@@ -1012,6 +1060,21 @@ class AgentRun:
                 return await self._dispatch(item, write_key, review, queued=True)
         return await self._dispatch(item, write_key, review)
 
+    async def _recheck(self, item: Invocation, review: Wait | None, key: str) -> None:
+        if self.permit and await self.permit(item.call) is not True:
+            raise _Revoked
+        await self._authorize()
+        name = item.call.name
+        if (
+            self._tools_closed()
+            or self._review(item) != (review, key)
+            or (
+                isinstance(self.agent, Agent)
+                and self._tools.get(name) is not self._offered.get(name)
+            )
+        ):
+            raise _Revoked
+
     async def _dispatch(
         self,
         item: Invocation,
@@ -1039,15 +1102,7 @@ class AgentRun:
         await self._record(Event("tool", item.step.index, item.call.id, name))
         if queued or blocked or (self.on_event and isinstance(self.agent, Agent)):
             # Either the subscriber or a synchronous observer may change access.
-            if self.permit and await self.permit(item.call) is not True:
-                raise _Revoked
-            await self._authorize()
-            if (
-                self._tools_closed()
-                or self._review(item) != (review, write_key)
-                or (definition and self._tools.get(name) is not definition)
-            ):
-                raise _Revoked
+            await self._recheck(item, review, write_key)
         if not self._live():
             raise _Revoked
         if self._redirect():
@@ -1059,18 +1114,20 @@ class AgentRun:
             if self.persist:
                 # A crash anywhere after this atomic claim needs target evidence.
                 try:
-                    self._settle_write(item, write_key, "unknown", review)
+                    self._settle_write(
+                        item, write_key, "unknown", review, dispatched=False
+                    )
                 except BaseException:
                     # No call was made. An interrupted commit must be checked
                     # against the host's durable cursor before recovering.
                     self._writes.pop()
                     raise
-                if (
-                    not self._live()
-                    or self._redirect()
-                    or self._review(item) != (review, write_key)
-                ):
-                    raise _Revoked
+                await self._recheck(item, review, write_key)
+                if self._redirect():
+                    self._settle_write(
+                        item, write_key, "not_executed", dispatched=False
+                    )
+                    return ToolOutput("Superseded before dispatch.", status="denied")
         try:
             self._stage("execute")
             self._dispatched += 1
@@ -1123,9 +1180,13 @@ class AgentRun:
         key: str,
         status: Literal["success", "unknown", "not_executed"],
         review: Wait | None = None,
+        *,
+        dispatched: bool = True,
     ) -> None:
         if self._writes and self._writes[-1].id == item.operation_id:
-            self._writes[-1] = replace(self._writes[-1], status=status)
+            self._writes[-1] = replace(
+                self._writes[-1], status=status, dispatched=dispatched
+            )
         else:
             self._writes.append(
                 WriteReceipt(
@@ -1135,10 +1196,11 @@ class AgentRun:
                     status,
                     id=item.operation_id,
                     reference=review.reference if review else "",
+                    dispatched=dispatched,
                 )
             )
         if self.persist:
-            self.persist(self._snapshot(self._suffix))
+            self._save(self._snapshot(self._suffix))
 
     def _completed(self, key: str, step: int) -> bool:
         if key:
@@ -1363,6 +1425,7 @@ class AgentRun:
                 ):
                     break
                 if self.persist:
+                    self._prefix = (reply, outputs)
                     self._suffix = reply.tool_calls[item.index + 1 :]
                 result = await self._reviewed_call(item, batch)
                 if result is None:
@@ -1384,6 +1447,7 @@ class AgentRun:
                     else "stopped"
                 )
                 break
+        self._prefix = None
         if terminal != "unknown":
             self._suffix = ()
         await self._replay(reply, outputs)
@@ -1512,6 +1576,7 @@ class AgentRun:
             self.session._running = None
             self._resume = None
             self._answers = ()
+            self._prefix = None
             self._pending.clear()
             self._reads.clear()
             self._writes.clear()
@@ -1522,7 +1587,7 @@ class AgentRun:
                 and not self.result
                 and not self.session.uncertain
             ):
-                self.persist(self.session.checkpoint)
+                self._save(self.session.checkpoint)
             self._stage(self._phase)
             await self._emit(
                 "end",

@@ -62,9 +62,7 @@ class Tool:
     execute: Callable[[dict[str, object]], Awaitable[str | ToolOutput]]
     parallel_safe: bool = field(default=False, kw_only=True)
     group: str = field(default="", kw_only=True)
-    version: str = field(
-        default_factory=lambda: uuid4().hex, kw_only=True, compare=False
-    )
+    version: str = field(default="", kw_only=True, compare=False)
     discoverable: bool = field(default=True, kw_only=True)
     writes: bool = field(default=False, kw_only=True)
     confirm: Callable[[Invocation], Wait] | None = field(
@@ -85,7 +83,8 @@ class Tool:
         binding = json.dumps(
             (
                 self.spec.name,
-                self.version,
+                self.version or uuid4().hex,
+                self.context,
                 self.writes,
                 self.group,
                 bool(self.confirm),
@@ -216,7 +215,7 @@ def tool(
         spec,
         execute,
         group=group,
-        version=version or uuid4().hex,
+        version=version or "",
         writes=writes,
         parallel_safe=parallel_safe,
         discoverable=discoverable,

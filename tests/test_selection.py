@@ -109,6 +109,7 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(task, two, return_exceptions=True)
         self.assertTrue(one.uncertain)
         self.assertEqual(effects, ["write"])
+        assert definition._slots is not None
         self.assertFalse(definition._slots.locked())
 
     async def test_heartbeat(self):

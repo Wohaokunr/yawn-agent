@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from .engine import Budget
-from .model import Media, Message, ToolCall
+from .model import Media, Message, Reply, ToolCall
 from .tools import ToolLimits
 
 if TYPE_CHECKING:
@@ -56,6 +56,44 @@ class WriteReceipt:
     status: Literal["success", "unknown", "not_executed"]
     id: str = field(default_factory=lambda: uuid4().hex)
     reference: str = field(default="", repr=False)
+    dispatched: bool = True
+
+
+def paired_history(
+    messages: list[Message],
+    protected_from: int,
+    writes: list[WriteReceipt],
+    prefix: tuple[Reply, list[str]] | None,
+) -> tuple[Message, ...]:
+    """Drop provider state and pair committed operations even before replay."""
+    history = [
+        replace(m, continuation=None) if m.continuation is not None else m
+        for m in messages
+    ]
+    if prefix and prefix[1]:
+        reply, outputs = prefix
+        calls = reply.tool_calls[: len(outputs)]
+        history.append(Message("assistant", reply.content, calls=calls))
+        history.extend(
+            Message("tool", text, call_id=call.id)
+            for call, text in zip(calls, outputs, strict=True)
+        )
+    paired = {m.call_id for m in history[protected_from:] if m.role == "tool"}
+    for receipt in writes:
+        if receipt.call.id not in paired:
+            history.append(Message("assistant", "", calls=(receipt.call,)))
+            history.append(
+                Message(
+                    "tool",
+                    "Write completed."
+                    if receipt.status == "success"
+                    else "Write not executed."
+                    if receipt.status == "not_executed"
+                    else "Verify before retrying.",
+                    call_id=receipt.call.id,
+                )
+            )
+    return tuple(history)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -103,7 +141,10 @@ class Checkpoint:
         if last.status != "unknown" or outcome not in ("success", "not_executed"):
             raise ValueError("Expected a verified outcome")
         success = outcome == "success"
-        writes = (*self.writes[:-1], replace(last, status=outcome))
+        writes = (
+            *self.writes[:-1],
+            replace(last, status=outcome, dispatched=last.dispatched or success),
+        )
         text = "Verified completed." if success else "Verified not executed."
         history = tuple(
             replace(m, text=text)
@@ -114,7 +155,13 @@ class Checkpoint:
             for index, m in enumerate(self.history)
         )
         self._consume()
-        return replace(self, id=uuid4().hex, writes=writes, history=history)
+        return replace(
+            self,
+            id=uuid4().hex,
+            writes=writes,
+            history=history,
+            dispatched=self.dispatched + int(success and not last.dispatched),
+        )
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
         if set(answers) - {p.id for p in self.waiting}:
