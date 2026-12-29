@@ -328,7 +328,7 @@ class Team(Generic[K]):
         self,
         prompts: Mapping[K, str],
         *,
-        output: Structured[T] | Callable[[K], Structured[T]] | None = None,
+        output: Structured[T] | type[T] | Callable[[K], Structured[T]] | None = None,
         context: Callable[[K], Sequence[Message]] | None = None,
         timeout: float | None = None,
         on_result: Callable[[K, AgentResult[T]], bool | None] | None = None,
@@ -358,7 +358,11 @@ class Team(Generic[K]):
                 member = members[name]
                 if not self._owns(name, member):
                     return None
-                contract = output(name) if callable(output) else output
+                contract = (
+                    output(name)
+                    if callable(output) and not isinstance(output, type)
+                    else output
+                )
                 extra = context(name) if context else ()
                 if not self._owns(name, member):
                     return None

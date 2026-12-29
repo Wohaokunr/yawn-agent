@@ -461,8 +461,10 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await AgentRun(agent, session).run("retry")
         with self.assertRaises(ValueError):
-            session.reconcile("wrong")
-        session.reconcile("op")
+            session.reconcile("op", outcome="success")
+        assert session.checkpoint
+        session.reconcile(session.checkpoint.writes[-1].id, outcome="success")
+        session.discard()
         self.assertEqual((await AgentRun(agent, session).run("check")).text, "verified")
 
     async def test_revoke_while_model_blocked_settles_input_receipts(self):

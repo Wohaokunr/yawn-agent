@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 from .checkpoint import _encode, _messages
 from .context import _History, retain_history
 from .engine import Budget, minimum
+from .model import Message
+from .tools import Structured
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -19,8 +21,8 @@ if TYPE_CHECKING:
     from .context import ContextWindow
     from .engine import AgentResult, AgentRound
     from .events import Event
-    from .model import Message, Model, ModelRequest, ToolCall
-    from .tools import Invocation, Structured, Tool, ToolOutput
+    from .model import Model, ModelRequest, ToolCall
+    from .tools import Invocation, Tool, ToolOutput
 
 
 T = TypeVar("T")
@@ -39,10 +41,22 @@ class Agent(Generic[T]):
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
     project: Callable[[Invocation, ToolOutput], str] | None = None
 
-    output: Structured[T] | None = None
+    output: Structured[T] | type[T] | None = None
+    _prefix: tuple[Message, ...] = field(init=False, repr=False, compare=False)
+    _default_tools: dict[str, Tool] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tools", tuple(self.tools))
+        object.__setattr__(
+            self, "_default_tools", {t.spec.name: t for t in self.tools if not t.group}
+        )
+        object.__setattr__(
+            self,
+            "_prefix",
+            (Message("system", self.instructions),) if self.instructions else (),
+        )
+        if isinstance(self.output, type):
+            object.__setattr__(self, "output", Structured(self.output))
         if len({item.spec.name for item in self.tools}) != len(self.tools):
             raise ValueError("Duplicate tool definition")
 
@@ -68,7 +82,8 @@ class Agent(Generic[T]):
         agent = self
         if snapshot is not None:
             if (
-                snapshot.get("format") != 1
+                type(snapshot.get("format")) is not int
+                or snapshot["format"] != 1
                 or not scope
                 or snapshot["scope"] != scope
                 or snapshot["shared"] != (shared.id if shared else "")
@@ -151,29 +166,28 @@ class AgentSession(Generic[T]):
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
         if self._running or self._revoked:
             raise RuntimeError("Cannot snapshot an active or revoked session")
-        run = self.turn()
-        if not run.scope or run.scope != self._scope:
+        factory = self._factory
+        if not factory or not self._scope:
             raise ValueError("A recoverable conversation needs an owner scope")
-        assert isinstance(run.agent, Agent)
+        agent, options = factory.args[0], factory.keywords
+        allowed, shared = options["allowed_tools"], options["shared"]
         return {
             "format": 1,
-            "scope": run.scope,
-            "shared": run.shared.id if run.shared else "",
+            "scope": self._scope,
+            "shared": shared.id if shared else "",
             "pending": self.checkpoint.id if self.checkpoint else "",
-            "budget": asdict(run.agent.budget),
+            "budget": asdict(agent.budget),
             "history_chars": self.history_chars,
             "guards": [
-                run.current is not None,
-                run.permit is not None,
-                run.review is not None,
-                run.persist is not None,
+                options[name] is not None
+                for name in ("current", "permit", "review", "persist")
             ],
-            "groups": sorted(run.active_groups),
-            "unrestricted": run.allowed_tools is None,
+            "groups": sorted(options["active_groups"]),
+            "unrestricted": allowed is None,
             "tools": {
                 t.spec.name: t._binding
-                for t in run.agent.tools
-                if run.allowed_tools is None or t.spec.name in run.allowed_tools
+                for t in agent.tools
+                if allowed is None or t.spec.name in allowed
             },
             "messages": [
                 {
@@ -191,7 +205,7 @@ class AgentSession(Generic[T]):
     def turn(
         self,
         *,
-        output: Structured[U],
+        output: Structured[U] | type[U],
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
@@ -210,7 +224,7 @@ class AgentSession(Generic[T]):
     def turn(
         self,
         *,
-        output: Structured[Any] | None = None,
+        output: Structured[Any] | type[Any] | None = None,
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
@@ -221,7 +235,7 @@ class AgentSession(Generic[T]):
         run = self._factory(self)
         run._context_rows = tuple(context)
         if output is not None:
-            run._contract = output
+            run._contract = Structured(output) if isinstance(output, type) else output
         if budget is not None:
             run._budget = budget.tightened(run._budget)
         if allowed_tools is not None:
@@ -237,7 +251,7 @@ class AgentSession(Generic[T]):
         self,
         message: Message | str | None = None,
         *,
-        output: Structured[U],
+        output: Structured[U] | type[U],
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
@@ -299,20 +313,20 @@ class AgentSession(Generic[T]):
 
     def reconcile(
         self,
-        call_id: str,
+        operation_id: str,
         *,
-        outcome: Literal["success", "not_executed", "unknown"] | None = None,
+        outcome: Literal["success", "not_executed", "unknown"],
     ) -> None:
-        """Verify by operation id. The old call-id form closes the verified task."""
+        """Reconcile a destination-verified operation. Call IDs only pair messages."""
         state = self.checkpoint
-        if self._running or not state or not self.uncertain:
+        if (
+            self._running
+            or not state
+            or not self.uncertain
+            or state.writes[-1].id != operation_id
+        ):
             raise ValueError("No matching uncertain operation")
-        if outcome is None and self.uncertain.id == call_id:
-            state._consume()
-            self.checkpoint = None
-        elif outcome is None or state.writes[-1].id != call_id:
-            raise ValueError("Mismatched operation")
-        elif outcome != "unknown":
+        if outcome != "unknown":
             self.checkpoint = state.resolved(outcome)
 
     def discard(self) -> None:

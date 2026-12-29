@@ -1,9 +1,10 @@
+# pyright: reportUnnecessaryTypeIgnoreComment=error
 """Pyright checks. The assert_type import is for static checking only."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from yawn_agent import Agent, AgentRun, Model, Structured, Team
+from yawn_agent import Agent, AgentRun, Model, Structured, Team, Tool, tool
 
 
 @dataclass
@@ -16,6 +17,21 @@ if TYPE_CHECKING:
     async def check(model: Model) -> None:
         from typing_extensions import assert_type
 
+        @dataclass
+        class Note:
+            text: str
+
+        def total(values: list[int]) -> int:
+            return sum(values)
+
+        assert_type(tool(total), Tool)
+        direct = Agent(model, output=Answer).session()
+        other = Agent(model, output=Note).session()
+        assert_type((await direct.run("test")).require(), Answer)
+        assert_type((await direct.run("test", output=Note)).require(), Note)
+        group = Team({"a": direct, "b": other})
+        votes = await group.collect({"a": "one", "b": "two"}, output=Answer)
+        assert_type(votes["b"].require(), Answer)
         output = Structured(Answer)
         agent = Agent(model, output=output)
         session = agent.session()
@@ -26,3 +42,8 @@ if TYPE_CHECKING:
         assert_type((await chat.turn(output=output).run("test")).value, Answer | None)
         decisions = await Team({"a": chat}).collect({"a": "vote"}, output=output)
         assert_type(decisions["a"].require(), Answer)
+
+        await session.run("test", output=42)  # pyright: ignore[reportCallIssue,reportArgumentType]
+        await group.collect({1: "wrong key"})  # pyright: ignore[reportArgumentType]
+        await session.run("test", allowed_tools="private")  # pyright: ignore[reportArgumentType]
+        tool(42)  # pyright: ignore[reportArgumentType]

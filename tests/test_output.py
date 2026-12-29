@@ -144,3 +144,23 @@ class TypedDelivery(IsolatedAsyncioTestCase):
             "done",
         )
         self.assertFalse(model.complete.await_args.args[0].tools)
+
+    async def test_dataclass_shorthand_uses_the_same_contract_and_repairs(self):
+        from yawn_agent import Team
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply("{}"),
+            Reply('{"line":3}'),
+            Reply('{"evidence":[]}'),
+            Reply('{"line":5}'),
+        ]
+        s = Agent(model, output=Evidence).session()
+        self.assertEqual((await s.run("line")).require(), Evidence(3))
+        self.assertEqual((await s.run("next", output=Report)).require(), Report([]))
+        self.assertEqual(
+            (await Team({"a": s}).collect({"a": "vote"}, output=Evidence))[
+                "a"
+            ].require(),
+            Evidence(5),
+        )

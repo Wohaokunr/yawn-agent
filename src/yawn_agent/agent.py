@@ -175,6 +175,7 @@ class AgentRun(Generic[T]):
             raise ValueError("Prepared plans own their confirmation transactions")
         self._budget = self.agent.budget
         if isinstance(self.agent, Agent):
+            assert not isinstance(self.agent.output, type)
             self._contract = self.agent.output
             self.activate(*self.active_groups)
 
@@ -270,6 +271,9 @@ class AgentRun(Generic[T]):
         self.active_groups = frozenset(groups)
         self._selected = frozenset(names)
         self._reads.clear()
+        if not self.active_groups and not names and self.allowed_tools is None:
+            self._tools = self.agent._default_tools
+            return
         self._tools = {
             t.spec.name: t
             for t in self.agent.tools
@@ -1028,11 +1032,7 @@ class AgentRun(Generic[T]):
     ) -> tuple[Message, ...]:
         assert isinstance(self.agent, Agent)
         context = await self.agent.context(step) if self.agent.context else ()
-        prefix = (
-            (Message("system", self.agent.instructions),)
-            if self.agent.instructions
-            else ()
-        )
+        prefix = self.agent._prefix
         if self._contract:
             prefix += (Message("system", self._contract.instructions),)
         history = () if self._resume else self.session.messages
