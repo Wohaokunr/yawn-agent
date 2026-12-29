@@ -23,7 +23,7 @@ async def answer(model):
 
 Run [the complete file organizer](examples/organize.py) with `python -I examples/organize.py` after installing the wheel. The example uses a temporary directory, an offline model, a read-only delegate, an atomic host claim, a simulated approval and a disconnect after the file move. [Roundtable](examples/roundtable.py) runs a multi-turn discussion. Pass `--research` to share only an authorized research result with a writer. [The calculator](examples/calculator.py) shows the explicit schema API. An optional adapter, [InferenceModel](integrations/yawn-agent-inference/README.md), connects real providers.
 
-- `tool(fn)` accepts synchronous or asynchronous trusted functions with named scalar, homogeneous Literal or list arguments. Synchronous code runs on the event loop. Bind private resources with a closure. `Annotated[int, "Page number"]` supplies a description. The same static pass fills immutable function defaults before review and dispatch, retaining the original call. An optional parameter annotated `ToolContext` receives task, run and operation IDs at dispatch and is excluded from the schema. For writes, forward `ctx.operation_id` as an idempotency key where the destination supports it. Return a JSON-compatible value, text or a `ToolOutput`. For richer schemas use ToolSpec. `tool(fn, group="files").restrict(path=["notes.txt"])` narrows both the visible schema and actual validator.
+- `tool(fn)` accepts synchronous or asynchronous trusted functions with named scalar, homogeneous Literal or list arguments. Synchronous code runs on the event loop by default. Bind private resources with a closure. `Annotated[int, "Page number"]` supplies a description. The same static pass fills immutable function defaults before review and dispatch, retaining the original call. An optional parameter annotated `ToolContext` receives task, run and operation IDs at dispatch and is excluded from the schema. For writes, forward `ctx.operation_id` as an idempotency key where the destination supports it. Return a JSON-compatible value, text or a `ToolOutput`. For richer schemas use ToolSpec. `tool(fn, group="files").restrict(path=["notes.txt"])` narrows both the visible schema and actual validator.
 - `run.discover()` returns metadata. `run.activate("files")` changes optional groups in registration order for the next request. `allowed_tools` is the outer ceiling. The async `permit(call)` checks individual dispatches. The async `current()` checks live session access. Models should check `request.current` again after queueing and on every retry. Pass the actual permission source, never model-generated summaries.
 - `parallel_safe=True` promises independent, read-only, nonterminal operations. Only adjacent safe reads overlap, up to `ToolLimits(parallel=4)` by default. Writes, prepared plans, projection, caches and permission checks keep dispatch serial. Return ToolOutput for explicit status, retryability and early termination. A third identical failure, denial or cached read forces wrap-up. Retryable failures and fresh successful reads reset that streak.
 - Mark side effects with `writes=True`. A later round of the same task cannot replay a settled operation by changing the model call ID. Separate positions in the original ordered batch can both execute. Use a trusted review reference to distinguish resource versions. See recovery below.
@@ -53,7 +53,7 @@ async def save(session):
         return await session.resume(inference_only=True)
 ```
 
-- `resume()` continues with live tools and rechecks access to settled writes before sending history. `resume(inference_only=True)` disables all tools for this attempt and requires no pending handoff. It can still fail or run out of budget. Use a fresh `session.run(input)` after completion to intentionally repeat. `session.discard()` abandons a known pending task without clearing previous turns.
+- `resume()` continues with live tools and rechecks access to settled writes before sending history. `resume(inference_only=True)` disables all tools for this attempt and requires no pending external handoff. It can still fail or run out of budget. Use a fresh `session.run(input)` after completion to intentionally repeat. `session.discard()` abandons a known pending task without clearing previous turns.
 - `result.reason == "stop"` commits the final answer. `waiting` and `paused` keep checkpoints. `stopped` ends tool dispatch without committing a final assistant message. `budget`, `usage_missing` and `context_limit` stop further work. `cancelled` and `revoked` are control outcomes. External cancellation, timeouts and model exceptions propagate. Only verified operations are reusable. Failed output projection still leaves a success receipt. A failed final request counts as a round. Unknown usage blocks any token-capped continuation.
 - `unknown` or cancellation during a write requires verification even if the caller never received a result. Read `op = session.checkpoint.writes[-1]` when `session.uncertain` is present. After checking the destination, call `session.reconcile(op.id, outcome="success")` or use `"not_executed"` if the destination proves nothing happened. Then resume. `"unknown"` keeps the block. The older `reconcile(call_id)` closes the verified task and discards its continuation. A tool must return `status="failed"` only for a definite failure. Interrupted and cancelled write results are uncertain.
 - Use the same scope for the full conversation. Live authorization and review references must cover both dispatch and access to prior receipts. A revoked conversation with committed history requires `clear()` before reuse. Clearing also invalidates outstanding run objects. Do not use clearing to bypass verification.
@@ -80,9 +80,49 @@ For prepared tools, `normalize_arguments(name, properties, required, args, conve
 
 For an idempotent write, keep one `WriteLedger` per turn. Compute `key = call_key(name, normalized_arguments)` after authorization. `claim(key)` returns a detached previous result or reserves the operation and returns None. An active claim raises `WriteInProgress`. Only the claimant may `record(key, outcome)` and must `release(key)` in a finally block. Store uncertain outcomes when repeating the action would be unsafe. This is in-memory coordination within one event loop.
 
-## Upgrade from 0.5
+## New in 0.7.0rc1
 
-Use the 0.6 adapter with yawn-inference 0.1.10 or newer in the 0.1 series. Finish legacy checkpoints under their original version or reconcile them before migrating. The 0.6 loader rejects snapshots without task and operation identities. Run IDs change on resume. Correlate attempts by task ID. Model failures can now leave recoverable state after writes. Never automatically resubmit the original text. Keep native host transactions on RunPlan.
+Use ordinary sessions for conversations. Reuse the definition across independent owners, creating a fresh SharedBudget for each logical job. Once the job and its children are complete, drop the account. Reusing it across new jobs carries the old consumption forward. AgentRun owns one execution. A RunPlan owns native prompt assembly, replay and host policies. Both paths use AgentRun._run.
+
+```python
+from dataclasses import dataclass
+from yawn_agent import Agent, Structured, Wait, tool
+
+@dataclass
+class Summary:
+    lines: list[int]
+    conclusion: str | None = None
+
+async def investigate(model, allowed_lines):
+    report = Structured(Summary, validate=lambda r: set(r.lines) <= allowed_lines)
+    result = await Agent(model, output=report).session().run("Cite relevant lines")
+    if result.reason == "stop":
+        return result.value
+
+async def approve(model, save, scope, target_revision, ask):
+    def confirm(item):
+        return Wait("confirm", f"Save {item.arguments['name']}?", target_revision())
+    session = Agent(model, [tool(save, confirm=confirm)]).session(scope=scope)
+    result = await session.run("Save notes")
+    while result.waiting:
+        pending = result.waiting[0]
+        result = await session.resume({pending.id: await ask(pending.wait.prompt)})
+    return result
+```
+
+- The example assumes trusted host functions, a resource-bound revision and an authenticated decision. `confirm` marks a write. Choose either a per-tool confirmation or a session review. `tool` also accepts nested dataclasses, homogeneous enums, annotated fields and optionals. Defaults apply only to absent fields. Recursive shapes and ambiguous unions fail during registration. Unsupported factories require an explicit argument. Keep dataclass constructors pure. A constructor that changes approved fields prevents the handler from running. `Structured` uses a system instruction plus local validation. A bad draft gets at most one repair by default, subject to remaining limits. Tools stay closed for repairs. Deliver only after a successful final result, never a streaming preview.
+- `run.discover(query="archive", limit=5)` searches visible metadata. `run.activate(names=("archive",))` adds an exact optional selection to ungrouped tools. Rebind the same selection, groups, authority and scope on recovery. Refresh permissions before using discovery metadata. For blocking functions choose `tool(fn, thread_limit=2)` on one event loop. Cancellation waits for the worker thread to finish and keeps its slot until then. Bound external I/O in the handler. For queued tools recheck `await ctx.current()` with the injected ToolContext just before sending. Validate the resource at the destination as well. A timed-out write still needs verification.
+- `await ctx.progress(done, total, "read")` sends up to 32 numeric observations per invocation. Use non-sensitive stage codes. The steering queue accepts up to 32 data entries of 16,384 characters each, with pause, cancel and revoke reserved. After the platform confirms delivery, `await run.mark_delivered(result)` acknowledges processed receipts for that run. Across process exits, the host needs its own delivery ledger.
+- `result.rounds` counts entry into model or prepared plan calls. `attempts` requires explicit transport evidence and defaults to unknown after an unmetered call. `calls` retains the batch position accounting. `proposals`, `dispatched` and `reused` separately record proposals, executor entries and cache or receipt hits. Events report phase wall times in seconds when observed. Provider queue delays inside a host callback are included in that call. Missing billing fields remain unknown.
+- For large results bind `Agent(..., project=store.project).session(scope=store.scope, current=store.current)` with [Results](src/yawn_agent/results.py). Give each result set a private directory, owner, revision, absolute expiry and live permission check. A single writer maintains the sparse index. Keep the source under host control. Invalidate on changes, erase with `store.clear()` and revoke any snapshots. The default retains full results. The [20 MiB example](examples/investigate.py) includes bounded pages, real line verification and reviewed exports.
+
+## Upgrade and recovery contract
+
+Install the matching 0.7.0rc1 adapter and inference 0.1.11. [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Snapshot format 1 requires the new loader. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
+
+Bind `persist=job.save` to the session for durable writes. This synchronous transaction must check the current owner and cursor, atomically replace the record and return None, raising on failure. It saves the approved intent before dispatch, then updates each outcome. After a crash a pre-dispatch record is uncertain until verified by the target. Persist the reconciled state before proceeding. Use explicit tool versions across processes, rotating the version on any implementation, authority or binding change. Never transfer a live parent or shared account via a snapshot. After verification, inference-only recovery may also discard a pending local suffix. Resolve external handoffs separately. A host must seal success, manage expiry and revocation, and record delivery independently. See [organize](examples/organize.py) for SQLite claims and independent target evidence.
+
+Run `python -I examples/evaluate.py` from a checkout with the package installed. Use `--case B`, `--output new.json`, or `--failed previous.json`. [Replay](examples/replay.py) compares synthetic permits, denials and missing tools with no real effects. [Team review](examples/team_review.py) handles partial evidence and two bounded revisions.
 
 ## Local build
 

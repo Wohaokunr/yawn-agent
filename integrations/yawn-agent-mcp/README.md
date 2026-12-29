@@ -10,18 +10,28 @@
 from yawn_agent import Agent
 from yawn_agent_mcp import Stdio
 
+
 async def investigate(model, results, command, directory):
     async def allowed(name):
         return name == "query" and await results.current()
 
     async with Stdio(
-        "logs", command, cwd=directory, revision="log-query-v1",
-        allow={"query": "read"}, current=allowed,
+        "logs",
+        command,
+        cwd=directory,
+        revision="log-query-v1",
+        allow={"query": "read"},
+        current=allowed,
     ) as client:
         tools = await client.tools()
-        return await Agent(model, tools, project=results.project).session(
-            scope=results.scope, current=results.current,
-        ).run("根据已授权的日志定位异常。")
+        return (
+            await Agent(model, tools, project=results.project)
+            .session(
+                scope=results.scope,
+                current=results.current,
+            )
+            .run("根据已授权的日志定位异常。")
+        )
 ```
 
 服务只得到配置的命令行、工作目录和最小环境，其中 Windows 保留 SystemRoot 与 WINDIR。没有 shell、MCP 配置发现、网络传输、凭据继承或进程重启。**这不是进程沙箱。** 仅运行受信任且不派生常驻子进程的本地服务。若授权依赖账号、文件或项目，宿主必须在 `current` 及目标服务中检查这些条件，并在语义变更时更换 `revision`。需要限定参数值时，可在交给 Agent 前对已选工具调用 `restrict`。

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0rc1 — local candidate
+
+- Prepare context before charging an inference round. Separate transport attempts, proposals, dispatches, replay hits and usage. Drain children before releasing timed runs.
+- Add durable pre-dispatch claims and verified recovery. This release requires snapshot format 1. Finish or reconcile 0.6 tasks before upgrading.
+- Add typed tools and deliverables, exact tool selection, per-tool confirmation, bounded thread execution, progress and delivery acknowledgement. Optional Results stores long texts outside checkpoints.
+- Validate recovery, log investigation and team review offline with examples/evaluate.py. Install the separate MCP package only for trusted local processes.
+
 ## 0.6.0 — local candidate
 
 - Separate task, run, provider call and write identities. Preserve write outcomes across projection, model, cancellation and commit failures. Resolve unknown operations explicitly before recovery.

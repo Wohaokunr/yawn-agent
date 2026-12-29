@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0rc1 — local candidate
+
+Report transport attempts on replies and classified errors. Preserve the caller's attempt observer. Requires yawn-agent>=0.7.0rc1,<0.8 and yawn-inference>=0.1.11,<0.2.
+
 ## 0.6.0 — local candidate
 
 Map the request's reported usage to `ModelError` on classified failure, including failed retries and rejected streams. A resumed task keeps that charge. Requires `yawn-agent>=0.6.0,<0.7` and `yawn-inference>=0.1.10,<0.2`.
