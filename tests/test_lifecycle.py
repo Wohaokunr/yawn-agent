@@ -435,6 +435,39 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await AgentRun(plan).run()).reason, "stopped")
         self.assertEqual(calls, ["read", "read", "read", "finish"])
 
+    async def test_uncertain_write_preserves_exact_remaining_batch(self):
+        from yawn_agent import Checkpoint
+
+        actions = []
+        for durable in (False, True):
+            saved = []
+            actions.clear()
+
+            def save():
+                actions.append("save")
+                raise ConnectionError
+
+            def read():
+                actions.append("read")
+                return "checked"
+
+            calls = (ToolCall("1", "save", "{}"), ToolCall("2", "read", "{}"))
+            model = Model(Reply(tool_calls=calls, continuation=object()), Reply("ok"))
+            agent = Agent(model, [tool(save, writes=True), tool(read)])
+            session = agent.session(persist=saved.append if durable else None)
+            result = await session.run("go")
+            self.assertEqual(result.reason, "unknown")
+            state = session.checkpoint
+            assert state
+            for record in [*saved, state]:
+                loaded = Checkpoint.load(record.dumps(lambda _: True), lambda *_: True)
+                self.assertEqual(loaded.operations, calls[1:])
+                self.assertEqual(loaded.history[-1].call_id, "1")
+                self.assertIsNone(loaded.history[-2].continuation)
+            session.reconcile(result.writes[0].id, outcome="success")
+            self.assertEqual((await session.resume()).text, "ok")
+            self.assertEqual(actions, ["save", "read"])
+
     async def test_cancel_after_write_dispatch_requires_reconciliation(self):
         import asyncio
 

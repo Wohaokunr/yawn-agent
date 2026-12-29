@@ -173,6 +173,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_final_commit_rechecks_after_timed_join_or_validation(self):
         from dataclasses import dataclass
+
         from yawn_agent import Structured
 
         @dataclass

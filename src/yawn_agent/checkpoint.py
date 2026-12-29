@@ -79,6 +79,24 @@ class WriteReceipt:
     dispatched: bool = True
 
 
+def append_exchange(
+    history: list[Message],
+    reply: Reply,
+    outputs: list[str],
+    *,
+    continuation: object = None,
+) -> None:
+    """Pair only the completed prefix. Durable history never carries provider state."""
+    calls = reply.tool_calls[: len(outputs)]
+    history.append(
+        Message("assistant", reply.content, calls=calls, continuation=continuation)
+    )
+    history.extend(
+        Message("tool", text, call_id=call.id)
+        for call, text in zip(calls, outputs, strict=True)
+    )
+
+
 def paired_history(
     messages: Iterable[Message],
     protected_from: int,
@@ -91,13 +109,7 @@ def paired_history(
         for m in messages
     ]
     if prefix and prefix[1]:
-        reply, outputs = prefix
-        calls = reply.tool_calls[: len(outputs)]
-        history.append(Message("assistant", reply.content, calls=calls))
-        history.extend(
-            Message("tool", text, call_id=call.id)
-            for call, text in zip(calls, outputs, strict=True)
-        )
+        append_exchange(history, *prefix)
     paired = {m.call_id for m in history[protected_from:] if m.role == "tool"}
     for receipt in writes:
         if receipt.call.id not in paired:

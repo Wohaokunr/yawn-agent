@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .context import ContextWindow
     from .engine import AgentResult, AgentRound
     from .events import Event
-    from .model import Model, ModelRequest, ToolCall
+    from .model import Model, ModelRequest, ToolCall, ToolSpec
     from .tools import Invocation, Tool, ToolOutput
 
 
@@ -43,6 +43,7 @@ class Agent(Generic[T]):
 
     output: Structured[T] | type[T] | None = None
     _prefix: tuple[Message, ...] = field(init=False, repr=False, compare=False)
+    _specs: tuple[ToolSpec, ...] = field(init=False, repr=False, compare=False)
     _default_tools: dict[str, Tool] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -54,6 +55,9 @@ class Agent(Generic[T]):
             self,
             "_prefix",
             (Message("system", self.instructions),) if self.instructions else (),
+        )
+        object.__setattr__(
+            self, "_specs", tuple(t.spec for t in self._default_tools.values())
         )
         if isinstance(self.output, type):
             object.__setattr__(self, "output", Structured(self.output))
