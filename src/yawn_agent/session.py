@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 from .checkpoint import _encode, _messages
 from .context import _History, retain_history
 from .engine import Budget, minimum
-from .model import Message
+from .model import Message, committed_rows
 from .tools import Structured
 
 if TYPE_CHECKING:
@@ -140,7 +140,7 @@ class Agent(Generic[T]):
             persist=persist,
             on_event=on_event,
         )
-        if history_chars or agent.window:
+        if agent.window and history_chars is None:
             session.messages = _History()
         if snapshot is not None:
             session._commit(list(_messages(snapshot["messages"])))
@@ -165,6 +165,17 @@ class AgentSession(Generic[T]):
             type(self.history_chars) is not int or self.history_chars < 1
         ):
             raise ValueError("Expected a positive history limit")
+        if self.history_chars and type(self.messages) is list:
+            # A manually seeded transcript gets the same index as a bound session.
+            seed, self.messages = self.messages, _History()
+            if seed:
+                self.messages.extend(seed)
+        elif (
+            self.messages
+            and not self.retain_continuations
+            and any(m.continuation is not None for m in self.messages)
+        ):
+            self.messages = committed_rows(self.messages)
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
@@ -288,17 +299,16 @@ class AgentSession(Generic[T]):
     def _commit(self, pending: list[Message], *, reset: bool = False) -> None:
         """Append settled rows, or replace the transcript after checkpoint replay."""
         try:
-            rows = (
-                pending
-                if self.retain_continuations
-                else [
-                    replace(m, continuation=None) if m.continuation is not None else m
-                    for m in pending
-                ]
-            )
             if isinstance(self.messages, _History):
-                self.messages.commit(rows, self.history_chars, reset)
-            elif self.history_chars:
+                self.messages.commit(
+                    pending,
+                    self.history_chars,
+                    reset,
+                    retain_continuations=self.retain_continuations,
+                )
+                return
+            rows = pending if self.retain_continuations else committed_rows(pending)
+            if self.history_chars:
                 combined = rows if reset else [*self.messages, *rows]
                 self.messages[:] = retain_history(combined, self.history_chars)
             else:

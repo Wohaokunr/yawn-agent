@@ -7,6 +7,7 @@ from test_typed import Evidence
 from yawn_agent import (
     Agent,
     AgentRun,
+    AgentSession,
     Budget,
     Checkpoint,
     Message,
@@ -105,11 +106,36 @@ class SessionRecovery(IsolatedAsyncioTestCase):
         restored = agent.session(scope="A", snapshot=saved, current=current)
         with self.assertRaises(ValueError):
             await AgentRun(agent, restored, scope="A").run("bypass")
+        run = restored.turn()
+        run.current = None
+        with self.assertRaises(ValueError):
+            await run.run("removed guard")
         self.assertEqual((await restored.run("next")).reason, "revoked")
         model.complete.assert_awaited_once()
         session.clear()
         with self.assertRaises(ValueError):
             await AgentRun(agent, session, scope="B").run("other owner")
+
+    async def test_seeded_history_drops_opaque_state_unless_explicitly_retained(self):
+        model = AsyncMock()
+        model.complete.return_value = Reply("ok")
+        agent = Agent(model)
+        marker = object()
+        seed = Message("assistant", "old", continuation=marker)
+        for cap in (None, 100):
+            for retain in (False, True):
+                session = AgentSession(
+                    [seed], history_chars=cap, retain_continuations=retain
+                )
+                await AgentRun(agent, session).run("next")
+                self.assertIs(
+                    session.messages[0].continuation, marker if retain else None
+                )
+        session = agent.session(history_chars=100)
+        session.messages.append(seed)
+        await session.run("next")
+        self.assertIsNone(session.messages[0].continuation)
+        self.assertIs(seed.continuation, marker)
 
     async def test_unsettled_tokens_block_a_restored_capped_account(self):
         account = SharedBudget(Budget(tokens=10))

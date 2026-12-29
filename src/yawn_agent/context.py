@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .model import Message
+from .model import Message, committed_rows
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -313,7 +313,14 @@ class _History(list[Message]):
     sort = _edit(list.sort)
     clear = _edit(list.clear)
 
-    def commit(self, pending: list[Message], limit: int | None, reset: bool) -> None:
+    def commit(
+        self,
+        pending: list[Message],
+        limit: int | None,
+        reset: bool,
+        *,
+        retain_continuations: bool,
+    ) -> None:
         # Rebuild once after a host edit or a checkpoint restore. Appending
         # ordinary messages validates only the new, fully paired exchange.
         ends = self._ends
@@ -322,6 +329,8 @@ class _History(list[Message]):
                 pending = [*self, *pending]
             reset = True
             ends = array("Q", [0])
+        if not retain_continuations:
+            pending = committed_rows(pending)
         special = 0 if reset else self._special
         if any(m.calls or m.role == "tool" for m in pending):
             turns, _ = _units(pending, len(pending), committed=True)

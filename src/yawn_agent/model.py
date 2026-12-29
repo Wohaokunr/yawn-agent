@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 
@@ -30,6 +30,14 @@ class Message:
     calls: tuple[ToolCall, ...] = ()
     call_id: str = ""
     continuation: object = field(default=None, repr=False, compare=False)
+
+
+def committed_rows(messages: Iterable[Message]) -> list[Message]:
+    """Remove private provider state without cloning ordinary messages."""
+    return [
+        replace(m, continuation=None) if m.continuation is not None else m
+        for m in messages
+    ]
 
 
 @dataclass(frozen=True, slots=True, init=False)

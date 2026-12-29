@@ -159,24 +159,7 @@ class AgentRun(Generic[T]):
         self._epoch = self.session._epoch
         if self.allowed_tools is not None:
             self.allowed_tools = frozenset(self.allowed_tools)
-        # A manually constructed run may add guards, never drop the session grant.
-        bound = self.session._factory
-        if bound is not None:
-            options = bound.keywords
-            if (
-                self.agent is not bound.args[0]
-                or self.shared is not options["shared"]
-                or any(
-                    options[k] is not None and options[k] is not getattr(self, k)
-                    for k in ("current", "permit", "review", "persist")
-                )
-            ):
-                raise ValueError("Use the bound session's turn()")
-            ceiling = options["allowed_tools"]
-            if ceiling is not None and (
-                self.allowed_tools is None or not self.allowed_tools <= ceiling
-            ):
-                raise ValueError("Cannot expand session tools")
+        self._check_binding()
         if (self.review or self.persist) and not isinstance(self.agent, Agent):
             raise ValueError("Prepared plans own their confirmation transactions")
         self._budget = self.agent.budget
@@ -184,6 +167,24 @@ class AgentRun(Generic[T]):
             assert not isinstance(self.agent.output, type)
             self._contract = self.agent.output
             self.activate(*self.active_groups)
+
+    def _check_binding(self) -> None:
+        # A manually constructed run may add guards, never drop the session grant.
+        bound = self.session._factory
+        if bound is not None:
+            options = bound.keywords
+            if self.agent is not bound.args[0] or self.shared is not options["shared"]:
+                raise ValueError("Use the bound session's turn()")
+            for name in ("current", "permit", "review", "persist"):
+                if options[name] is not None and options[name] is not getattr(
+                    self, name
+                ):
+                    raise ValueError(f"Cannot replace session {name}")
+            ceiling = options["allowed_tools"]
+            if ceiling is not None and (
+                self.allowed_tools is None or not self.allowed_tools <= ceiling
+            ):
+                raise ValueError("Cannot expand session tools")
 
     @property
     def calls(self) -> int:
@@ -204,6 +205,7 @@ class AgentRun(Generic[T]):
             or not isinstance(self.agent, Agent)
         ):
             raise ValueError("Delegation requires a live shared account")
+        self._check_binding()
         allowed_tools = frozenset(allowed_tools)
         tools = {t.spec.name: t for t in agent.tools}
         if any(
@@ -1625,6 +1627,8 @@ class AgentRun(Generic[T]):
     ) -> AgentResult[T]:
         if self._started or self.session._running:
             raise RuntimeError("Run consumed or session busy")
+        # Runs are configurable between turn() and run(). Check the final grant.
+        self._check_binding()
         if isinstance(self.agent, RunPlan) and (
             message is not None or self.session.messages
         ):

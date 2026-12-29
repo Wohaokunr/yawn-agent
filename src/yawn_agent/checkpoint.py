@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from .engine import Budget
-from .model import Media, Message, Reply, ToolCall
+from .model import Media, Message, Reply, ToolCall, committed_rows
 from .tools import unique_json_fields
 
 if TYPE_CHECKING:
@@ -104,10 +104,7 @@ def paired_history(
     prefix: tuple[Reply, list[str]] | None,
 ) -> tuple[Message, ...]:
     """Drop provider state and pair committed operations even before replay."""
-    history = [
-        replace(m, continuation=None) if m.continuation is not None else m
-        for m in messages
-    ]
+    history = committed_rows(messages)
     if prefix and prefix[1]:
         append_exchange(history, *prefix)
     paired = {m.call_id for m in history[protected_from:] if m.role == "tool"}
