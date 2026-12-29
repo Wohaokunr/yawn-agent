@@ -79,6 +79,7 @@ class AgentRun:
     _stream: asyncio.Queue[Event | None] | None = field(
         default=None, init=False, repr=False
     )
+    _processed: list[Receipt] = field(default_factory=list, init=False, repr=False)
     _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
     _last_issue: str = field(default="", init=False, repr=False)
     _repairs: int = field(default=0, init=False)
@@ -162,6 +163,8 @@ class AgentRun:
                 and all(self._tools.get(name) is tools[name] for name in allowed_tools)
             )
 
+        if self.persist and any(tools[name].writes for name in allowed_tools):
+            raise ValueError("A delegated write needs its own durable owner")
         child = AgentRun(
             agent,
             AgentSession(checkpoint=checkpoint),
@@ -176,7 +179,9 @@ class AgentRun:
             active_groups=self.active_groups,
         )
         if self._selected:
-            child.activate(*self.active_groups, names=tuple(self._selected & allowed_tools))
+            child.activate(
+                *self.active_groups, names=tuple(self._selected & allowed_tools)
+            )
         child._parent = self
         return child
 
@@ -289,9 +294,10 @@ class AgentRun:
 
             async def visible() -> AsyncIterator[Event]:
                 async for event in receive(queue, task):
-                    if event.kind != "text" or (
+                    if event.kind not in {"text", "progress"} or (
                         self.session._epoch == self._epoch
-                        and self._control() != "revoke"
+                        and self._control() not in {"revoke", "cancel"}
+                        and not (self.result and self.result.reason == "cancelled")
                         and not (self.result and self.result.reason == "revoked")
                     ):
                         yield event
@@ -314,6 +320,12 @@ class AgentRun:
             raise ValueError("Empty input")
         if isinstance(self.agent, RunPlan) and kind not in {"cancel", "revoke"}:
             raise ValueError("Use the plan owner's native transcript")
+        if kind in {"pause", "cancel", "revoke"}:
+            for queued in self._inputs:
+                if queued.kind == kind:
+                    return queued.receipt
+        elif len(self._inputs) >= 32 or len(text) > 16384:
+            raise asyncio.QueueFull
         receipt = Receipt(self.run_id)
         self._inputs.append(Input(kind, text, receipt))
         if kind in {"cancel", "revoke"}:
@@ -348,7 +360,22 @@ class AgentRun:
     def _consume(self, count: int) -> None:
         for item in self._inputs[:count]:
             item.receipt._settle("processed")
+            self._processed.append(item.receipt)
         del self._inputs[:count]
+
+    async def mark_delivered(self, result: AgentResult) -> None:
+        """Host acknowledgement only after confirmed delivery of this exact result."""
+        if (
+            not self._closed
+            or result is not self.result
+            or result.reason != "stop"
+            or self.session._epoch != self._epoch
+            or (self.current and await self.current() is not True)
+        ):
+            raise ValueError("No matching completed delivery")
+        for receipt in self._processed:
+            receipt.delivered = True
+        self._processed.clear()
 
     def extend_rounds(self, limit: int) -> None:
         """Extend a live run after discovery without changing the reusable definition."""
@@ -747,6 +774,8 @@ class AgentRun:
                 message.finish != "stop" or not message.content.strip()
             ):
                 return end("empty" if message.finish == "stop" else "invalid_calls")
+            if self._stream is not None:
+                await self._authorize()
             self._consume(injected)
             if self._control() == "cancel":
                 return end("cancelled")
@@ -883,9 +912,38 @@ class AgentRun:
         tool = self._offered[item.call.name]
         args = item.arguments
         if tool.context:
-            context = ToolContext(self.task_id, self.run_id, item.operation_id)
+            reports = 0
+            active = True
+
+            async def report(done: int, total: int, stage: str) -> None:
+                nonlocal reports
+                if not active or reports >= 32 or self._redirect():
+                    return
+                await self._authorize()
+                if active and not self._redirect():
+                    reports += 1
+                    await self._record(
+                        Event(
+                            "progress",
+                            item.step.index,
+                            item.call.id,
+                            item.call.name,
+                            status=stage,
+                            completed=done,
+                            total=total,
+                            cancellable=tool._slots is None,
+                        ),
+                        retain=False,
+                    )
+
+            context = ToolContext(self.task_id, self.run_id, item.operation_id, report)
             args = {**args, tool.context: context}
-        value = await tool.execute(args)
+            try:
+                value = await tool.execute(args)
+            finally:
+                active = False
+        else:
+            value = await tool.execute(args)
         return value if isinstance(value, ToolOutput) else ToolOutput(value)
 
     def _append(self, reply: Reply, outputs: tuple[str, ...]) -> None:
@@ -1367,7 +1425,7 @@ class AgentRun:
                 result = await asyncio.wait_for(
                     self._run(), timeout=minimum(timeout, left)
                 )
-            if self._stream is not None:
+            if self._stream is not None and result.reason != "stop":
                 await self._authorize()
             if not self._live():
                 raise _Revoked

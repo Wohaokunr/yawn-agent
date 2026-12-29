@@ -39,6 +39,21 @@ class ToolContext:
     task_id: str
     run_id: str
     operation_id: str
+    _report: Callable[[int, int, str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    async def progress(self, done: int, total: int, stage: str) -> None:
+        """Report counts and a short, non-sensitive stage code."""
+        if (
+            type(done) is not int
+            or type(total) is not int
+            or not 0 <= done <= total
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,23}", stage)
+        ):
+            raise ValueError("Invalid progress")
+        if self._report:
+            await self._report(done, total, stage)
 
 
 @dataclass(frozen=True, slots=True)

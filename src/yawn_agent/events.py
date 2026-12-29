@@ -22,6 +22,9 @@ class Event:
     calls: int = 0
     text: str = field(default="", repr=False)
     task_id: str = ""
+    completed: int | None = None
+    total: int | None = None
+    cancellable: bool | None = None
 
 
 async def receive(
@@ -47,6 +50,7 @@ class Receipt:
     run_id: str
     id: str = field(default_factory=lambda: uuid4().hex, init=False)
     status: str = field(default="pending", init=False)
+    delivered: bool = field(default=False, init=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     async def wait(self) -> str:

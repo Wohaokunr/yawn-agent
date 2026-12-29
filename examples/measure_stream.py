@@ -13,8 +13,8 @@ async def measure() -> None:
         async def complete(self, request: ModelRequest) -> Reply:
             assert request.on_text is not None
             sending.set()
-            for _ in range(count):
-                await request.on_text("x")
+            for index in range(count):
+                await request.on_text(str(index))
             return Reply("done", tokens=3)
 
     run = Agent(Flood()).session().turn()
@@ -26,7 +26,10 @@ async def measure() -> None:
         seen = 0
         async for event in events:
             peak = max(peak, run._stream.qsize())
-            seen += event.kind == "text"
+            if event.kind == "text":
+                assert event.text == str(seen)
+                seen += 1
+        assert event.kind == "end" and event.status == "stop"
     assert seen == count and run.result and run.result.text == "done"
     print(f"deltas={seen} queued_peak={peak} audit={len(run.events)}")
 
