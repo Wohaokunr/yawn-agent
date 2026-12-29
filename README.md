@@ -1,5 +1,7 @@
 # yawn-agent
 
+[中文使用指南](docs/guide.zh.md) · [API 与迁移说明](docs/api-rc4.zh.md)
+
 Asynchronous agent runs, tool orchestration and model ports.
 
 Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. Bind one conversation with `session = agent.session()` and use `await session.run("Hello")` for each new task. `session.turn()` creates an addressable single-use `AgentRun` for streaming, steering and delegation. Explicit `AgentRun(agent, session)` remains supported. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
