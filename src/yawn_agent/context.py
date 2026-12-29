@@ -198,12 +198,12 @@ class ContextOverflow(ValueError):
 
 
 def _chars(message: Message) -> int:
-    return (
-        len(message.text)
-        + len(message.call_id)
-        + sum(len(c.id) + len(c.name) + len(c.arguments) for c in message.calls)
-        + sum(len(m.source) + len(m.format) for m in message.media)
-    )
+    size = len(message.text) + len(message.call_id)
+    for call in message.calls:
+        size += len(call.id) + len(call.name) + len(call.arguments)
+    for media in message.media:
+        size += len(media.source) + len(media.format)
+    return size
 
 
 def _units(
@@ -229,6 +229,7 @@ def _units(
             if turn[-1] < boundary:
                 turns.append(turn)
             turn = []
+        turn.append(index)
         end = index + 1
         if item.calls:
             pending = {call.id for call in item.calls}
@@ -249,7 +250,7 @@ def _units(
                 boundary = min(boundary, index)
             else:
                 batches.append(range(index, end))
-        turn.extend(range(index, end))
+            turn.extend(range(index + 1, end))
         index = end
     # The last turn may itself be the active request (e.g. run with no new input).
     if committed and turn and turn[-1] < boundary:
@@ -305,8 +306,11 @@ class ContextWindow:
         if type(protected_from) is not int or not 0 <= protected_from <= len(messages):
             raise ValueError("Invalid context boundary")
         turns, batches = _units(messages, protected_from)
+        sizes = list(map(_chars, messages))
+        total = sum(sizes)
+        if not batches and total <= self.chars:
+            return messages
         rows = list(messages)
-        total = sum(map(_chars, rows))
 
         def shrink(index: int, limit: int) -> None:
             nonlocal total
@@ -314,34 +318,40 @@ class ContextWindow:
             if len(item.text) > limit:
                 text = _shorten(item.text, limit)
                 rows[index] = replace(item, text=text, continuation=None)
-                total -= len(item.text) - len(text)
+                delta = len(item.text) - len(text)
+                total -= delta
+                sizes[index] -= delta
 
         for batch in batches:
             for index in batch[1:]:
                 shrink(index, self.tool_chars)
-        removed: set[int] = set()
+        removed = bytearray(len(rows))
         for unit in (*turns, *batches[:-1]):
             if total <= self.chars:
                 break
-            if unit[0] not in removed:
-                total -= sum(_chars(rows[i]) for i in unit)
-                removed.update(unit)
+            if not removed[unit[0]]:
+                for i in unit:
+                    total -= sizes[i]
+                    removed[i] = 1
         if total > self.chars and batches:
             for index in batches[-1][1:]:
-                if total <= self.chars or index in removed:
+                if total <= self.chars or removed[index]:
                     break
                 shrink(index, max(1, len(rows[index].text) - (total - self.chars)))
         if total > self.chars:
             raise ContextOverflow("Required messages exceed the character limit")
-        if not removed and all(a is b for a, b in zip(rows, messages)):
+        evicted = any(removed)
+        if not evicted and all(a is b for a, b in zip(rows, messages)):
             return messages
 
         summary = None
         marker = "[history] "
         space = self.chars - total - len(marker)
-        if removed and self.summarize and space > 0:
+        if evicted and self.summarize and space > 0:
             history = tuple(
-                replace(rows[i], media=(), continuation=None) for i in sorted(removed)
+                replace(row, media=(), continuation=None)
+                for i, row in enumerate(rows)
+                if removed[i]
             )
             text = self.summarize(history).strip()
             if text:
@@ -350,7 +360,7 @@ class ContextWindow:
         result = []
         changed = False
         for i, item in enumerate(rows):
-            if i in removed:
+            if removed[i]:
                 if summary is not None:
                     result.append(summary)
                     summary = None

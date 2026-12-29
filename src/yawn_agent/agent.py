@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
 from inspect import iscoroutine
-from itertools import islice
+from itertools import chain, islice
 from time import monotonic
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -109,6 +109,7 @@ class AgentRun(Generic[T]):
     _tools: dict[str, Tool] = field(init=False, repr=False)
     _selected: frozenset[str] = field(default_factory=frozenset, init=False)
     _offered: dict[str, Tool] = field(default_factory=dict, init=False, repr=False)
+    _history: tuple[Message, ...] = field(default=(), init=False, repr=False)
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
     calls: int = field(init=False, default=0)
@@ -268,12 +269,33 @@ class AgentRun(Generic[T]):
             )
         self._phase, self._since = phase, now
 
-    async def _record(self, event: Event, *, retain: bool = True) -> None:
-        event = replace(
-            event,
+    async def _record(
+        self,
+        kind: str,
+        step: int,
+        call_id: str = "",
+        tool: str = "",
+        *,
+        retain: bool = True,
+        status: str = "",
+        tokens: int | None = None,
+        completed: int | None = None,
+        total: int | None = None,
+        cancellable: bool | None = None,
+    ) -> None:
+        event = Event(
+            kind,
+            step,
+            call_id,
+            tool,
+            status=status,
+            tokens=tokens,
+            completed=completed,
+            total=total,
+            cancellable=cancellable,
             run_id=self.run_id,
             phase=self._phase,
-            timings=tuple(self._elapsed.items()) if event.kind == "end" else (),
+            timings=tuple(self._elapsed.items()) if kind == "end" else (),
             attempts=self._attempts,
             proposals=self._proposals,
             dispatched=self._dispatched,
@@ -304,14 +326,12 @@ class AgentRun(Generic[T]):
         if self.on_event is None and self._stream is None:
             return
         await self._record(
-            Event(
-                kind,
-                step,
-                call.id if call else "",
-                call.name if call else "",
-                status=status,
-                tokens=tokens,
-            ),
+            kind,
+            step,
+            call.id if call else "",
+            call.name if call else "",
+            status=status,
+            tokens=tokens,
             retain=False,
         )
 
@@ -536,7 +556,10 @@ class AgentRun(Generic[T]):
             monotonic() - self._started,
             frozenset(self._seen),
             paired_history(
-                self._pending, self._protected_from, self._writes, self._prefix
+                chain(self._history, self._pending),
+                self._protected_from,
+                self._writes,
+                self._prefix,
             ),
             self._protected_from,
             operations,
@@ -706,7 +729,7 @@ class AgentRun(Generic[T]):
         messages = ()
         if isinstance(agent, Agent):
             messages = await self._context(step)
-        await self._record(Event("model", step.index))
+        await self._record("model", step.index)
         if isinstance(agent, Agent) or shared:
             await self._authorize()
         # Nothing yields between the final offer, validation and commit. A
@@ -916,9 +939,7 @@ class AgentRun(Generic[T]):
                 checks, batch, reason = await self._prepare(message, step, self._seen)
                 if self.dry_run:
                     for call in calls:
-                        await self._record(
-                            Event("planned", step.index, call.id, call.name)
-                        )
+                        await self._record("planned", step.index, call.id, call.name)
                     return AgentResult(
                         message.content,
                         reason == "budget",
@@ -975,7 +996,13 @@ class AgentRun(Generic[T]):
         )
         if self._contract:
             prefix += (Message("system", self._contract.instructions),)
-        messages = (*prefix, *self._pending, *context, *self._context_rows)
+        messages = (
+            *prefix,
+            *self._history,
+            *self._pending,
+            *context,
+            *self._context_rows,
+        )
         if self._feedback:
             messages += (self._feedback,)
         if self.agent.window:
@@ -1043,16 +1070,14 @@ class AgentRun(Generic[T]):
                 if active and not self._redirect():
                     reports += 1
                     await self._record(
-                        Event(
-                            "progress",
-                            item.step.index,
-                            item.call.id,
-                            item.call.name,
-                            status=stage,
-                            completed=done,
-                            total=total,
-                            cancellable=tool._slots is None,
-                        ),
+                        "progress",
+                        item.step.index,
+                        item.call.id,
+                        item.call.name,
+                        status=stage,
+                        completed=done,
+                        total=total,
+                        cancellable=tool._slots is None,
                         retain=False,
                     )
 
@@ -1159,11 +1184,11 @@ class AgentRun(Generic[T]):
         elif source := self._reads.get(key):
             assert self.reads is not None
             self._reused += 1
-            await self._record(Event("reused", item.step.index, item.call.id, name))
+            await self._record("reused", item.step.index, item.call.id, name)
             self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
-        await self._record(Event("tool", item.step.index, item.call.id, name))
+        await self._record("tool", item.step.index, item.call.id, name)
         if queued or blocked or (self.on_event and isinstance(self.agent, Agent)):
             # Either the subscriber or a synchronous observer may change access.
             await self._recheck(item, review, write_key)
@@ -1324,11 +1349,9 @@ class AgentRun(Generic[T]):
         for check in checks:
             if check.reason in {"unavailable", "invalid_args"}:
                 await self._record(
-                    Event(
-                        "denied" if check.reason == "unavailable" else "invalid",
-                        step.index,
-                        check.call.id,
-                    )
+                    "denied" if check.reason == "unavailable" else "invalid",
+                    step.index,
+                    check.call.id,
                 )
             await self._emit("validated", step.index, check.call, check.schema)
         return checks, batch, reason
@@ -1372,7 +1395,7 @@ class AgentRun(Generic[T]):
         if self._completed(key, step.index):
             self._answers = tuple(pending.values())
             self._reused += 1
-            await self._record(Event("reused", step.index, call.id, call.name))
+            await self._record("reused", step.index, call.id, call.name)
             self._progress(item, "reused")
             return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
@@ -1481,7 +1504,7 @@ class AgentRun(Generic[T]):
                 continue
             call = item.call
             if rejection is not None:
-                await self._record(Event("denied", step.index, call.id))
+                await self._record("denied", step.index, call.id)
                 result = rejection
                 self._progress(
                     item,
@@ -1491,7 +1514,7 @@ class AgentRun(Generic[T]):
                 self._stage("authorization")
                 await self._emit("permission", step.index, call)
                 if self.permit is not None and await self.permit(call) is not True:
-                    await self._record(Event("denied", step.index, call.id))
+                    await self._record("denied", step.index, call.id)
                     await self._authorize()
                     terminal = "stopped"
                     break
@@ -1599,10 +1622,12 @@ class AgentRun(Generic[T]):
             )
             if isinstance(message, str):
                 message = Message("user", message)
-            self._pending = (
-                list(state.history) if state else self.session.messages.copy()
-            )
-            self._protected_from = state.protected_from if state else len(self._pending)
+            if state:
+                self._pending = list(state.history)
+                self._protected_from = state.protected_from
+            else:
+                self._history = tuple(self.session.messages)
+                self._protected_from = len(self._history)
             if message is not None:
                 self._pending.append(message)
             timeout = self._budget.seconds
@@ -1615,7 +1640,7 @@ class AgentRun(Generic[T]):
             if not self._live():
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
-                self.session._commit(self._pending)
+                self.session._commit(self._pending, history=self._history)
             self.result = self._result(result)
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:
@@ -1667,6 +1692,7 @@ class AgentRun(Generic[T]):
             self._resume = None
             self._answers = ()
             self._prefix = None
+            self._history = ()
             self._pending.clear()
             self._context_rows = ()
             self._feedback = None

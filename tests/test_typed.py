@@ -149,6 +149,34 @@ class TypedTools(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ArgumentError):
                 Structured(Order).parse(json.dumps(args["order"]))
 
+    def test_outer_constructor_cannot_replace_equivalent_nested_values(self):
+        @dataclass
+        class Row:
+            count: int
+            score: float
+            level: Level
+
+        @dataclass
+        class Table:
+            rows: list[Row]
+
+            def __post_init__(self):
+                setattr(self.rows[0], name, replacement)
+
+        contract = Structured(Table)
+        source = '{"rows":[{"count":1,"score":-0.0,"level":"warning"}]}'
+        for name, replacement in (
+            ("count", True),
+            ("count", 1.0),
+            ("score", 0.0),
+            ("level", "warning"),
+        ):
+            with (
+                self.subTest(field=name, value=replacement),
+                self.assertRaises(ArgumentError),
+            ):
+                contract.parse(source)
+
     async def test_user_factory_is_never_run_by_validation(self):
         calls = []
 

@@ -12,7 +12,7 @@ from .model import Media, Message, Reply, ToolCall
 from .tools import unique_json_fields
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 
 def _encode(value: Any) -> Any:
@@ -79,7 +79,7 @@ class WriteReceipt:
 
 
 def paired_history(
-    messages: list[Message],
+    messages: Iterable[Message],
     protected_from: int,
     writes: list[WriteReceipt],
     prefix: tuple[Reply, list[str]] | None,

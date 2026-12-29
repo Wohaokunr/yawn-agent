@@ -161,6 +161,14 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ContextOverflow):
             window.fit((*active[:3], active[2]), protected_from=3)
 
+    def test_evicting_a_clipped_batch_counts_its_savings_only_once(self):
+        history = (Message("user", "x"), *batch("a"), Message("user", "required"))
+        with self.assertRaises(ContextOverflow):
+            ContextWindow(7, tool_chars=1).fit(history, protected_from=3)
+        self.assertEqual(
+            ContextWindow(8, tool_chars=1).fit(history, protected_from=3), history[-1:]
+        )
+
     def test_fixed_content_and_media_cannot_be_cut_to_fit(self):
         image = Media("image", "image-reference")
         messages = (Message("developer", "keep"), Message("user", "now", (image,)))

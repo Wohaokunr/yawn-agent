@@ -268,20 +268,24 @@ class AgentSession(Generic[T]):
     ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
-    def _commit(self, pending: list[Message]) -> None:
-        """Apply the host's retention policy only to completed turns."""
+    def _commit(
+        self, pending: list[Message], *, history: tuple[Message, ...] = ()
+    ) -> None:
+        """Strip private provider state once, when each new message commits."""
         try:
-            kept = (
-                retain_history(pending, self.history_chars)
-                if self.history_chars
-                else pending
-            )
+            start = len(history)
+            kept = pending
+            if self.history_chars or not self._factory:
+                kept = [*history, *pending]
+                start = 0
+                if self.history_chars:
+                    kept = retain_history(kept, self.history_chars)
             if not self.retain_continuations:
                 kept = [
                     replace(m, continuation=None) if m.continuation is not None else m
                     for m in kept
                 ]
-            self.messages[:] = kept
+            self.messages[start:] = kept
         except BaseException:
             pending.pop()  # Never replay an uncommitted final reply.
             raise
