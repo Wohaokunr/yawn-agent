@@ -295,25 +295,26 @@ class AgentRun(Generic[T]):
             )
         self._phase, self._since = phase, now
 
-    async def _record(
+    async def _emit(
         self,
         kind: str,
-        step: int,
-        call_id: str = "",
-        tool: str = "",
-        *,
-        retain: bool = True,
+        call: ToolCall | None = None,
         status: str = "",
+        *,
+        retain: bool = False,
+        call_id: str = "",
         tokens: int | None = None,
         completed: int | None = None,
         total: int | None = None,
         cancellable: bool | None = None,
     ) -> None:
+        if not retain and self.on_event is None and self._stream is None:
+            return
         event = Event(
             kind,
-            step,
-            call_id,
-            tool,
+            self._step,
+            call.id if call else call_id,
+            call.name if call else "",
             status=status,
             tokens=tokens,
             completed=completed,
@@ -340,26 +341,6 @@ class AgentRun(Generic[T]):
         if self.on_event is not None:
             with suppress(Exception, asyncio.CancelledError):
                 self.on_event(event)
-
-    async def _emit(
-        self,
-        kind: str,
-        step: int,
-        call: ToolCall | None = None,
-        status: str = "",
-        tokens: int | None = None,
-    ) -> None:
-        if self.on_event is None and self._stream is None:
-            return
-        await self._record(
-            kind,
-            step,
-            call.id if call else "",
-            call.name if call else "",
-            status=status,
-            tokens=tokens,
-            retain=False,
-        )
 
     @asynccontextmanager
     async def stream(
@@ -388,8 +369,10 @@ class AgentRun(Generic[T]):
                     if event.kind not in {"text", "progress"} or (
                         self.session._epoch == self._epoch
                         and self._control() not in {"revoke", "cancel"}
-                        and not (self.result and self.result.reason == "cancelled")
-                        and not (self.result and self.result.reason == "revoked")
+                        and not (
+                            self.result
+                            and self.result.reason in {"cancelled", "revoked"}
+                        )
                     ):
                         yield event
 
@@ -435,14 +418,12 @@ class AgentRun(Generic[T]):
     def _control(self) -> str:
         if not self._inputs:
             return ""
-        for kind in ("revoke", "cancel", "pause"):
-            if any(item.kind == kind for item in self._inputs):
-                return kind
-        return ""
+        kinds = {item.kind for item in self._inputs}
+        return next((k for k in ("revoke", "cancel", "pause") if k in kinds), "")
 
     def _redirect(self) -> bool:
-        return any(
-            item.kind in {"correct", "cancel", "revoke", "pause"}
+        return bool(self._inputs) and any(
+            item.kind not in {"note", "member"} and item.receipt.status == "pending"
             for item in self._inputs
         )
 
@@ -471,6 +452,9 @@ class AgentRun(Generic[T]):
             or self.session._epoch != self._epoch
         ):
             raise ValueError("No matching completed delivery")
+        self._delivered()
+
+    def _delivered(self) -> None:
         for receipt in self._processed:
             receipt.delivered = True
         self._processed.clear()
@@ -524,11 +508,7 @@ class AgentRun(Generic[T]):
 
     async def _publish(self, text: str) -> None:
         await self._authorize()
-        if self._inputs and any(
-            i.kind in {"pause", "correct", "cancel", "revoke"}
-            and i.receipt.status == "pending"
-            for i in self._inputs
-        ):
+        if self._redirect():
             return
         if self._stream is not None:
             await self._stream.put(
@@ -629,8 +609,8 @@ class AgentRun(Generic[T]):
         self._stage("waiting")
         waiting = tuple(p for p in self._answers.values() if p.answer is None)
         for p in waiting:
-            await self._emit("waiting", self._step, p.call, p.wait.kind)
-        await self._emit("paused", self._step)
+            await self._emit("waiting", p.call, p.wait.kind)
+        await self._emit("paused")
 
         async def verify_waiting() -> None:
             if batch and waiting:
@@ -779,7 +759,7 @@ class AgentRun(Generic[T]):
             messages = (
                 await self._context(step, feedback) if isinstance(agent, Agent) else ()
             )
-            await self._record("model", step.index)
+            await self._emit("model", retain=True)
             meter = (
                 shared._meter if shared and shared.limit.tokens is not None else None
             )
@@ -821,6 +801,7 @@ class AgentRun(Generic[T]):
                     if shared:
                         shared.settle(report)
                     self._usage.settle(report)
+                    del report  # Break a ModelError -> traceback -> frame cycle.
         finally:
             owner = None
 
@@ -876,7 +857,7 @@ class AgentRun(Generic[T]):
 
             self._stage("prepare")
             injected = self._inject()
-            await self._emit("context", self._step)
+            await self._emit("context")
             stopped = self._tools_closed()
             final = (
                 stopped
@@ -907,14 +888,13 @@ class AgentRun(Generic[T]):
                 return self._result("context_limit")
             await self._emit(
                 "model_done",
-                step.index,
                 status=message.finish if message else "unavailable",
             )
             self._stage("authorization")
             await self._authorize()
             if message is None:
                 return self._result("unavailable")
-            await self._emit("budget", step.index, tokens=self._usage.tokens)
+            await self._emit("budget", tokens=self._usage.tokens)
             if message.finish not in {"stop", "tool_calls", "function_call"}:
                 return self._result(message.finish)
             if budget.tokens is not None and self._usage.tokens is not None:
@@ -993,7 +973,7 @@ class AgentRun(Generic[T]):
         calls = message.tool_calls
         if not resumed:
             for call in calls:
-                await self._emit("proposed", step.index, call)
+                await self._emit("proposed", call)
             if step.final and (
                 step.stopped_early
                 or isinstance(self.agent, Agent)
@@ -1007,7 +987,7 @@ class AgentRun(Generic[T]):
         )
         if self.dry_run:
             for call in calls:
-                await self._record("planned", step.index, call.id, call.name)
+                await self._emit("planned", call, retain=True)
             return self._result(
                 reason or "planned", message.content, planned=calls, checks=checks
             )
@@ -1054,7 +1034,7 @@ class AgentRun(Generic[T]):
             start = history.start(window.chars - sum(map(_chars, prefix + tail)))
             if start is not None:
                 if start:
-                    await self._emit("compressed", step.index)
+                    await self._emit("compressed")
                     return (*prefix, *history[start:], *tail)
                 return (*prefix, *history, *tail)
         messages = (*prefix, *history, *tail)
@@ -1073,7 +1053,7 @@ class AgentRun(Generic[T]):
                         if m.role == "tool" and id(m) not in retained
                     }
                 )
-                await self._emit("compressed", step.index)
+                await self._emit("compressed")
                 messages = selected
         return messages
 
@@ -1121,16 +1101,13 @@ class AgentRun(Generic[T]):
                 await run._authorize()
                 if binding is not None and not run._redirect():
                     reports += 1
-                    await run._record(
+                    await run._emit(
                         "progress",
-                        invocation.step.index,
-                        invocation.call.id,
-                        invocation.call.name,
+                        invocation.call,
                         status=stage,
                         completed=done,
                         total=total,
                         cancellable=definition._slots is None,
-                        retain=False,
                     )
 
             async def current() -> bool:
@@ -1241,11 +1218,11 @@ class AgentRun(Generic[T]):
         elif source := self._reads.get(key):
             assert self.reads is not None
             self._usage.reused += 1
-            await self._record("reused", item.step.index, item.call.id, name)
+            await self._emit("reused", item.call, retain=True)
             self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
-        await self._record("tool", item.step.index, item.call.id, name)
+        await self._emit("tool", item.call, retain=True)
         if queued or blocked or self.on_event:
             # Either the subscriber or a synchronous observer may change access.
             await self._recheck(item, review, write_key)
@@ -1284,9 +1261,7 @@ class AgentRun(Generic[T]):
         except OutputError:
             if write_key:
                 self._settle_write(item, write_key, "success")
-            await self._emit(
-                "tool_done", item.step.index, item.call, "projection_failed"
-            )
+            await self._emit("tool_done", item.call, "projection_failed")
             raise
         except BaseException as exc:
             status = (
@@ -1298,7 +1273,7 @@ class AgentRun(Generic[T]):
             )
             if write_key:
                 self._settle_write(item, write_key, "unknown")
-            await self._emit("tool_done", item.step.index, item.call, status)
+            await self._emit("tool_done", item.call, status)
             if status == "unknown" and isinstance(
                 exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)
             ):
@@ -1314,7 +1289,7 @@ class AgentRun(Generic[T]):
             self._settle_write(item, write_key, "not_executed")
         if isinstance(self.agent, Agent) and self.agent.project:
             result = replace(result, content=self.agent.project(item, result))
-        await self._emit("tool_done", item.step.index, item.call, result.status)
+        await self._emit("tool_done", item.call, result.status)
         if key is not None and result.cacheable:
             self._reads[key] = (item.call.id, item.step.index + 1)
         self._progress(
@@ -1409,12 +1384,12 @@ class AgentRun(Generic[T]):
         )
         for check in checks:
             if check.reason in {"unavailable", "invalid_args"}:
-                await self._record(
+                await self._emit(
                     "denied" if check.reason == "unavailable" else "invalid",
-                    step.index,
-                    check.call.id,
+                    call_id=check.call.id,
+                    retain=True,
                 )
-            await self._emit("validated", step.index, check.call, check.schema)
+            await self._emit("validated", check.call, check.schema)
         return checks, batch, reason
 
     def _review(self, item: Invocation) -> tuple[Wait | None, str]:
@@ -1455,7 +1430,7 @@ class AgentRun(Generic[T]):
         if self._completed(key, step.index):
             self._answers.pop(call.id, None)
             self._usage.reused += 1
-            await self._record("reused", step.index, call.id, call.name)
+            await self._emit("reused", call, retain=True)
             self._progress(item, "reused")
             return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
@@ -1484,7 +1459,7 @@ class AgentRun(Generic[T]):
         self._answers.pop(call.id, None)
         if approval and approval.answer is False:
             result = ToolOutput("Request declined.", status="denied")
-            await self._emit("denied", step.index, call)
+            await self._emit("denied", call)
             self._progress(item, "denied")
         elif approval and approval.wait.kind != "confirm":
             assert isinstance(approval.answer, str)
@@ -1500,7 +1475,7 @@ class AgentRun(Generic[T]):
                 and self.agent.project
             ):
                 result = replace(result, content=self.agent.project(item, result))
-            await self._emit("tool_done", step.index, call, approval.wait.kind)
+            await self._emit("tool_done", call, approval.wait.kind)
             self._progress(item, "")
         else:
             if self.shared:
@@ -1562,7 +1537,7 @@ class AgentRun(Generic[T]):
                 continue
             call = item.call
             if rejection is not None:
-                await self._record("denied", step.index, call.id)
+                await self._emit("denied", call_id=call.id, retain=True)
                 result = rejection
                 self._usage.calls = item.number
                 self._progress(
@@ -1571,9 +1546,9 @@ class AgentRun(Generic[T]):
                 )
             else:
                 self._stage("authorization")
-                await self._emit("permission", step.index, call)
+                await self._emit("permission", call)
                 if self.permit is not None and await self.permit(call) is not True:
-                    await self._record("denied", step.index, call.id)
+                    await self._emit("denied", call_id=call.id, retain=True)
                     await self._authorize()
                     terminal = "stopped"
                     break
@@ -1681,9 +1656,8 @@ class AgentRun(Generic[T]):
             self._started -= state.elapsed
             self.session.checkpoint = None
         try:
-            await self._emit(
-                "resumed" if state else "start", state.rounds if state else 0
-            )
+            self._step = self._usage.rounds
+            await self._emit("resumed" if state else "start")
             if isinstance(message, str):
                 message = Message("user", message)
             if state:
@@ -1714,13 +1688,13 @@ class AgentRun(Generic[T]):
             if revoked and not self.dry_run and self._epoch == self.session._epoch:
                 self.session._invalidate()
             why = "revoked" if revoked else "cancelled"
-            await self._emit(why, self._step)
+            await self._emit(why)
             if not revoked and self._control() != "cancel":
                 raise
             self.result = self._result(why)
             return self.result
         except BaseException:
-            await self._emit("failed", self._step)
+            await self._emit("failed")
             raise
         finally:
             if (
@@ -1734,18 +1708,14 @@ class AgentRun(Generic[T]):
             ):
                 self.session.checkpoint = self._snapshot(self._suffix)
             self._owner = None
+            reason = self.result.reason if self.result else "interrupted"
             for item in self._inputs:
-                item.receipt._settle(
-                    "processed"
-                    if self.result
-                    and {
-                        "pause": "paused",
-                        "cancel": "cancelled",
-                        "revoke": "revoked",
-                    }.get(item.kind)
-                    == self.result.reason
-                    else "unconsumed"
-                )
+                final = {
+                    "pause": "paused",
+                    "cancel": "cancelled",
+                    "revoke": "revoked",
+                }.get(item.kind)
+                item.receipt._settle("processed" if final == reason else "unconsumed")
             self._inputs.clear()
             self._last_issue = ""
             self.session._running = None
@@ -1758,7 +1728,7 @@ class AgentRun(Generic[T]):
             self._reads.clear()
             self._seen.clear()
             self._writes.clear()
-            if not self.result or self.result.reason != "stop":
+            if reason != "stop":
                 self._processed.clear()
             self._suffix = ()
             if (
@@ -1771,7 +1741,6 @@ class AgentRun(Generic[T]):
             self._stage(self._phase)
             await self._emit(
                 "end",
-                self._step,
-                status=self.result.reason if self.result else "interrupted",
+                status=reason,
                 tokens=self._usage.tokens,
             )
