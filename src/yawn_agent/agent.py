@@ -78,7 +78,7 @@ class RunPlan:
     budget: Budget = field(default_factory=Budget)
     execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
     replay: Callable[[Reply, tuple[str, ...]], None] | None = None
-    accepts: Callable[[ToolCall, dict[str, object]], bool] | None = None
+    preflight: Callable[[Invocation], bool | ToolOutput] | None = None
     repair: Callable[[ToolCall, str], str] | None = None
     after_batch: Callable[[], Awaitable[None]] | None = None
     final_tools: frozenset[str] = frozenset()
@@ -87,7 +87,7 @@ class RunPlan:
         object.__setattr__(self, "final_tools", frozenset(self.final_tools))
         if (self.execute is None) != (self.replay is None):
             raise ValueError("Tool execution and replay must be bound together")
-        if self.execute is not None and self.accepts is None:
+        if self.execute is not None and self.preflight is None:
             raise ValueError("Bind a preflight validator for executable tools")
 
 
@@ -152,7 +152,7 @@ class AgentRun:
             self._plan = RunPlan(
                 complete=self._complete,
                 execute=self._handle,
-                accepts=self._accepts,
+                preflight=self._accepts,
                 replay=self._append,
                 budget=budget,
             )
@@ -183,6 +183,8 @@ class AgentRun:
     async def _step(self, step: AgentRound) -> Reply | None:
         await self._authorize()
         self._record(Event("model", step.index))
+        if self.on_text is not None:
+            step = replace(step, on_text=self._publish)
         reply = await self._plan.complete(step)
         await self._authorize()
         if (
@@ -209,13 +211,13 @@ class AgentRun:
                 tuple(self._pending),
                 tools,
                 step.remaining_tokens,
-                self._publish if self.on_text is not None else None,
+                step.on_text,
             )
         )
 
-    def _accepts(self, call: ToolCall, values: dict[str, object]) -> bool:
-        tool = self._tools.get(call.name)
-        return tool is not None and tool.accepts(values)
+    def _accepts(self, item: Invocation) -> bool:
+        tool = self._tools.get(item.call.name)
+        return tool is not None and tool.accepts(item.arguments)
 
     async def _handle(self, item: Invocation) -> ToolOutput:
         return ToolOutput(await self._tools[item.call.name].execute(item.arguments))
@@ -253,28 +255,16 @@ class AgentRun:
         self._record(Event("tool", item.step.index, item.call.id, name))
         assert self._plan.execute is not None
         result = await self._plan.execute(item)
-        if not isinstance(result.content, str):
-            raise TypeError("Tool output must be text")
         if key is not None and result.cacheable:
             self._reads[key] = item.step.index + 1
         return result
 
     async def _execute(self, reply: Reply, step: AgentRound) -> bool:
         plan = self._plan
-        if plan.execute is None or plan.accepts is None:
+        if plan.execute is None or plan.preflight is None:
             raise InvalidToolCall(0)
-        error = "invalid_args"
         try:
             arguments = parse_batch(reply.tool_calls)
-            error = "not_allowed"
-            for index, (call, values) in enumerate(
-                zip(reply.tool_calls, arguments, strict=True)
-            ):
-                if (
-                    self.allowed_tools is not None
-                    and call.name not in self.allowed_tools
-                ) or plan.accepts(call, values) is not True:
-                    raise InvalidToolCall(index)
         except InvalidToolCall as exc:
             self._record(Event("invalid", step.index, reply.tool_calls[exc.index].id))
             if plan.repair is None:
@@ -283,26 +273,48 @@ class AgentRun:
             self._replay(
                 reply,
                 [
-                    plan.repair(call, error if i == exc.index else "batch_rejected")
+                    plan.repair(
+                        call, "invalid_args" if i == exc.index else "batch_rejected"
+                    )
                     for i, call in enumerate(reply.tool_calls)
                 ],
             )
             return True
 
-        outputs: list[str] = []
-        stopped = False
+        batch: list[tuple[Invocation, ToolOutput | None]] = []
         for index, (call, values) in enumerate(
             zip(reply.tool_calls, arguments, strict=True)
         ):
-            if self.permit is not None and await self.permit(call) is not True:
-                self._record(Event("denied", step.index, call.id))
-                return False
-            await self._authorize()
-            self.calls += 1
-            result = await self._invoke(
-                Invocation(call, values, step, index, self.calls, reply.content)
+            item = Invocation(
+                call, values, step, index, self.calls + index + 1, reply.content
             )
-            await self._authorize()
+            if self.allowed_tools is not None and call.name not in self.allowed_tools:
+                self._record(Event("denied", step.index, call.id))
+                raise InvalidToolCall(index)
+            decision = plan.preflight(item)
+            if decision is True:
+                batch.append((item, None))
+            elif isinstance(decision, ToolOutput):
+                batch.append((item, decision))
+            else:
+                self._record(Event("invalid", step.index, call.id))
+                raise InvalidToolCall(index)
+
+        outputs: list[str] = []
+        stopped = False
+        for item, rejection in batch:
+            call = item.call
+            if rejection is not None:
+                self._record(Event("denied", step.index, call.id))
+                result = rejection
+            else:
+                if self.permit is not None and await self.permit(call) is not True:
+                    self._record(Event("denied", step.index, call.id))
+                    return False
+                await self._authorize()
+                result = await self._invoke(item)
+                await self._authorize()
+            self.calls = item.number
             outputs.append(result.content)
             if result.stop:
                 stopped = True

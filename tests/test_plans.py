@@ -30,7 +30,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         effects = []
         replies = iter(
             [
-                batch("read", "hidden"),
+                batch("other", "hidden"),
                 Reply(
                     tool_calls=(ToolCall("a", "read", "{}"), ToolCall("b", "read", "{"))
                 ),
@@ -63,7 +63,9 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                 budget=Budget(rounds=3),
                 complete=complete,
                 execute=execute,
-                accepts=lambda call, args: call.name != "hidden",
+                preflight=lambda item: (
+                    ToolOutput("not_allowed") if item.call.name == "hidden" else True
+                ),
                 repair=lambda call, reason: reason,
                 replay=lambda reply, values: replayed.append((reply, values)),
             ),
@@ -75,8 +77,8 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         )
         result = await run.run()
         self.assertEqual(result.reason, "stopped")
-        self.assertEqual(effects, ["read", "write", "read", "send"])
-        self.assertEqual(replayed[0][1], ("batch_rejected", "not_allowed"))
+        self.assertEqual(effects, ["other", "read", "write", "read", "send"])
+        self.assertEqual(replayed[0][1], ("ok", "not_allowed"))
         self.assertEqual(replayed[1][1], ("batch_rejected", "invalid_args"))
         self.assertEqual(replayed[2][1], ("ok", "seen 3", "ok", "ok", "ok"))
         self.assertEqual(len(replayed[2][0].tool_calls), 5)
@@ -100,11 +102,25 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         plan = RunPlan(
             complete=AsyncMock(return_value=batch("first", "second")),
             execute=execute,
-            accepts=lambda *_: True,
+            preflight=lambda *_: True,
             replay=lambda *_: self.fail(),
         )
         result = await AgentRun(plan, current=check).run()
         self.assertEqual((writes, result.reason), (["first"], "revoked"))
+
+    async def test_hard_denial_rejects_prefix_and_never_retries(self):
+        execute = AsyncMock()
+        complete = AsyncMock(return_value=batch("first", "hidden"))
+        plan = RunPlan(
+            complete=complete,
+            execute=execute,
+            preflight=lambda item: item.call.name == "first",
+            replay=lambda *_: self.fail(),
+            repair=lambda *_: self.fail(),
+        )
+        self.assertEqual((await AgentRun(plan).run()).reason, "invalid_calls")
+        complete.assert_awaited_once()
+        execute.assert_not_called()
 
     async def test_final_and_budget_guards(self):
         execute = AsyncMock(return_value=ToolOutput("ok", stop=True))
@@ -113,7 +129,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                 budget=Budget(rounds=1),
                 complete=AsyncMock(return_value=batch(*names)),
                 final_tools=frozenset({"finish"}),
-                accepts=lambda *_: True,
+                preflight=lambda *_: True,
                 execute=execute,
                 replay=lambda *_: self.fail(),
             )

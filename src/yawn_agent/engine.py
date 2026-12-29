@@ -20,6 +20,9 @@ class AgentRound:
     stopped_early: bool
     remaining_tokens: int | None = None
     remaining_calls: int | None = None
+    on_text: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)

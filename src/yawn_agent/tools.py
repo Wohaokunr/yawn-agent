@@ -136,6 +136,10 @@ class ToolOutput:
     stop: bool = False
     cacheable: bool = True
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.content, str):
+            raise TypeError("Tool output must be text")
+
 
 def call_key(name: str, arguments: dict[str, object]) -> str:
     """Canonical key for a host-selected, repeatable operation."""
