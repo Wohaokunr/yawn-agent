@@ -107,6 +107,7 @@ class Budget:
                 batch=ToolLimits(
                     min(self.batch.calls, original.batch.calls),
                     min(self.batch.arguments, original.batch.arguments),
+                    min(self.batch.parallel, original.batch.parallel),
                 ),
             )
         if cap.seconds is not None and seconds >= cap.seconds:

@@ -7,8 +7,17 @@ import math
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from inspect import Parameter, getdoc, isawaitable, signature
-from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from uuid import uuid4
 
 from .model import ToolSpec
@@ -22,6 +31,15 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolContext:
+    """Trusted identifiers supplied at dispatch, never exposed as arguments."""
+
+    task_id: str
+    run_id: str
+    operation_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class Tool:
     spec: ToolSpec
     execute: Callable[[dict[str, object]], Awaitable[str | ToolOutput]]
@@ -32,11 +50,20 @@ class Tool:
     )
     discoverable: bool = field(default=True, kw_only=True)
     writes: bool = field(default=False, kw_only=True)
+    _defaults: tuple[tuple[str, object], ...] = field(
+        default=(), kw_only=True, repr=False
+    )
+    _context: str = field(default="", kw_only=True, repr=False)
+    _binding: str = field(init=False, repr=False, compare=False)
     accepts: Check = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.parallel_safe and self.writes:
             raise ValueError("Writes must be serial")
+        binding = json.dumps(
+            (self.spec.name, self.version, self.writes, self.group, self.spec._schema)
+        )
+        object.__setattr__(self, "_binding", sha256(binding.encode()).hexdigest())
         object.__setattr__(
             self, "accepts", compile_schema(self.spec.parameters, root=True)
         )
@@ -62,6 +89,11 @@ def _parameter(annotation: Any) -> dict[str, Any]:
     if annotation in kinds:
         return {"type": kinds[annotation]}
     args = get_args(annotation)
+    if get_origin(annotation) is Annotated:
+        value, description = args
+        if not isinstance(description, str):
+            raise TypeError("Expected an argument description")
+        return {**_parameter(value), "description": description}
     if get_origin(annotation) is list and args:
         return {"type": "array", "items": _parameter(args[0])}
     if (
@@ -89,10 +121,17 @@ def tool(
     """Bind a trusted Python function. Use a closure for non-model arguments."""
     props = {}
     required = []
-    annotations = get_type_hints(function)
+    annotations = get_type_hints(function, include_extras=True)
+    defaults = []
+    context = ""
     for name, param in signature(function).parameters.items():
         if param.kind not in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
             raise TypeError("Tool parameters must accept named arguments")
+        if annotations.get(name) is ToolContext:
+            if context or param.default is not Parameter.empty:
+                raise TypeError("Expected one injected ToolContext")
+            context = name
+            continue
         prop = props[name] = _parameter(annotations.get(name))
         if param.default is Parameter.empty:
             required.append(name)
@@ -102,6 +141,7 @@ def tool(
             ):
                 raise ValueError(f"Invalid or mutable default for {name}")
             prop["default"] = param.default
+            defaults.append((name, param.default))
     spec = ToolSpec(
         function.__name__,
         getdoc(function) or "",
@@ -132,6 +172,8 @@ def tool(
         writes=writes,
         parallel_safe=parallel_safe,
         discoverable=discoverable,
+        _defaults=tuple(defaults),
+        _context=context,
     )
 
 
@@ -139,8 +181,11 @@ def tool(
 class ToolLimits:
     calls: int = 16
     arguments: int = 65536
+    parallel: int = 4
 
     def __post_init__(self) -> None:
+        if type(self.parallel) is not int or self.parallel < 1:
+            raise ValueError("Expected a positive parallel read limit")
         if any(type(n) is not int or n < 0 for n in (self.calls, self.arguments)):
             raise ValueError("Tool limits must be nonnegative integers")
 
@@ -235,6 +280,7 @@ class Invocation:
     number: int
     preamble: str = field(default="", repr=False)
     raw_arguments: dict[str, object] = field(default_factory=dict, repr=False)
+    operation_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

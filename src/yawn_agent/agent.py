@@ -24,6 +24,7 @@ from .tools import (
     Invocation,
     OutputError,
     ReadCache,
+    ToolContext,
     ToolLimits,
     ToolOutput,
     call_key,
@@ -367,9 +368,7 @@ class AgentRun:
 
     def _binding(self, operations: tuple[ToolCall, ...]) -> tuple[str, ...]:
         return tuple(
-            f"{self._tools[c.name].version}:{self._tools[c.name].writes}:{self._tools[c.name].spec._schema}"
-            for c in operations
-            if c.name in self._tools
+            self._tools[c.name]._binding for c in operations if c.name in self._tools
         )
 
     def _snapshot(self, operations: tuple[ToolCall, ...] = ()) -> Checkpoint:
@@ -477,14 +476,21 @@ class AgentRun:
             if self.permit and await self.permit(call) is not True:
                 raise _Revoked
             await self._authorize()
+            raw = parse_arguments(call.arguments)
             item = Invocation(
                 call,
-                parse_arguments(call.arguments),
+                raw,
                 AgentRound(receipt.step, False, False),
                 0,
                 0,
+                raw_arguments=raw,
             )
-            if not self._accepts(item) or self._review(item)[1] != receipt.key:
+            normalized = self._accepts(item)
+            if normalized is False:
+                raise _Revoked
+            if isinstance(normalized, dict):
+                item = replace(item, arguments=normalized)
+            if self._review(item)[1] != receipt.key:
                 raise _Revoked
 
     async def _request(self, step: AgentRound) -> Reply | None:
@@ -774,16 +780,21 @@ class AgentRun:
         await self._authorize()
         return await self.agent.model.complete(request)
 
-    def _accepts(self, item: Invocation) -> bool:
+    def _accepts(self, item: Invocation) -> bool | dict[str, object]:
         tool = self._offered.get(item.call.name)
-        return tool is not None and tool.accepts(item.arguments)
+        if not tool or not tool.accepts(item.arguments):
+            return False
+        return {**dict(tool._defaults), **item.arguments} if tool._defaults else True
 
     async def _handle(self, item: Invocation) -> ToolOutput:
         assert isinstance(self.agent, Agent)
         tool = self._offered[item.call.name]
-        value = await tool.execute(item.arguments)
-        output = value if isinstance(value, ToolOutput) else ToolOutput(value)
-        return output
+        args = item.arguments
+        if tool._context:
+            context = ToolContext(self.task_id, self.run_id, item.operation_id)
+            args = {**args, tool._context: context}
+        value = await tool.execute(args)
+        return value if isinstance(value, ToolOutput) else ToolOutput(value)
 
     def _append(self, reply: Reply, outputs: tuple[str, ...]) -> None:
         calls = reply.tool_calls
@@ -835,15 +846,20 @@ class AgentRun:
             if self.permit and await self.permit(item.call) is not True:
                 raise _Revoked
             await self._authorize()
-            if self._tools_closed() or self._review(item) != (review, write_key):
+            if (
+                self._tools_closed()
+                or self._review(item) != (review, write_key)
+                or (definition and self._tools.get(name) is not definition)
+            ):
                 raise _Revoked
         if not self._live():
             raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
         assert self._plan.execute is not None
+        self.calls = max(self.calls, item.number)
         if write_key:
-            self.calls = item.number
+            item = replace(item, operation_id=uuid4().hex)
         try:
             result = await self._plan.execute(item)
         except OutputError:
@@ -871,6 +887,8 @@ class AgentRun:
                     "Verify the result before retrying.", status="unknown"
                 )
             raise
+        if write_key and result.status in ("cancelled", "interrupted"):
+            result = replace(result, status="unknown")
         if write_key and result.status in ("success", "unknown"):
             self._settle_write(item, write_key, result.status)
         if isinstance(self.agent, Agent) and self.agent.project:
@@ -887,13 +905,16 @@ class AgentRun:
     def _settle_write(
         self, item: Invocation, key: str, status: Literal["success", "unknown"]
     ) -> None:
-        self._writes.append(WriteReceipt(item.call, item.step.index, key, status))
+        self._writes.append(
+            WriteReceipt(item.call, item.step.index, key, status, id=item.operation_id)
+        )
 
     def _completed(self, key: str, step: int) -> bool:
-        return bool(key) and any(
-            w.status == "success" and w.key == key and w.step < step
-            for w in self._writes
-        )
+        if key:
+            for receipt in reversed(self._writes):
+                if receipt.key == key and receipt.step < step:
+                    return receipt.status == "success"
+        return False
 
     def _progress(self, item: Invocation, issue: str) -> None:
         key = (
@@ -1015,7 +1036,10 @@ class AgentRun:
             assert isinstance(approval.answer, str)
             result = ToolOutput(approval.answer)
             if key:
-                self._settle_write(item, key, "success")
+                self.calls = item.number
+                self._settle_write(
+                    replace(item, operation_id=approval.id), key, "success"
+                )
             await self._emit("tool_done", step.index, call, approval.wait.kind)
             self._progress(item, "")
         else:
@@ -1042,6 +1066,9 @@ class AgentRun:
             and not self._answers
             and self.agent.project is None
         )
+        width = self._plan.budget.batch.parallel
+        if self.shared:
+            width = min(width, self.shared.limit.batch.parallel)
         outputs: list[str] = []
         terminal = ""
         while len(outputs) < len(batch):
@@ -1055,18 +1082,18 @@ class AgentRun:
             start = end = len(outputs)
             if parallel:
                 while (
-                    end < len(batch)
+                    end < min(start + width, len(batch))
                     and self._offered[batch[end][0].call.name].parallel_safe
                 ):
                     end += 1
             if end > start + 1:
                 if self.shared:
                     self.shared.claim(end - start)
+                self.calls += end - start
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch[start:end]
                 )
                 outputs.extend(output.content for output in results)
-                self.calls += len(results)
                 if any(output.stop for output in results):
                     terminal = "stopped"
                     break
