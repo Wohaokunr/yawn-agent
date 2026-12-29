@@ -29,6 +29,8 @@ class WorkerPool:
 
     The limits callback returns (total, per_key) on arrivals and releases.
     Reducing a limit never interrupts work or discards existing reservations.
+    Reserve only while doing work. Leave the slot before waiting for children
+    or for the user, so that a single worker can also serve a nested team.
     """
 
     def __init__(self, limits: Callable[[], tuple[int, int]]) -> None:
@@ -134,8 +136,9 @@ async def run_team(
 ) -> bool:
     """Run each newly claimed wave, settling as soon as any member completes.
 
-    The host atomically claims jobs and commits results. Revocation, a failed
-    commit or cancellation drains every outstanding child before returning.
+    The host atomically claims jobs and commits results. While authorized,
+    settle successful peers before propagating a member failure. Revocation,
+    a failed commit or cancellation drains every outstanding child on exit.
     """
     active: dict[str, asyncio.Task[T]] = {}
     try:
@@ -149,14 +152,23 @@ async def run_team(
                 active[name] = asyncio.create_task(work(name))
             if not active:
                 break
-            done, _ = await asyncio.wait(
-                active.values(), return_when=asyncio.FIRST_COMPLETED
-            )
+            await asyncio.wait(active.values(), return_when=asyncio.FIRST_COMPLETED)
             if await current() is not True:
                 break
-            results = [task.result() for task in active.values() if task in done]
-            active = {name: task for name, task in active.items() if task not in done}
-            if settle(results) is not True:
+            results = []
+            failure = None
+            for name, task in tuple(active.items()):
+                if not task.done():
+                    continue
+                del active[name]
+                if task.cancelled() or task.exception() is not None:
+                    failure = failure or task
+                else:
+                    results.append(task.result())
+            committed = not results or settle(results) is True
+            if failure is not None:
+                failure.result()
+            if not committed:
                 break
         return False
     finally:
