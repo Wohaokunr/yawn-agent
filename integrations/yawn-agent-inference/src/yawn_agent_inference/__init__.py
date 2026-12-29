@@ -17,7 +17,7 @@ from yawn_inference import (
 
 if TYPE_CHECKING:
     from yawn_agent import Media, Message, ModelRequest
-    from yawn_inference import Client
+    from yawn_inference import Client, Endpoint
 
 
 def _media(part: Media) -> dict[str, Any]:
@@ -146,7 +146,9 @@ def reply(value: Completion) -> Reply:
 def provider_reply(
     message: object, finish: str | None = None, *, usage: dict[str, int] | None = None
 ) -> Reply:
-    """Decode responses from an already-configured or host-owned transport."""
+    """Accept a native Reply or decode an external provider's message once."""
+    if isinstance(message, Reply):
+        return message
     try:
         return reply(message_result(message, finish, usage))
     except InferenceError as error:
@@ -155,25 +157,30 @@ def provider_reply(
 
 @dataclass(frozen=True, slots=True)
 class InferenceModel:
-    client: Client
+    client: Client | Endpoint
     route: str = "default"
     streaming: bool = False
     include_reasoning: bool = False
 
-    async def complete(self, request: ModelRequest) -> Reply:
-        data = translate(request, include_reasoning=self.include_reasoning)
+    async def complete(self, request: ModelRequest | Request) -> Reply:
+        """Use native prompts directly, including private continuation objects."""
+        if isinstance(request, Request):
+            data, on_text = request, None
+        else:
+            data = translate(request, include_reasoning=self.include_reasoning)
+            on_text = request.on_text
         try:
-            if not self.streaming and request.on_text is None:
+            if not self.streaming and on_text is None:
                 return reply(await self.client.complete(data, route=self.route))
             collector = StreamCollector()
             async with aclosing(self.client.stream(data, route=self.route)) as stream:
                 async for delta in stream:
                     collector.feed(delta)
-                    if delta.text and request.on_text is not None:
-                        await request.on_text(delta.text)
+                    if delta.text and on_text is not None:
+                        await on_text(delta.text)
             return reply(collector.result())
         except InferenceError as exc:
-            raise ModelError(exc.kind) from None
+            raise ModelError(exc.kind) from exc
 
 
 __all__ = [

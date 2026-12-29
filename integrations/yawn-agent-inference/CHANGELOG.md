@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 — local candidate
+
+InferenceModel accepts prepared Request values on a Client or a borrowed Endpoint. Both paths preserve finish status, tool correlation, usage and private continuations.
+
 ## 0.3.0 — local candidate
 
 Replay correlated tool exchanges into host-provided chat histories. Forward known usage when decoding host model replies.

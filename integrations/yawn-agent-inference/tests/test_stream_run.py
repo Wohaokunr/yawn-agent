@@ -2,9 +2,9 @@ import unittest
 from types import SimpleNamespace
 
 from yawn_agent import Agent, AgentRun, AgentSession, Message, ModelRequest, ToolCall
-from yawn_inference import Delta
+from yawn_inference import Delta, Endpoint, Request
 
-from yawn_agent_inference import InferenceModel, translate
+from yawn_agent_inference import InferenceModel, provider_reply, translate
 
 
 class Stream:
@@ -21,6 +21,35 @@ class Stream:
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prepared_endpoint_uses_the_original_transcript(self):
+        from unittest.mock import AsyncMock
+
+        message = SimpleNamespace(content="done")
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        create = AsyncMock(
+            return_value=SimpleNamespace(choices=[choice], usage={"total_tokens": 11})
+        )
+        sdk = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        prompt = {"role": "user", "content": "read"}
+        model = InferenceModel(Endpoint(sdk, "m", 2))
+
+        async def complete(step):
+            result = await model.complete(
+                Request((prompt,), max_tokens=step.remaining_tokens)
+            )
+            self.assertIs(provider_reply(result), result)
+            return result
+
+        from yawn_agent import Budget, RunPlan
+
+        run = AgentRun(RunPlan(complete=complete, budget=Budget(rounds=1, tokens=15)))
+        result = await run.run()
+        self.assertEqual((result.text, result.tokens), ("done", 11))
+        self.assertIs(create.await_args.kwargs["messages"][0], prompt)
+        self.assertEqual(create.await_args.kwargs["max_tokens"], 15)
+
     async def test_incremental_text_and_usage(self):
         client = Stream()
         seen = []

@@ -68,3 +68,11 @@ if __name__ == "__main__":
 ## License
 
 Apache-2.0, carried forward from the source project. See LICENSE and ORIGIN.md.
+
+## Prepared prompts
+
+Use `await InferenceModel(endpoint, route=task).complete(request)` with a native
+`yawn_inference.Request` when the application already builds a chat transcript.
+The adapter skips message translation and maps the normalized result to one
+`Reply`. Bind a fresh `Endpoint` per exchange and pass the current round's
+access check into it. Keep provider continuations in the live transcript only.
