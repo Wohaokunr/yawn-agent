@@ -450,9 +450,10 @@ class AgentRun:
 
     async def _park(self, operations: tuple[ToolCall, ...] = ()) -> AgentResult:
         await self._authorize()
-        self.session.checkpoint = self._snapshot(operations)
+        state = self._snapshot(operations)
         if self.persist:
-            self.persist(self.session.checkpoint)
+            self.persist(state)
+        self.session.checkpoint = state
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
             await self._emit("waiting", self._step, p.call, p.wait.kind)
@@ -623,6 +624,8 @@ class AgentRun:
         if remaining is not None and remaining <= 0:
             return end("budget")
         if state and state.operations:
+            if self._rounds >= self._round_limit:
+                return end("budget")
             await self._authorize()
             self._offered = self._tools
             self._step = self._rounds - 1
@@ -924,7 +927,13 @@ class AgentRun:
             item = replace(item, operation_id=uuid4().hex)
             if self.persist:
                 # A crash anywhere after this atomic claim needs target evidence.
-                self._settle_write(item, write_key, "unknown", review)
+                try:
+                    self._settle_write(item, write_key, "unknown", review)
+                except BaseException:
+                    # No call was made. An interrupted commit must be checked
+                    # against the host's durable cursor before recovering.
+                    self._writes.pop()
+                    raise
                 if (
                     not self._live()
                     or self._redirect()
