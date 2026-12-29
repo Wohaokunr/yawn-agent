@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from yawn_agent import (
     Media,
@@ -9,15 +10,19 @@ from yawn_agent import (
     ToolCall,
     ToolSpec,
 )
-from yawn_inference import Completion, Delta, StreamCollector
+from yawn_inference import Completion, Delta, Invocation, StreamCollector
 
-from yawn_agent_inference import assistant_message, replay_batch, reply, translate
+from yawn_agent_inference import (
+    assistant_message,
+    provider_reply,
+    replay_batch,
+    reply,
+    translate,
+)
 
 
 class MappingTests(unittest.TestCase):
     def test_assistant_replay_protects_reasoning_and_preserves_ids(self):
-        from types import SimpleNamespace
-
         turn = Reply(
             tool_calls=(ToolCall("b", "read", "{}"), ToolCall("a", "list", "{}")),
             continuation=SimpleNamespace(reasoning_content="private"),
@@ -79,3 +84,36 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(
             messages[-1], {"role": "tool", "tool_call_id": "a", "content": "answer"}
         )
+
+    def test_replay_rejects_ambiguous_or_incomplete_batches_atomically(self):
+        call = ToolCall("id", "read", "{}")
+        for turn, outputs in (
+            (Reply(tool_calls=(call, call)), ("one", "two")),
+            (Reply(tool_calls=(ToolCall("", "read", "{}"),)), ("one",)),
+            (Reply(tool_calls=(call,), finish="length"), ("one",)),
+            (Reply(tool_calls=(call,)), (None,)),
+        ):
+            transcript = [{"role": "user", "content": "read"}]
+            with self.assertRaises(ModelError):
+                replay_batch(transcript, turn, outputs)
+            self.assertEqual(len(transcript), 1)
+
+    def test_normalized_completions_are_never_decoded_as_sdk_messages(self):
+        value = Completion(
+            "reading",
+            (Invocation("a", "read", "{}"),),
+            "tool_calls",
+            {"total_tokens": 7},
+            continuation=object(),
+        )
+        result = provider_reply(value)
+        self.assertEqual(result, reply(value))
+        self.assertIs(result.continuation, value.continuation)
+        rejected = provider_reply(
+            SimpleNamespace(tool_calls=[None]),
+            usage={"input_tokens": 4, "output_tokens": 0},
+        )
+        self.assertEqual((rejected.finish, rejected.tokens), ("invalid_tool_calls", 4))
+        partial = Completion("partial", value.calls, "length", value.usage, object())
+        self.assertEqual(reply(partial).tool_calls, ())
+        self.assertIsNone(reply(partial).continuation)

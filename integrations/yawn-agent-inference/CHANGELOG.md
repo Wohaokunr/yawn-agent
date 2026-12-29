@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4 — local candidate
+
+Map normalized completions directly. Retain usage on malformed provider replies and discard incomplete replay state. Reject ambiguous call IDs and non-text outputs before appending a batch. Requires yawn-agent 0.4.5 and yawn-inference 0.1.8 or newer in the same minor series.
+
 ## 0.4.3 — local candidate
 
 Delegate stream collection, cleanup and assistant message encoding to yawn-inference. Preserve typed requests, prepared prompts and private replay state.

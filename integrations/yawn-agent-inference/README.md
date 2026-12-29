@@ -6,6 +6,8 @@ InferenceModel translates the public agent model port to the public inference cl
 
 The model forwards each run's access check to the transport. It stays local even when multiple agents share a single client. Revocation prevents a queued retry from sending the prompt again.
 
+`provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
+
 ## Streaming
 
 Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. YawnInference collects and closes the stream. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `AgentSession(retain_continuations=True)` also preserves final text turns. Keep the default for durable or shared history.
@@ -77,4 +79,11 @@ Use `await InferenceModel(endpoint, route=task).complete(request)` with a native
 `yawn_inference.Request` when the application already builds a chat transcript.
 The adapter skips message translation and maps the normalized result to one
 `Reply`. Bind a fresh `Endpoint` per exchange and pass the current round's
-access check into it. Keep provider continuations in the live transcript only.
+access check into `Request.current`. When using a run token budget, pass
+`max_tokens=step.remaining_tokens` on the prepared request. Typed requests forward
+both fields automatically.
+
+`replay_batch(messages, reply, outputs)` appends an assistant turn and one text
+output per call in the original order. Incomplete batches, missing or duplicate
+call IDs and mismatched outputs raise `ModelError` before the transcript changes.
+Keep provider continuations in the live transcript only.

@@ -13,6 +13,7 @@ from yawn_inference import (
     assistant_payload,
     collect_stream,
     message_result,
+    usage_tokens,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +67,14 @@ def assistant_message(
     reply: Reply, *, include_reasoning: bool = False
 ) -> dict[str, Any]:
     """Carry opaque state even when a tool-enabled turn ended with text."""
+    if reply.tool_calls:
+        ids = {c.id for c in reply.tool_calls if isinstance(c.id, str) and c.id.strip()}
+        if len(ids) != len(reply.tool_calls) or reply.finish not in {
+            "stop",
+            "tool_calls",
+            "function_call",
+        }:
+            raise ModelError("invalid_tool_calls")
     return assistant_payload(
         reply.content or "",
         ((c.id, c.name, c.arguments) for c in reply.tool_calls),
@@ -84,7 +93,11 @@ def replay_batch(
     """Append one complete, correlated tool exchange to a native chat transcript."""
     if not reply.tool_calls:
         raise ModelError("missing_tool_calls")
-    if len(outputs) != len(reply.tool_calls):
+    if (
+        isinstance(outputs, str)
+        or len(outputs) != len(reply.tool_calls)
+        or any(not isinstance(output, str) for output in outputs)
+    ):
         raise ModelError("unpaired_tool_output")
     assistant = assistant_message(reply, include_reasoning=include_reasoning)
     messages.append(assistant)
@@ -117,14 +130,14 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
 
 
 def reply(value: Completion) -> Reply:
-    calls = tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls)
+    tokens = value.usage.get("total_tokens")
     if value.finish not in {"stop", "tool_calls"}:
-        calls = ()
+        return Reply(value.text, finish=value.finish, tokens=tokens)
     return Reply(
         value.text,
-        calls,
+        tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls),
         value.finish,
-        value.usage.get("total_tokens"),
+        tokens,
         value.continuation,
     )
 
@@ -132,13 +145,16 @@ def reply(value: Completion) -> Reply:
 def provider_reply(
     message: object, finish: str | None = None, *, usage: dict[str, int] | None = None
 ) -> Reply:
-    """Accept a native Reply or decode an external provider's message once."""
+    """Use native replies and completions directly. Decode only external messages."""
     if isinstance(message, Reply):
         return message
+    if isinstance(message, Completion):
+        return reply(message)
+    counts = usage_tokens({"usage": usage}) if usage else {}
     try:
-        return reply(message_result(message, finish, usage))
+        return reply(message_result(message, finish, counts))
     except InferenceError as error:
-        return Reply(finish=error.kind)
+        return Reply(finish=error.kind, tokens=counts.get("total_tokens"))
 
 
 @dataclass(frozen=True, slots=True)
