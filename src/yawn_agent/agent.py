@@ -3,55 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-import math
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from .engine import AgentEngine, AgentResult
+from .engine import AgentResult, AgentRound, Budget
 from .model import Message, ModelRequest, Reply
 from .tools import (
     InvalidToolCall,
     Invocation,
     ReadCache,
-    ToolLimits,
     ToolOutput,
+    accept_calls,
     parse_batch,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from .engine import AgentRound
     from .model import Model, ToolCall
     from .tools import Tool
-
-
-@dataclass(frozen=True, slots=True)
-class Budget:
-    rounds: int = 8
-    seconds: float | None = None
-    tokens: int | None = None
-    batch: ToolLimits = field(default_factory=ToolLimits)
-    tool_calls: int | None = None
-
-    def __post_init__(self) -> None:
-        if type(self.rounds) is not int or self.rounds < 1:
-            raise ValueError("rounds must be a positive integer")
-        if self.tokens is not None and (
-            type(self.tokens) is not int or self.tokens < 1
-        ):
-            raise ValueError("tokens must be a positive integer")
-        if self.tool_calls is not None and (
-            type(self.tool_calls) is not int or self.tool_calls < 0
-        ):
-            raise ValueError("tool_calls must be a nonnegative integer")
-        if self.seconds is not None and (
-            type(self.seconds) not in (int, float)
-            or not math.isfinite(self.seconds)
-            or self.seconds <= 0
-        ):
-            raise ValueError("seconds must be finite and positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,21 +99,12 @@ class AgentRun:
 
     calls: int = field(init=False, default=0)
     _reads: dict[str, int] = field(default_factory=dict, init=False, repr=False)
-    _engine: AgentEngine = field(init=False, repr=False)
+    _round_limit: int = field(init=False, repr=False)
     _plan: RunPlan = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         budget = self.agent.budget
-        self._engine = AgentEngine(
-            budget.rounds,
-            self._step,
-            self._execute,
-            stop_tools=self.stop_tools,
-            regenerate=self.regenerate,
-            limits=budget.batch,
-            token_limit=budget.tokens,
-            call_limit=budget.tool_calls,
-        )
+        self._round_limit = budget.rounds
         if isinstance(self.agent, Agent):
             self._tools = {
                 t.spec.name: t
@@ -169,7 +131,7 @@ class AgentRun:
         """Extend a live run after discovery without changing the reusable definition."""
         if type(limit) is not int or limit < 1:
             raise ValueError("Invalid round limit")
-        self._engine.round_limit = max(limit, self._engine.round_limit)
+        self._round_limit = max(limit, self._round_limit)
 
     async def _authorize(self) -> None:
         if self.current is not None and await self.current() is not True:
@@ -180,22 +142,77 @@ class AgentRun:
         if self.on_text is not None:
             await self.on_text(text)
 
-    async def _step(self, step: AgentRound) -> Reply | None:
-        await self._authorize()
-        self._record(Event("model", step.index))
-        if self.on_text is not None:
-            step = replace(step, on_text=self._publish)
-        reply = await self._plan.complete(step)
-        await self._authorize()
-        if (
-            reply is not None
-            and step.final
-            and any(
-                call.name not in self._plan.final_tools for call in reply.tool_calls
+    async def _run(self) -> AgentResult:
+        budget = self._plan.budget
+        rounds = 0
+        tokens: int | None = 0
+        remaining = budget.tokens
+        seen: set[str] = set()
+
+        def end(reason: str, text: str = "") -> AgentResult:
+            return AgentResult(text, reason == "budget", reason, rounds, tokens)
+
+        while rounds < self._round_limit:
+            await self._authorize()
+            stopped = rounds > 0 and self.stop_tools is not None and self.stop_tools()
+            step = AgentRound(
+                rounds,
+                stopped or rounds + 1 == self._round_limit,
+                stopped,
+                remaining,
+                budget.tool_calls - self.calls
+                if budget.tool_calls is not None
+                else None,
+                self._publish if self.on_text is not None else None,
+                self.current,
             )
-        ):
-            return replace(reply, finish="budget", tool_calls=(), content="")
-        return reply
+            self._record(Event("model", rounds))
+            message = await self._plan.complete(step)
+            rounds += 1
+            await self._authorize()
+            if message is None:
+                tokens = None
+                return end("unavailable")
+            usage = message.tokens
+            if type(usage) is not int or usage < 0:
+                tokens = None
+            elif tokens is not None:
+                tokens += usage
+            if message.finish not in {"stop", "tool_calls", "function_call"}:
+                return end(message.finish)
+            if budget.tokens is not None:
+                if tokens is None:
+                    return end("usage_missing")
+                remaining = budget.tokens - tokens
+                if remaining < 0 or (remaining == 0 and message.tool_calls):
+                    return end("budget")
+            if calls := message.tool_calls:
+                if step.final and any(
+                    call.name not in self._plan.final_tools for call in calls
+                ):
+                    return end("budget")
+                if not accept_calls(calls, seen, budget.batch):
+                    return end("invalid_calls")
+                if (
+                    step.remaining_calls is not None
+                    and len(calls) > step.remaining_calls
+                ):
+                    return end("budget")
+                try:
+                    if not await self._execute(message, step):
+                        return end("stopped")
+                except InvalidToolCall:
+                    return end("invalid_calls")
+                continue
+            if message.finish != "stop":
+                return end("invalid_calls")
+            text = (message.content or "").strip()
+            if not step.final and self.regenerate is not None and self.regenerate(text):
+                if remaining == 0:
+                    return end("budget")
+                continue
+            return end("stop" if text else "empty", text)
+        return end("budget")
 
     async def _complete(self, step: AgentRound) -> Reply:
         assert isinstance(self.agent, Agent)
@@ -340,7 +357,7 @@ class AgentRun:
             if message is not None:
                 self._pending.append(message)
             result = await asyncio.wait_for(
-                self._engine.run(), timeout=self.agent.budget.seconds
+                self._run(), timeout=self.agent.budget.seconds
             )
             if result.reason == "stop" and isinstance(self.agent, Agent):
                 # Provider state (including reasoning) is private to the current run.

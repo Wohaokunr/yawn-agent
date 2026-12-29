@@ -10,6 +10,8 @@ from yawn_agent import (
     RunPlan,
     ToolCall,
     ToolOutput,
+    WriteInProgress,
+    WriteLedger,
     anchored_window,
     call_key,
     compact_tools,
@@ -25,6 +27,45 @@ def batch(*names):
 
 
 class Plans(unittest.IsolatedAsyncioTestCase):
+    def test_claimant_owns_release_and_settled_snapshots(self):
+        ledger = WriteLedger()
+        args = {"items": [1]}
+        key = call_key("write", args)
+        self.assertIsNone(ledger.claim(key))
+        with self.assertRaises(WriteInProgress):
+            ledger.claim(key)
+        ledger.release(key)
+        self.assertIsNone(ledger.claim(key))
+        ledger.record(key, args)
+        args["items"].append(2)
+        ledger.release(key)
+        ledger.claim(key)["items"].append(3)
+        self.assertEqual(ledger.claim(key), {"items": [1]})
+
+    async def test_prepared_run_carries_live_check_and_remaining_budget(self):
+        current = AsyncMock(return_value=True)
+        observed = []
+
+        async def complete(step):
+            self.assertIs(step.current, current)
+            observed.append((step.remaining_calls, step.remaining_tokens))
+            if not step.index:
+                return Reply(tool_calls=(ToolCall("a", "read", "{}"),), tokens=2)
+            return Reply("answer", tokens=3)
+
+        result = await AgentRun(
+            RunPlan(
+                complete=complete,
+                budget=Budget(rounds=2, tokens=5, tool_calls=1),
+                execute=AsyncMock(return_value=ToolOutput("ok")),
+                replay=lambda *_: None,
+                preflight=lambda _: True,
+            ),
+            current=current,
+        ).run()
+        self.assertEqual(observed, [(1, 5), (0, 3)])
+        self.assertEqual((result.text, result.tokens), ("answer", 5))
+
     async def test_repair_cache_write_and_terminal_prefix(self):
         replayed = []
         effects = []

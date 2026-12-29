@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 — local candidate
+
+AgentRun owns the loop and its budgets. Migrate AgentEngine callers to RunPlan. AgentRound carries the live access check for queued requests. WriteLedger coordinates in-flight and settled effects using a single immutable key.
+
 ## 0.3.0 — local candidate
 
 Unify prepared and typed sessions in AgentRun with batch repair, terminal tools, live authorization, repeatable reads and trace callbacks. Add context windows and dependency scheduling.

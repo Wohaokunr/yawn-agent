@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .schema import Check, compile_schema
 
@@ -156,3 +157,33 @@ class ReadCache:
 
     key: Callable[[str, dict[str, object]], str | None]
     duplicate: Callable[[int], str]
+
+
+class WriteInProgress(RuntimeError):
+    """The same operation is already in progress within this ledger."""
+
+
+@dataclass(slots=True)
+class WriteLedger:
+    """Claim a canonical key before awaiting a side effect. Keep only settled outcomes."""
+
+    _running: set[str] = field(default_factory=set, init=False, repr=False)
+    _outcomes: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def claim(self, key: str) -> dict[str, Any] | None:
+        if key in self._running:
+            raise WriteInProgress
+        if key in self._outcomes:
+            return deepcopy(self._outcomes[key])
+        self._running.add(key)
+        return None
+
+    def record(self, key: str, outcome: dict[str, Any]) -> None:
+        if key not in self._running:
+            raise ValueError("Unclaimed write")
+        self._outcomes[key] = deepcopy(outcome)
+
+    def release(self, key: str) -> None:
+        self._running.discard(key)
