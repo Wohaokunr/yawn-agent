@@ -743,7 +743,7 @@ class AgentRun(Generic[T]):
         # Providers may retain a request. Only the pending call owns a live binding.
         owner: AgentRun | None = self
         try:
-            if step.on_text or (isinstance(agent, Agent) and step.current):
+            if step.on_text is not None or step.current is not None:
 
                 async def current() -> bool:
                     if owner is None or not owner._live():
@@ -761,9 +761,7 @@ class AgentRun(Generic[T]):
 
                 step = replace(
                     step,
-                    current=current
-                    if step.current and isinstance(agent, Agent)
-                    else step.current,
+                    current=current if step.current is not None else None,
                     on_text=publish if step.on_text else None,
                 )
             messages = (

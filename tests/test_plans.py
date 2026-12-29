@@ -49,8 +49,13 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         current = AsyncMock(return_value=True)
         observed = []
 
+        captured = []
+
         async def complete(step):
-            self.assertIs(step.current, current)
+            if captured:
+                self.assertFalse(await captured[-1]())
+            self.assertTrue(await step.current())
+            captured.append(step.current)
             observed.append((step.remaining_calls, step.remaining_tokens))
             if not step.index:
                 return Reply(tool_calls=(ToolCall("a", "read", "{}"),), tokens=2)
@@ -66,6 +71,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             ),
             current=current,
         ).run()
+        self.assertFalse(await captured[-1]())
         self.assertEqual(observed, [(1, 5), (0, 3)])
         self.assertEqual((result.text, result.tokens), ("answer", 5))
 
