@@ -28,7 +28,7 @@ from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
 from .schema import ArgumentError
 from .session import Agent, AgentSession
-from .team import _by_deadline, bounded, cancel_and_join, run_concurrent
+from .team import _by_deadline, cancel_and_join, run_concurrent
 from .tools import (
     CallCheck,
     Invocation,
@@ -516,7 +516,7 @@ class AgentRun(Generic[T]):
     def _snapshot(self) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
-        operations = batch.remaining(self._writes) if batch else ()
+        operations = batch.remaining(self.calls) if batch else ()
         bound = operations + tuple(w.call for w in self._writes)
         boundary = (
             self._resume.protected_from if self._resume else len(self.session.messages)
@@ -749,48 +749,53 @@ class AgentRun(Generic[T]):
             if meter:
                 self._stage("queue")
             async with meter or nullcontext():
-                # Recheck the real offer after preparation and any wait for the meter.
-                await self._authorize()
-                if shared:
-                    step = shared.offer(step, preview=self.dry_run)
-                request = (
-                    self._model_request(agent, step, messages)
-                    if isinstance(agent, Agent)
-                    else None
+                duration = minimum(
+                    self._budget.model_seconds,
+                    shared.limit.model_seconds if shared else None,
                 )
-                self._check_time()
-                if shared:
-                    shared.begin()
-                self._usage.rounds += 1
-                self._stage("inference")
-                report: Reply | ModelError | None = None
-                try:
-                    duration = minimum(
-                        self._budget.model_seconds,
-                        shared.limit.model_seconds if shared else None,
-                    )
-                    if isinstance(agent, Agent):
-                        assert request is not None
-                        call = agent.model.complete(request)
-                    else:
-                        call = agent.complete(step)
-                    started = monotonic() if duration is not None else 0
-                    report = await bounded(call, duration)
-                    if duration is not None and monotonic() - started >= duration:
-                        raise asyncio.TimeoutError
-                    return step, report
-                except ModelError as exc:
-                    report = exc
-                    if str(exc) == "revoked":
-                        raise _Revoked from exc
-                    raise
-                finally:
-                    if shared:
-                        shared.settle(report)
-                    self._usage.settle(report)
-                    del report  # Break a ModelError -> traceback -> frame cycle.
+                if duration is None:
+                    return await self._infer(step, messages)
+                deadline = asyncio.get_running_loop().time() + duration
+                return await _by_deadline(self._infer(step, messages), deadline)
         finally:
             owner = None
+
+    async def _infer(
+        self, step: AgentRound, messages: tuple[Message, ...]
+    ) -> tuple[AgentRound, Reply | None]:
+        # Recheck after preparation, queuing and any timed task handoff.
+        await self._authorize()
+        shared = self.shared
+        if shared:
+            step = shared.offer(step, preview=self.dry_run)
+        request = (
+            self._model_request(self.agent, step, messages)
+            if isinstance(self.agent, Agent)
+            else None
+        )
+        self._check_time()
+        if shared:
+            shared.begin()
+        self._usage.rounds += 1
+        self._stage("inference")
+        report: Reply | ModelError | None = None
+        try:
+            if isinstance(self.agent, Agent):
+                assert request is not None
+                report = await self.agent.model.complete(request)
+            else:
+                report = await self.agent.complete(step)
+            return step, report
+        except ModelError as exc:
+            report = exc
+            if str(exc) == "revoked":
+                raise _Revoked from exc
+            raise
+        finally:
+            if shared:
+                shared.settle(report)
+            self._usage.settle(report)
+            del report  # Break a ModelError -> traceback -> frame cycle.
 
     async def _run(
         self, inference_only: bool, approved: tuple[Pending, ...] | None

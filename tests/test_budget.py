@@ -223,43 +223,44 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_exact_charge_closes_every_continuation(self):
-        from yawn_agent import RunPlan
-
         for mode in ("note", "correct", "regenerate", "tool", "plan"):
             for pooled in (False, True):
-                budget = Budget(tokens=5)
-                receipts, offers = [], []
+                await self._exact_charge(mode, pooled)
 
-                async def complete(step):
-                    offers.append((step.remaining_tokens, step.max_output_tokens))
-                    if mode in {"note", "correct"}:
-                        receipts.append(run.steer("update", kind=mode))
-                    if mode == "tool":
-                        return Reply(
-                            tool_calls=(ToolCall("x", "save", "{}"),), tokens=5
-                        )
-                    return Reply("old", tokens=5)
+    async def _exact_charge(self, mode, pooled):
+        from yawn_agent import RunPlan
 
-                def save():
-                    self.fail("Dispatched without a budget")
+        budget = Budget(tokens=5)
+        receipts, offers = [], []
 
-                model = AsyncMock()
-                model.complete.side_effect = complete
-                agent = (
-                    RunPlan(complete=complete, budget=budget)
-                    if mode == "plan"
-                    else Agent(model, [tool(save, writes=True)], budget)
-                )
-                run = AgentRun(
-                    agent,
-                    shared=SharedBudget(budget) if pooled else None,
-                    regenerate=lambda _: True,
-                )
-                result = await run.run()
-                self.assertEqual(
-                    (offers, result.reason, result.tokens), ([(5, 5)], "budget", 5)
-                )
-                self.assertTrue(all(r.status == "unconsumed" for r in receipts))
+        async def complete(step):
+            offers.append((step.remaining_tokens, step.max_output_tokens))
+            if mode in {"note", "correct"}:
+                receipts.append(run.steer("update", kind=mode))
+            if mode == "tool":
+                return Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=5)
+            return Reply("old", tokens=5)
+
+        def save():
+            self.fail("Dispatched without a budget")
+
+        model = AsyncMock()
+        model.complete.side_effect = complete
+        agent = (
+            RunPlan(complete=complete, budget=budget)
+            if mode == "plan"
+            else Agent(model, [tool(save, writes=True)], budget)
+        )
+        run = AgentRun(
+            agent,
+            shared=SharedBudget(budget) if pooled else None,
+            regenerate=lambda _: True,
+        )
+        result = await run.run()
+        self.assertEqual(
+            (offers, result.reason, result.tokens), ([(5, 5)], "budget", 5)
+        )
+        self.assertTrue(all(r.status == "unconsumed" for r in receipts))
 
     async def test_tighter_resume_and_missing_usage_block_dispatch(self):
         def save():
@@ -321,27 +322,53 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired_shared_offer_is_not_a_new_handoff(self):
         for kind in ("confirm", "external"):
-            account = SharedBudget(Budget(tokens=5, rounds=2))
-            checks = 0
-            model = AsyncMock()
-            model.complete.side_effect = [
-                Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),
-                Reply("other", tokens=4),
-            ]
+            await self._expired_handoff(kind)
 
-            def save():
-                self.fail("No grant")
+    async def _expired_handoff(self, kind):
+        account = SharedBudget(Budget(tokens=5, rounds=2))
+        checks = 0
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),
+            Reply("other", tokens=4),
+        ]
 
-            async def permit(_):
-                nonlocal checks
-                checks += 1
-                if checks == 2:
-                    await Agent(model).session(shared=account).run("parallel")
-                return True
+        def save():
+            self.fail("No grant")
 
-            session = Agent(model, [tool(save, writes=True)]).session(
-                shared=account, permit=permit, review=lambda _: Wait(kind, "ok?", "v1")
-            )
-            result = await session.run("go")
-            self.assertEqual(result.reason, "budget")
-            self.assertFalse(session.checkpoint or result.waiting)
+        async def permit(_):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                await Agent(model).session(shared=account).run("parallel")
+            return True
+
+        session = Agent(model, [tool(save, writes=True)]).session(
+            shared=account, permit=permit, review=lambda _: Wait(kind, "ok?", "v1")
+        )
+        result = await session.run("go")
+        self.assertEqual(result.reason, "budget")
+        self.assertFalse(session.checkpoint or result.waiting)
+
+    async def test_late_model_answer_is_billed_but_never_committed(self):
+        async def complete(_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return Reply("late", tokens=3, attempts=1)
+
+        model = AsyncMock()
+        model.complete.side_effect = complete
+        shared = SharedBudget(Budget(tokens=5))
+        run = (
+            Agent(model, budget=Budget(model_seconds=0.05))
+            .session(shared=shared)
+            .turn()
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await run.run("go")
+        assert run.result
+        self.assertEqual(
+            (run.result.tokens, shared.tokens, run.result.attempts), (3, 3, 1)
+        )
+        self.assertFalse(run.result.text or run.session.messages)

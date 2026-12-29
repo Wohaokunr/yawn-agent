@@ -321,32 +321,35 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_steer_while_checking_commit_obeys_remaining_budget(self):
         for allowance in (5, 6):
-            model = Script(Reply("stale", tokens=5), Reply("updated", tokens=1))
-            authorized = False
+            await self._commit_correction(allowance)
 
-            def regenerate(text):
-                nonlocal authorized
-                authorized = True
-                return False
+    async def _commit_correction(self, allowance):
+        model = Script(Reply("stale", tokens=5), Reply("updated", tokens=1))
+        authorized = False
 
-            async def current():
-                if authorized and not receipts:
-                    receipts.append(run.steer("change", kind="correct"))
-                return True
+        def regenerate(text):
+            nonlocal authorized
+            authorized = True
+            return False
 
-            receipts = []
-            run = AgentRun(
-                Agent(model, budget=Budget(tokens=allowance)),
-                current=current,
-                regenerate=regenerate,
-            )
-            result = await run.run("question")
-            self.assertEqual(result.tokens, allowance)
-            self.assertEqual(result.text, "updated" if allowance == 6 else "")
-            self.assertEqual(
-                receipts[0].status, "processed" if allowance == 6 else "unconsumed"
-            )
-            self.assertEqual(len(model.requests), allowance - 4)
+        async def current():
+            if authorized and not receipts:
+                receipts.append(run.steer("change", kind="correct"))
+            return True
+
+        receipts = []
+        run = AgentRun(
+            Agent(model, budget=Budget(tokens=allowance)),
+            current=current,
+            regenerate=regenerate,
+        )
+        result = await run.run("question")
+        self.assertEqual(result.tokens, allowance)
+        self.assertEqual(result.text, "updated" if allowance == 6 else "")
+        self.assertEqual(
+            receipts[0].status, "processed" if allowance == 6 else "unconsumed"
+        )
+        self.assertEqual(len(model.requests), allowance - 4)
 
     async def test_late_authorization_cannot_publish(self):
         ready = False

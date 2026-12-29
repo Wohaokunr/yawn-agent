@@ -186,7 +186,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             permit = AsyncMock(return_value=True)
             execute = AsyncMock(return_value=ToolOutput("confirm"))
             settle = AsyncMock(return_value=None)
-            replay = Mock(side_effect=lambda *_: settle())
+            replay = Mock(side_effect=lambda *_, settle=settle: settle())
             gate = {"model": complete, "permit": permit, "tool": execute}[close_at]
             run = AgentRun(
                 RunPlan(
@@ -219,7 +219,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         )
         execute = AsyncMock(return_value=ToolOutput("received"))
         settle = AsyncMock(return_value=None)
-        replay = Mock(side_effect=lambda *_: settle())
+        replay = Mock(side_effect=lambda *_, settle=settle: settle())
         plan = RunPlan(
             complete=AsyncMock(return_value=calls),
             execute=execute,

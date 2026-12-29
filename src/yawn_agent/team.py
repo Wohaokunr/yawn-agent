@@ -149,24 +149,23 @@ async def cancel_and_join(
         raise asyncio.CancelledError
 
 
-async def bounded(work: Awaitable[T], timeout: float | None) -> T:
-    """Join timed work even under repeated cancellation (including Python 3.10)."""
-    if timeout is None:
+async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
+    """Drain on timeout, even if a late guard absorbs cancellation."""
+    if deadline is None:
         return await work
+    loop = asyncio.get_running_loop()
+    timeout = deadline - loop.time()
     if timeout <= 0 and iscoroutine(work):
         work.close()
         raise asyncio.TimeoutError
     task = asyncio.ensure_future(work)
     try:
-        if timeout > 0:
-            done, _ = await asyncio.wait((task,), timeout=timeout)
-            if done:
-                return task.result()
+        done, _ = await asyncio.wait((task,), timeout=max(timeout, 0))
     except asyncio.CancelledError:
         await cancel_and_join((task,))
         raise
-    await cancel_and_join((task,))
-    if task.cancelled():
+    if not done or loop.time() >= deadline:
+        await cancel_and_join((task,))
         raise asyncio.TimeoutError
     return task.result()
 
@@ -242,17 +241,6 @@ class _Seat:
     epoch: int
     worker: asyncio.Task | None = None
     pending: bool = True
-
-
-async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
-    """A guard can catch cancellation. A late success cannot authorize publication."""
-    if deadline is None:
-        return await work
-    loop = asyncio.get_running_loop()
-    result = await bounded(work, deadline - loop.time())
-    if loop.time() >= deadline:
-        raise asyncio.TimeoutError
-    return result
 
 
 def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:

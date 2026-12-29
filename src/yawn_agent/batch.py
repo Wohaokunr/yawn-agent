@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from collections.abc import Set as AbstractSet
 
-    from .checkpoint import Pending, WriteReceipt
+    from .checkpoint import Pending
     from .model import Reply, ToolCall
     from .tools import Tool
 
@@ -36,13 +36,11 @@ class Batch:
     answers: dict[str, Pending]
     outputs: list[str] = field(default_factory=list)
 
-    def remaining(self, writes: list[WriteReceipt]) -> tuple[ToolCall, ...]:
-        # A write claim is durable before a projected result exists. Its
-        # operation ID, not a guessed cursor, determines whether to skip it.
-        suffix = self.reply.tool_calls[len(self.outputs) :]
-        if suffix and writes and writes[-1].call.id == suffix[0].id:
-            return suffix[1:]
-        return suffix
+    def remaining(self, calls: int) -> tuple[ToolCall, ...]:
+        # Calls already charged include the current dispatch even if its
+        # handler or projection failed before it could append a result.
+        offset = self.items[0][0].number - 1
+        return self.reply.tool_calls[calls - offset :]
 
     def parallel_end(self, tools: dict[str, Tool], width: int) -> int:
         start = end = len(self.outputs)
