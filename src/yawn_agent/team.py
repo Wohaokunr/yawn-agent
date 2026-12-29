@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
 from graphlib import TopologicalSorter
+from inspect import iscoroutine
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -92,7 +93,7 @@ def ready_tasks(
     ]
 
 
-async def cancel_and_join(tasks: Iterable[asyncio.Task[Any]]) -> None:
+async def cancel_and_join(tasks: Iterable[asyncio.Future[Any]]) -> None:
     """Do not propagate a second parent cancellation into child finalizers."""
     children = tuple(tasks)
     if not children:
@@ -108,6 +109,28 @@ async def cancel_and_join(tasks: Iterable[asyncio.Task[Any]]) -> None:
             cancelled = True
     if cancelled:
         raise asyncio.CancelledError
+
+
+async def bounded(work: Awaitable[T], timeout: float | None) -> T:
+    """Join timed work even under repeated cancellation (including Python 3.10)."""
+    if timeout is None:
+        return await work
+    if timeout <= 0 and iscoroutine(work):
+        work.close()
+        raise asyncio.TimeoutError
+    task = asyncio.ensure_future(work)
+    try:
+        if timeout > 0:
+            done, _ = await asyncio.wait((task,), timeout=timeout)
+            if done:
+                return task.result()
+    except asyncio.CancelledError:
+        await cancel_and_join((task,))
+        raise
+    await cancel_and_join((task,))
+    if task.cancelled():
+        raise asyncio.TimeoutError
+    return task.result()
 
 
 async def run_concurrent(calls: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
