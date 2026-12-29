@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from yawn_agent import (
     Agent,
+    AgentRun,
     Budget,
     Reply,
     SharedBudget,
@@ -73,6 +74,57 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
                 await parent.child(
                     member, allowed_tools=allowed, checkpoint=child.session.checkpoint
                 ).resume({pending.id: "ok"})
+
+    async def test_final_round_uses_the_actual_shared_claim(self):
+        barrier = asyncio.Event()
+        waiting = 0
+        dispatched = []
+
+        @tool
+        def read():
+            dispatched.append(True)
+            return "ok"
+
+        meter = SharedBudget(Budget(rounds=2))
+        model = AsyncMock()
+        model.complete.side_effect = (
+            Reply("done"),
+            Reply(tool_calls=(ToolCall("a", "read", "{}"),)),
+        )
+        agent = Agent(model, [read])
+
+        async def work():
+            checks = 0
+
+            async def current():
+                nonlocal checks, waiting
+                checks += 1
+                if checks == 2:
+                    waiting += 1
+                    if waiting == 2:
+                        barrier.set()
+                    await barrier.wait()
+                return True
+
+            return await agent.session(shared=meter, current=current).run("go")
+
+        await asyncio.wait_for(asyncio.gather(work(), work()), 1)
+        self.assertFalse(dispatched)
+        self.assertFalse(model.complete.await_args.args[0].tools)
+
+    async def test_deactivation_removes_delegated_access(self):
+        def read():
+            raise AssertionError
+
+        model = AsyncMock()
+        agent = Agent(model, [tool(read, group="records")])
+        root = AgentRun(
+            agent, shared=SharedBudget(Budget()), active_groups=frozenset({"records"})
+        )
+        child = root.child(agent, allowed_tools=frozenset({"read"}))
+        root.activate()
+        self.assertEqual((await child.run("read")).reason, "revoked")
+        model.complete.assert_not_awaited()
 
     def test_parallel_time_charged_once(self):
         meter = SharedBudget(Budget(seconds=8))

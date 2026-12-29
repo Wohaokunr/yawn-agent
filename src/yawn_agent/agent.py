@@ -147,6 +147,7 @@ class AgentRun:
                 (self.current is None or await self.current() is True)
                 and not self._redirect()
                 and self._live()
+                and all(self._tools.get(name) is tools[name] for name in allowed_tools)
             )
 
         child = AgentRun(
@@ -493,20 +494,23 @@ class AgentRun:
             if self._review(item)[1] != receipt.key:
                 raise _Revoked
 
-    async def _request(self, step: AgentRound) -> Reply | None:
+    async def _request(self, step: AgentRound) -> tuple[AgentRound, Reply | None]:
         shared = self.shared
         if shared:
+            await self._authorize()
+            # Claim and decide the closing round together, after all queue waits.
+            shared.begin()
             remaining = minimum(step.remaining_tokens, shared.remaining_tokens)
             step = replace(
                 step,
+                final=step.final
+                or (shared.rounds == shared.limit.rounds and not self.dry_run),
                 remaining_tokens=remaining,
                 remaining_calls=minimum(step.remaining_calls, shared.remaining_calls),
                 max_output_tokens=minimum(
                     step.max_output_tokens, remaining, shared.limit.max_output_tokens
                 ),
             )
-            await self._authorize()
-            shared.begin()
         self._rounds += 1
         await self._record(Event("model", step.index))
         try:
@@ -525,7 +529,7 @@ class AgentRun:
         if shared:
             shared.settle(message)
         self._account(message)
-        return message
+        return step, message
 
     def _account(self, message: Reply | ModelError | None) -> None:
         self._input = accumulate(self._input, message.input_tokens if message else None)
@@ -625,18 +629,12 @@ class AgentRun:
                 self.current,
                 minimum(remaining, budget.max_output_tokens),
             )
-            if (
-                self.shared
-                and self.shared.rounds + 1 >= self.shared.limit.rounds
-                and not self.dry_run
-            ):
-                step = replace(step, final=True)
             try:
                 if self.shared and self.shared.limit.tokens is not None:
                     async with self.shared._meter:
-                        message = await self._request(step)
+                        step, message = await self._request(step)
                 else:
-                    message = await self._request(step)
+                    step, message = await self._request(step)
             except Exhausted:
                 return end("budget")
             except ContextOverflow:
@@ -1219,7 +1217,7 @@ class AgentRun:
                 or self._control() == "revoke"
                 or self._epoch != self.session._epoch
             )
-            if revoked and self._epoch == self.session._epoch:
+            if revoked and not self.dry_run and self._epoch == self.session._epoch:
                 self.session._invalidate()
             why = "revoked" if revoked else "cancelled"
             await self._emit(why, self._step)
