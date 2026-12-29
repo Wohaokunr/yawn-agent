@@ -11,17 +11,17 @@ from hashlib import sha256
 from inspect import Parameter, getdoc, isawaitable, signature
 from typing import (
     TYPE_CHECKING,
-    Annotated,
     Any,
+    Generic,
     Literal,
-    get_args,
-    get_origin,
+    TypeVar,
     get_type_hints,
 )
 from uuid import uuid4
 
 from .model import ToolSpec
-from .schema import Check, compile_schema
+from .schema import ArgumentError, check_definition, validate
+from .typed import binding, default, encode
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -50,12 +50,9 @@ class Tool:
     )
     discoverable: bool = field(default=True, kw_only=True)
     writes: bool = field(default=False, kw_only=True)
-    _defaults: tuple[tuple[str, object], ...] = field(
-        default=(), kw_only=True, repr=False
-    )
     _context: str = field(default="", kw_only=True, repr=False)
     _binding: str = field(init=False, repr=False, compare=False)
-    accepts: Check = field(init=False, repr=False, compare=False)
+    _parameters: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.parallel_safe and self.writes:
@@ -64,45 +61,36 @@ class Tool:
             (self.spec.name, self.version, self.writes, self.group, self.spec._schema)
         )
         object.__setattr__(self, "_binding", sha256(binding.encode()).hexdigest())
-        object.__setattr__(
-            self, "accepts", compile_schema(self.spec.parameters, root=True)
-        )
+        parameters = {"type": "object", **self.spec.parameters}
+        check_definition(parameters, root=True)
+        object.__setattr__(self, "_parameters", parameters)
+
+    def normalize(self, values: object) -> dict[str, object] | Literal[False]:
+        """Validate the original proposal and fill only absent defaults."""
+        try:
+            return validate(values, self._parameters)
+        except ArgumentError:
+            return False
+
+    def accepts(self, values: object) -> bool:
+        return self.normalize(values) is not False
 
     def restrict(self, **choices: list[object]) -> Tool:
         """Narrow scalar arguments for both display and dispatch."""
         schema: dict[str, Any] = self.spec.parameters
         for name, values in choices.items():
             prop = schema["properties"][name]
-            valid = compile_schema(prop)
-            if not all(valid(value) for value in values):
-                raise ValueError(f"Cannot widen {name}")
+            for value in values:
+                try:
+                    validate(value, prop)
+                except ArgumentError:
+                    raise ValueError(f"Cannot widen {name}") from None
             if "default" in prop and prop["default"] not in values:
                 raise ValueError(f"Default outside allowed values for {name}")
             prop["enum"] = values
         return replace(
             self, spec=ToolSpec(self.spec.name, self.spec.description, schema)
         )
-
-
-def _parameter(annotation: Any) -> dict[str, Any]:
-    kinds = {str: "string", int: "integer", float: "number", bool: "boolean"}
-    if annotation in kinds:
-        return {"type": kinds[annotation]}
-    args = get_args(annotation)
-    if get_origin(annotation) is Annotated:
-        value, description = args
-        if not isinstance(description, str):
-            raise TypeError("Expected an argument description")
-        return {**_parameter(value), "description": description}
-    if get_origin(annotation) is list and args:
-        return {"type": "array", "items": _parameter(args[0])}
-    if (
-        get_origin(annotation) is Literal
-        and args
-        and all(type(value) is type(args[0]) for value in args)
-    ):
-        return {**_parameter(type(args[0])), "enum": list(args)}
-    raise TypeError("Use an explicit ToolSpec for unsupported annotations")
 
 
 class OutputError(ValueError):
@@ -122,7 +110,7 @@ def tool(
     props = {}
     required = []
     annotations = get_type_hints(function, include_extras=True)
-    defaults = []
+    decoders = {}
     context = ""
     for name, param in signature(function).parameters.items():
         if param.kind not in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
@@ -132,16 +120,12 @@ def tool(
                 raise TypeError("Expected one injected ToolContext")
             context = name
             continue
-        prop = props[name] = _parameter(annotations.get(name))
+        prop, decoders[name] = binding(annotations.get(name))
+        props[name] = prop
         if param.default is Parameter.empty:
             required.append(name)
         else:
-            if not compile_schema(prop)(param.default) or isinstance(
-                param.default, list
-            ):
-                raise ValueError(f"Invalid or mutable default for {name}")
-            prop["default"] = param.default
-            defaults.append((name, param.default))
+            prop["default"] = default(param.default)
     spec = ToolSpec(
         function.__name__,
         getdoc(function) or "",
@@ -154,13 +138,16 @@ def tool(
     )
 
     async def execute(values: dict[str, object]) -> str | ToolOutput:
-        result = function(**values)
+        args = {k: decoders[k](v) if k != context else v for k, v in values.items()}
+        result = function(**args)
         if isawaitable(result):
             result = await result
         if isinstance(result, (str, ToolOutput)):
             return result
         try:
-            return json.dumps(result, ensure_ascii=False, allow_nan=False)
+            return json.dumps(
+                result, ensure_ascii=False, allow_nan=False, default=encode
+            )
         except (TypeError, ValueError, RecursionError) as exc:
             raise OutputError("Unable to serialize tool output") from exc
 
@@ -172,7 +159,6 @@ def tool(
         writes=writes,
         parallel_safe=parallel_safe,
         discoverable=discoverable,
-        _defaults=tuple(defaults),
         _context=context,
     )
 
@@ -225,6 +211,52 @@ def parse_arguments(raw: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise TypeError("Tool arguments must be an object")
     return value
+
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Structured(Generic[T]):
+    """Require a JSON object with a trusted dataclass shape and optional evidence check."""
+
+    result: type[T]
+    validate: Callable[[T], bool] | None = None
+    repairs: int = 1
+    instructions: str = field(init=False, repr=False)
+    _schema: dict[str, Any] = field(init=False, repr=False, compare=False)
+    _decode: Callable[[Any], T] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.repairs) is not int or self.repairs < 0:
+            raise ValueError("Expected a nonnegative repair limit")
+        schema, decode = binding(self.result)
+        check_definition(schema, root=True)
+        object.__setattr__(self, "_schema", schema)
+        object.__setattr__(self, "_decode", decode)
+        prompt = "Return only a JSON object matching this schema in your final answer. "
+        object.__setattr__(
+            self,
+            "instructions",
+            prompt + json.dumps(schema, ensure_ascii=False, allow_nan=False),
+        )
+
+    def parse(self, text: str) -> T:
+        try:
+            obj = parse_arguments(text)
+        except (TypeError, ValueError, RecursionError):
+            raise ArgumentError("$", "json_object", None) from None
+        try:
+            data = validate(obj, self._schema)
+        except ArgumentError as exc:
+            raise ArgumentError(exc.field, exc.rule, None) from None
+        try:
+            result = self._decode(data)
+            if self.validate is None or self.validate(result) is True:
+                return result
+        except (ValueError, TypeError, OverflowError):
+            pass
+        raise ArgumentError("$", "validation", None)
 
 
 def decode_arguments(raw: str) -> dict[str, object] | None:

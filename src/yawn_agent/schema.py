@@ -6,7 +6,6 @@ import math
 from collections.abc import Callable, Sequence
 from typing import Any
 
-Check = Callable[[object], bool]
 _TYPES = {
     "null": (type(None),),
     "boolean": (bool,),
@@ -25,11 +24,15 @@ _BOUNDS = {
 _COMMON = {"type", "title", "description", "enum", "default", "examples"}
 
 
-def _check_definition(schema: object, *, root: bool = False) -> None:
+def check_definition(schema: object, *, root: bool = False) -> None:
     """Reject unsupported constraints at registration, never silently ignore them."""
     if not isinstance(schema, dict):
         raise TypeError("Expected a parameter schema")
     kind = schema.get("type", "object" if root or "properties" in schema else None)
+    if isinstance(kind, list) and not root:
+        if len(kind) != 2 or kind[1] != "null" or kind[0] in ("null", None):
+            raise ValueError("Only a single nullable parameter type is supported")
+        kind = kind[0]
     if (root and kind != "object") or (
         kind is not None and (not isinstance(kind, str) or kind not in _TYPES)
     ):
@@ -63,9 +66,9 @@ def _check_definition(schema: object, *, root: bool = False) -> None:
     ):
         raise ValueError("Invalid object schema")
     for child in properties.values():
-        _check_definition(child)
+        check_definition(child)
     if "items" in schema:
-        _check_definition(schema["items"])
+        check_definition(schema["items"])
     if kind in _BOUNDS:
         lower, upper = _BOUNDS[kind]
         low, high = schema.get(lower), schema.get(upper)
@@ -80,6 +83,8 @@ def _check_definition(schema: object, *, root: bool = False) -> None:
                 raise ValueError("Invalid schema bound")
         if low is not None and high is not None and low > high:
             raise ValueError("Reversed schema bounds")
+    if "default" in schema:
+        validate(schema["default"], schema)
 
 
 class ArgumentError(ValueError):
@@ -98,10 +103,12 @@ class ArgumentError(ValueError):
 Scalar = Callable[[Any, dict[str, Any], str], Any]
 
 
-def _value(
-    value: Any, schema: dict[str, Any], field: str, convert: Scalar | None
+def validate(
+    value: Any, schema: dict[str, Any], field: str = "$", convert: Scalar | None = None
 ) -> Any:
     kind = schema.get("type", "object" if "properties" in schema else None)
+    if isinstance(kind, list):
+        kind = "null" if value is None else kind[0]
     if convert is not None and kind not in {"array", "object"}:
         value = convert(value, schema, field)
     if kind is not None and type(value) not in _TYPES.get(kind, ()):
@@ -132,15 +139,24 @@ def _value(
         if not extra and (unknown := value.keys() - fields.keys()):
             raise ArgumentError(field, "additionalProperties", sorted(unknown))
         value = {
-            key: _value(item, fields[key], key, convert) if key in fields else item
+            key: validate(
+                item, fields[key], key if convert else f"{field}.{key}", convert
+            )
+            if key in fields
+            else item
             for key, item in value.items()
             if convert is None or item is not None or key not in fields
         }
         if missing := [k for k in schema.get("required", ()) if k not in value]:
-            raise ArgumentError(field, "required", missing)
+            path = field if convert else f"{field}.{missing[0]}"
+            raise ArgumentError(path, "required", missing)
+        if convert is None:
+            for key, child in fields.items():
+                if key not in value and "default" in child:
+                    value[key] = validate(child["default"], child, f"{field}.{key}")
     elif kind == "array" and isinstance(value, list) and "items" in schema:
         value = [
-            _value(item, schema["items"], f"{field}[{i}]", convert)
+            validate(item, schema["items"], f"{field}[{i}]", convert)
             for i, item in enumerate(value)
         ]
     if "enum" in schema and not any(
@@ -165,19 +181,4 @@ def normalize_arguments(
     property. The callback handles any domain-specific scalar constraints.
     """
     schema = {"type": "object", "properties": properties, "required": required}
-    return _value(args, schema, name, convert)
-
-
-def compile_schema(schema: dict[str, Any], *, root: bool = False) -> Check:
-    _check_definition(schema, root=root)
-    if root:
-        schema = {"type": "object", **schema}
-
-    def valid(value: object) -> bool:
-        try:
-            _value(value, schema, "", None)
-        except ArgumentError:
-            return False
-        return True
-
-    return valid
+    return validate(args, schema, name, convert)
