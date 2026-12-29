@@ -150,7 +150,7 @@ def compact_tools(
     shorten: Callable[[str], str],
     on_compact: Callable[[set[str]], None] | None = None,
 ) -> int:
-    """Replace shortened rows and report affected call IDs to the read cache."""
+    """Replace shortened rows, discard stale replay and notify the read cache."""
     if budget < 0 or keep_recent < 0:
         raise ValueError("Negative context budget")
     # Large tool arguments (code, documents) also consume the context window.
@@ -174,6 +174,13 @@ def compact_tools(
         short = shorten(content)
         if len(short) >= len(content):
             continue
+        if not changed:
+            # Native assistant dict subclasses can carry opaque replay state
+            # for a prefix that no longer matches. Keep only their public data.
+            for later in range(index + 1, len(history)):
+                row = history[later]
+                if type(row) is not dict and row.get("role") == "assistant":
+                    history[later] = dict(row)
         history[index] = {**item, "content": short}
         if isinstance(call_id := item.get("tool_call_id"), str):
             compacted.add(call_id)

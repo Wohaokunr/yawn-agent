@@ -1,6 +1,11 @@
 import unittest
 
-from yawn_agent.context import ContextOverflow, ContextWindow, retain_history
+from yawn_agent.context import (
+    ContextOverflow,
+    ContextWindow,
+    compact_tools,
+    retain_history,
+)
 from yawn_agent.model import Media, Message, ToolCall
 
 
@@ -17,6 +22,31 @@ def batch(*ids):
 
 
 class ContextTests(unittest.TestCase):
+    def test_native_compaction_invalidates_only_later_private_replay(self):
+        class Assistant(dict):
+            continuation = object()
+
+        before = Assistant(role="assistant", content="read")
+        result = {"role": "tool", "content": "original", "tool_call_id": "a"}
+        after = Assistant(role="assistant", content="next")
+        history = [before, result, after]
+        forgotten = set()
+        changed = compact_tools(
+            history,
+            budget=10,
+            keep_recent=1,
+            shorten=lambda _: "ref",
+            on_compact=forgotten.update,
+        )
+        self.assertEqual((changed, forgotten), (1, {"a"}))
+        self.assertIs(history[0], before)
+        self.assertEqual(
+            (result["content"], history[1]["content"]), ("original", "ref")
+        )
+        self.assertEqual(history[2], after)
+        self.assertFalse(hasattr(history[2], "continuation"))
+        self.assertIsNotNone(after.continuation)
+
     def test_retention_evicts_whole_turns_including_attachments_and_call_data(self):
         prefix = Message("system", "always keep")
         image = Media("image", "x" * 256)
