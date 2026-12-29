@@ -7,7 +7,10 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from graphlib import TopologicalSorter
 from inspect import iscoroutine
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
+
+from .engine import AgentResult
+from .model import Message, ModelError
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -22,7 +25,11 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
     from typing import Any
 
+    from .session import AgentSession
+    from .tools import Structured
+
 T = TypeVar("T")
+K = TypeVar("K")
 
 
 class WorkerPool:
@@ -151,11 +158,11 @@ async def run_concurrent(calls: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
 
 
 async def run_team(
-    claim: Callable[[], tuple[list[str], bool]],
-    work: Callable[[str], Coroutine[Any, Any, T]],
+    claim: Callable[[], tuple[list[K], bool]],
+    work: Callable[[K], Coroutine[Any, Any, T]],
     settle: Callable[[list[T]], bool],
     *,
-    current: Callable[[], Awaitable[bool]],
+    current: Callable[[], Awaitable[bool]] | None = None,
 ) -> bool:
     """Run each newly claimed wave, settling as soon as any member completes.
 
@@ -163,9 +170,9 @@ async def run_team(
     settle successful peers before propagating a member failure. Revocation,
     a failed commit or cancellation drains every outstanding child on exit.
     """
-    active: dict[str, asyncio.Task[T]] = {}
+    active: dict[K, asyncio.Task[T]] = {}
     try:
-        while await current() is True:
+        while current is None or await current() is True:
             ready, finished = claim()
             if finished:
                 return not active and not ready
@@ -176,7 +183,7 @@ async def run_team(
             if not active:
                 break
             await asyncio.wait(active.values(), return_when=asyncio.FIRST_COMPLETED)
-            if await current() is not True:
+            if current is not None and await current() is not True:
                 break
             results = []
             failure = None
@@ -196,3 +203,114 @@ async def run_team(
         return False
     finally:
         await cancel_and_join(active.values())
+
+
+class Team(Generic[K]):
+    """Named, independent sessions. Only explicit host messages cross owners."""
+
+    def __init__(
+        self, sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None
+    ):
+        self._members = dict(sessions)
+        if len({id(s) for s in sessions.values()}) != len(sessions):
+            raise ValueError("Members must have independent sessions")
+        if any(s._factory is None for s in sessions.values()):
+            raise ValueError("Use agent.session() for team members")
+        self._pool = pool
+
+    def __getitem__(self, name: K) -> AgentSession:
+        return self._members[name]
+
+    def leave(self, name: K) -> None:
+        """Exclude a member, including work waiting for a worker slot."""
+        session = self._members.pop(name)
+        if run := session._running:
+            run.steer(kind="revoke", scope=run.scope)
+
+    async def _current(self, name: K, session: AgentSession) -> bool:
+        if self._members.get(name) is not session or session._revoked:
+            return False
+        assert session._factory is not None
+        check = session._factory.keywords["current"]
+        if check is not None and await check() is not True:
+            return False
+        return self._members.get(name) is session and not session._revoked
+
+    async def tell(self, text: str, *, to: Iterable[K] | None = None) -> None:
+        """Deliver one approved message to idle recipients. Never forward a run."""
+        recipients = dict(self._members) if to is None else {k: self[k] for k in to}
+        for key, session in recipients.items():
+            if not await self._current(key, session):
+                raise ModelError("revoked")
+        if any(
+            self._members.get(k) is not s or s._running or s.checkpoint or s._revoked
+            for k, s in recipients.items()
+        ):
+            raise RuntimeError("Recipient left, busy or waiting")
+        message = Message("user", text)
+        for session in recipients.values():
+            if session.history_chars:
+                session._commit([*session.messages, message])
+            else:
+                session.messages.append(message)
+
+    async def collect(
+        self,
+        prompts: Mapping[K, str],
+        *,
+        output: Structured[T] | Callable[[K], Structured[T]] | None = None,
+        timeout: float | None = None,
+        on_result: Callable[[K, AgentResult[T]], None] | None = None,
+    ) -> dict[K, AgentResult[T]]:
+        """Collect private decisions in input order. No broadcast or implicit retry.
+
+        Called once per completed member, on_result is a synchronous host commit
+        point. Only expected model/timeout failures become per-member reasons.
+        """
+        tasks = {k: (self[k], text) for k, text in prompts.items()}
+        results: dict[K, AgentResult[T]] = {}
+        ready = list(tasks)
+
+        def claim() -> tuple[list[K], bool]:
+            nonlocal ready
+            batch, ready = ready, []
+            return batch, len(results) == len(tasks)
+
+        async def decide(name: K) -> AgentResult[T]:
+            session, text = tasks[name]
+            if self._members.get(name) is not session or session._revoked:
+                return AgentResult(reason="revoked")
+            contract = output(name) if callable(output) else output
+            result = await session.run(text, output=contract)
+            if result.reason == "stop" and not await self._current(name, session):
+                return AgentResult(reason="revoked")
+            return result
+
+        async def admitted(name: K) -> AgentResult[T]:
+            if self._pool is None:
+                return await decide(name)
+            async with self._pool.slot(name):
+                return await decide(name)
+
+        async def work(name: K) -> tuple[K, AgentResult[T]]:
+            try:
+                return name, await bounded(admitted(name), timeout)
+            except asyncio.TimeoutError:
+                return name, AgentResult(reason="timeout")
+            except ModelError:
+                return name, AgentResult(reason="unavailable")
+
+        def settle(batch: list[tuple[K, AgentResult[T]]]) -> bool:
+            for key, result in batch:
+                if key not in self._members:
+                    result = AgentResult(reason="revoked")
+                results[key] = result
+                if on_result:
+                    on_result(key, result)
+            return True
+
+        await run_team(claim, work, settle)
+        for key, (session, _) in tasks.items():
+            if results[key].reason == "stop" and not await self._current(key, session):
+                results[key] = AgentResult(reason="revoked")
+        return {key: results[key] for key in tasks}

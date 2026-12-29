@@ -27,7 +27,7 @@ from .model import (
 from .results import Results
 from .schema import ArgumentError, normalize_arguments
 from .session import Agent, AgentSession
-from .team import WorkerPool, ready_tasks, run_team
+from .team import Team, WorkerPool, cancel_and_join, ready_tasks, run_team
 from .tools import (
     CallCheck,
     InvalidToolCall,
@@ -76,6 +76,7 @@ __all__ = [
     "RunPlan",
     "SharedBudget",
     "Structured",
+    "Team",
     "Tool",
     "ToolCall",
     "ToolContext",
@@ -90,6 +91,7 @@ __all__ = [
     "WriteReceipt",
     "anchored_window",
     "call_key",
+    "cancel_and_join",
     "clip_message",
     "compact_tools",
     "decode_arguments",

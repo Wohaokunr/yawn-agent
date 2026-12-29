@@ -7,8 +7,10 @@ from yawn_agent import (
     AgentRun,
     AgentSession,
     Budget,
+    ModelError,
     Reply,
     SharedBudget,
+    Team,
     ToolCall,
     Wait,
     tool,
@@ -238,3 +240,107 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started, ["research", "research", "write"])
         self.assertEqual(completed["write"], "approved excerpt")
         self.assertEqual((shared.rounds, shared.calls), (3, 1))
+
+
+class Members(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_delivery_and_partial_failure(self):
+        seen, events, settled = {}, [], []
+        allowed = True
+
+        async def current():
+            return allowed
+
+        class Peer:
+            async def complete(self, request):
+                view = [m.text for m in request.messages]
+                seen[view[-1]] = view
+                if view[-1] == "B":
+                    raise ModelError("PRIVATE-error")
+                if view[-1] == "C":
+                    await asyncio.Event().wait()
+                return Reply("PRIVATE-vote")
+
+        agent = Agent(Peer())
+        sessions = {
+            k: agent.session(scope=k, current=current, on_event=events.append)
+            for k in "ABC"
+        }
+        with self.assertRaises(ValueError):
+            Team({"a": sessions["A"], "b": sessions["A"]})
+        team = Team(sessions)
+        await team.tell("public")
+        await team.tell("pair", to=["A", "B"])
+        await team.tell("PRIVATE-check", to=["A"])
+        result = await team.collect(
+            {k: k for k in "CAB"}, timeout=0.1, on_result=lambda k, r: settled.append(k)
+        )
+        self.assertEqual(list(result), list("CAB"))
+        self.assertEqual(
+            [r.reason for r in result.values()], ["timeout", "stop", "unavailable"]
+        )
+        self.assertCountEqual(settled, "CAB")
+        self.assertEqual(seen["B"], ["public", "pair", "B"])
+        self.assertEqual(seen["C"], ["public", "C"])
+        self.assertNotIn("PRIVATE", repr((result, events)))
+        self.assertTrue(all(not e.text for e in events))
+        self.assertTrue(all(s._running is None for s in sessions.values()))
+        team.leave("C")
+        with self.assertRaises(KeyError):
+            await team.tell("not delivered", to=["A", "C"])
+        allowed = False
+        with self.assertRaises(ModelError):
+            await team.tell("revoked")
+        self.assertEqual(sessions["A"].messages[-1].text, "PRIVATE-vote")
+
+    async def test_leave_while_queued_and_cancel_drain(self):
+        ready = asyncio.Event()
+        model = AsyncMock()
+
+        async def wait(req):
+            ready.set()
+            await asyncio.Event().wait()
+
+        model.complete.side_effect = wait
+        pool = WorkerPool(lambda: (1, 1))
+        sessions = {k: Agent(model).session() for k in "ABC"}
+        team = Team(sessions, pool=pool)
+        task = asyncio.create_task(team.collect({"A": "a", "B": "b"}))
+        await ready.wait()
+        team.leave("B")
+        team.leave("A")
+        results = await task
+        self.assertEqual([r.reason for r in results.values()], ["revoked", "revoked"])
+        model.complete.assert_awaited_once()
+        ready.clear()
+        task = asyncio.create_task(team.collect({"C": "c"}))
+        await ready.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(sessions["C"].messages)
+        self.assertIsNone(sessions["C"]._running)
+
+    async def test_access_ends_before_delivery_and_notice_history_is_bounded(self):
+        allowed = True
+
+        async def current():
+            return allowed
+
+        def event(e):
+            nonlocal allowed
+            if e.kind == "end":
+                allowed = False
+
+        model = AsyncMock()
+        model.complete.return_value = Reply("private")
+        session = Agent(model).session(history_chars=8, current=current, on_event=event)
+        team = Team({"a": session})
+        for _ in range(10):
+            await team.tell("one note")
+        self.assertLessEqual(sum(len(m.text) for m in session.messages), 8)
+        observed = []
+        results = await team.collect(
+            {"a": "go"}, on_result=lambda k, r: observed.append(r)
+        )
+        self.assertEqual(results["a"].reason, "revoked")
+        self.assertEqual(observed[0].text, "")

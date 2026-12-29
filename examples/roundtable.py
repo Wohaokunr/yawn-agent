@@ -25,10 +25,9 @@ from yawn_agent import (
     ModelRequest,
     Reply,
     SharedBudget,
+    Team,
     ToolCall,
     WorkerPool,
-    ready_tasks,
-    run_team,
     tool,
 )
 
@@ -37,7 +36,6 @@ ROLES = {
     "玩家": "从提案里挑一个实际操作，指出哪里可能无聊，向策划提一个具体问题。",
     "程序": "根据提案估算工作量，指出最贵的部分，给出能按期完成的改法。",
 }
-STEPS = {"提案": (), "玩家": ("提案",), "程序": ("提案",), "定稿": ("玩家", "程序")}
 SPEAKERS = {
     "提案": "策划 · 提案",
     "玩家": "玩家 → 策划",
@@ -46,48 +44,37 @@ SPEAKERS = {
 }
 
 
-async def discuss(team: dict[str, AgentSession], requirement: str) -> None:
-    """两人并行评审同一份提案。两份意见到齐后，策划在原会话中定稿。"""
-    replies: dict[str, str] = {}
-    claimed: set[str] = set()
+async def discuss(team: Team[str], requirement: str) -> None:
+    """两人独立评审，只有策划收到两份意见。"""
 
-    async def current() -> bool:
-        return True  # 本地讨论由 Ctrl+C 取消，无需外部授权复核。
+    def prompt(step: str, **facts: str) -> str:
+        return json.dumps(
+            {"阶段": step, "要求": requirement, **facts}, ensure_ascii=False
+        )
 
-    async def work(step: str) -> tuple[str, str]:
-        role = "策划" if step in ("提案", "定稿") else step
-        note = {
-            "阶段": step,
-            "要求": requirement,
-            **{k: replies[k] for k in STEPS[step]},
-        }
-        result = await team[role].run(json.dumps(note, ensure_ascii=False))
-        if result.reason != "stop":
-            raise ModelError(f"{step}未完成，原因是 {result.reason}")
-        return step, result.text
-
-    def claim() -> tuple[list[str], bool]:
-        ready = ready_tasks(STEPS, completed=replies.keys(), active=claimed)
-        claimed.update(ready)
-        return ready, len(replies) == len(STEPS)
-
-    def settle(results: list[tuple[str, str]]) -> bool:
-        for step, text in results:
-            replies[step] = text
-            print(f"  {SPEAKERS[step]}  {text}", flush=True)
-        return True
+    def publish(step, reply):
+        if reply.reason != "stop":
+            raise ModelError(f"{step}未完成，原因是 {reply.reason}")
+        print(f"  {SPEAKERS[step]}  {reply.text}", flush=True)
+        return reply.text
 
     print(f"\n制作人  {requirement}", flush=True)
-    if not await run_team(claim, work, settle, current=current):
-        raise SystemExit("讨论中断")
+    lead = team["策划"]
+    proposal = publish("提案", await lead.run(prompt("提案")))
+    replies = await team.collect(
+        {role: prompt(role, 提案=proposal) for role in ("玩家", "程序")}
+    )
+    reviews = {role: publish(role, reply) for role, reply in replies.items()}
+    publish("定稿", await lead.run(prompt("定稿", **reviews)))
 
 
 async def workshop(model: Model, requirement: str, *, once: bool) -> None:
-    team: dict[str, AgentSession] = {}
+    sessions: dict[str, AgentSession] = {}
     for name, role in ROLES.items():
         prompt = f"你是游戏{name}。{role}结合之前的讨论，用中文发言，不超过100字。"
         agent = Agent(model, instructions=prompt, budget=Budget(rounds=1, seconds=90))
-        team[name] = agent.session()
+        sessions[name] = agent.session(scope=name)
+    team = Team(sessions)
 
     focus = "防守"
     while requirement:
