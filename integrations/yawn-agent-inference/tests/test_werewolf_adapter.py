@@ -39,7 +39,7 @@ class WerewolfAdapterTests(unittest.IsolatedAsyncioTestCase):
             transport=Transport(),
         ) as client:
             game = demo["Village"](InferenceModel(client), 4, lines.append, live=True)
-            recipient = game.living("狼人")[1]
+            wolves = set(game.living("狼人"))
             self.assertEqual(await game.play(), game.winner() or "平局")
             with self.assertRaisesRegex(InferenceError, "revoked"):
                 await client.complete(exchanges[0][0])
@@ -71,5 +71,5 @@ class WerewolfAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-invalid", str(request.messages))
             if index:
                 histories[seat].append(text)
-        self.assertEqual(recipients, {recipient})
+        self.assertEqual(recipients, wolves)
         self.assertEqual(histories.keys(), game.roles.keys())

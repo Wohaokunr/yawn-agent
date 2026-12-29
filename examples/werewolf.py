@@ -18,6 +18,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 
 from yawn_agent import (
@@ -142,16 +143,23 @@ class Village:
         save: Save | None = None,
         resume: bool = False,
         live: bool = False,
+        destination: str = "",
         timeout: float = 60,
     ):
         self.model, self.emit, self.save, self.live = model, emit, save, live
+        self.destination = destination
         state: dict = {}
         if resume:
             if save is None:
                 raise ValueError("缺少存档")
             state, usage = save.load()
-            if state["version"] != 1 or live != state["live"] or seed != state["seed"]:
-                raise ValueError("存档版本、种子或模型模式不匹配")
+            if (
+                state["version"] != 1
+                or live != state["live"]
+                or seed != state["seed"]
+                or state["destination"] != destination
+            ):
+                raise ValueError("存档版本、种子或模型目标不匹配")
             self.budget = SharedBudget.restore(usage, limit=LIMIT)
         else:
             self.budget = SharedBudget(LIMIT)
@@ -209,6 +217,7 @@ class Village:
                 "version": 1,
                 "seed": self.seed,
                 "live": self.live,
+                "destination": self.destination,
                 "day": self.day,
                 "phase": self.phase,
                 "alive": sorted(self.alive),
@@ -287,6 +296,10 @@ class Village:
                 await self.team.tell(
                     f"狼队私信：{i} 号提议袭击 {move.target} 号，你来决定。",
                     to=wolves[1:],
+                )
+            elif phase == "袭击" and len(wolves) > 1:
+                await self.team.tell(
+                    f"狼队私信：{i} 号最终选择 {move.target} 号。", to=wolves[:1]
                 )
             self.commit()
         target = self.moves[wolves[-1]].target
@@ -405,7 +418,7 @@ class Offline:
             offers = re.findall(
                 r"^狼队私信：\d+ 号提议袭击 (\d+) 号", history, re.MULTILINE
             )
-            if offers and int(offers[-1]) in options:
+            if len(allies) > 1 and offers and int(offers[-1]) in options:
                 target = int(offers[-1])
             elif exposed := [i for i in options if i in claims]:
                 target = exposed[0]
@@ -482,13 +495,14 @@ async def main() -> None:
         else None
     )
 
-    async def play(model: Model) -> None:
+    async def play(model: Model, destination: str = "") -> None:
         game = Village(
             model,
             args.seed,
             save=store,
             resume=bool(args.resume),
             live=args.live,
+            destination=destination,
             timeout=args.timeout,
         )
         if await game.play(args.pause_after) == "暂停":
@@ -512,7 +526,8 @@ async def main() -> None:
     except KeyError as error:
         parser.error(f"请先设置 {error.args[0]}")
     async with Client({"default": route}) as client:
-        await play(InferenceModel(client))
+        target = json.dumps([route.base_url, route.model, route.api])
+        await play(InferenceModel(client), sha256(target.encode()).hexdigest())
 
 
 if __name__ == "__main__":

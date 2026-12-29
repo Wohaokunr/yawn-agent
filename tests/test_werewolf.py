@@ -150,7 +150,7 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
             self.assertFalse(any(line.startswith("投票") for line in saved["public"]))
             for seat, session in saved["seats"].items():
                 self.assertEqual(session["scope"], f"{account['id']}/seat/{seat}")
-                if seat != "4":
+                if seat not in {"2", "4"}:
                     self.assertNotIn("狼队私信", str(session))
                 self.assertNotIn('"身份"', str(session))
                 self.assertNotIn("continuation", str(session))
@@ -171,6 +171,14 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                     resume=True,
                 )
 
+            with self.assertRaisesRegex(ValueError, "模型目标"):
+                Village(
+                    Resume(7),
+                    7,
+                    save=Save(path, resume=True),
+                    resume=True,
+                    destination="other",
+                )
             stale, game = restore(), restore()
             with self.assertRaisesRegex(ModelError, "其他裁判"):
                 stale.commit()

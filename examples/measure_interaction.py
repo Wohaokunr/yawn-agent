@@ -247,6 +247,22 @@ async def sample(root: Path) -> dict:
         bool(s.strip()) and not s.lstrip().startswith("#") for s in lines
     )
 
+    # Measure the longest gap seen by a second coroutine during real log I/O.
+    from examples.investigate import investigate
+
+    with TemporaryDirectory() as folder:
+        task = asyncio.create_task(investigate(Path(folder)))
+        start = last = perf_counter()
+        longest = 0.0
+        while not task.done():
+            await asyncio.sleep(0.001)
+            now = perf_counter()
+            longest = max(longest, now - last)
+            last = now
+        stats["log_ms"] = ms(start)
+        stats["log_gap_ms"] = longest * 1000
+        assert (await task)["evidence"] == [1, 512, 2000, 81001]
+
     # Keep allocation tracing out of all wall time samples.
     gc.collect()
     tracemalloc.start()
