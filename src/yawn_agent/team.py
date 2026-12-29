@@ -116,14 +116,14 @@ def ready_tasks(
     ]
 
 
-async def cancel_and_join(tasks: Iterable[asyncio.Future[Any]]) -> None:
-    """Do not propagate a second parent cancellation into child finalizers."""
+async def cancel_and_join(
+    tasks: Iterable[asyncio.Future[Any]], *, pending: Iterable[asyncio.Future[Any]] = ()
+) -> None:
+    """Cancel tasks once. Join already-stopping pending tasks without cancelling again."""
     children = tuple(tasks)
-    if not children:
-        return
     for task in children:
         task.cancel()
-    joined = asyncio.gather(*children, return_exceptions=True)
+    joined = asyncio.gather(*children, *pending, return_exceptions=True)
     cancelled = False
     while not joined.done():
         try:

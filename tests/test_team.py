@@ -27,6 +27,28 @@ class ReadModel:
 
 
 class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_joins_already_stopping_children_once(self):
+        from yawn_agent import cancel_and_join
+
+        finishing = asyncio.Event()
+        cleaned = []
+
+        async def work():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finishing.set()
+                await asyncio.sleep(0)
+                cleaned.append(True)
+
+        child = asyncio.create_task(work())
+        await asyncio.sleep(0)
+        child.cancel()
+        await finishing.wait()
+        await cancel_and_join([], pending=[child])
+        self.assertEqual(cleaned, [True])
+        self.assertTrue(child.cancelled())
+
     async def test_parent_clear_at_dispatch_stops_nested_child_only_in_old_scope(self):
         calls = []
 
