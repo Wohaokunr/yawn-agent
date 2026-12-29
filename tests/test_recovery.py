@@ -182,6 +182,37 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(model.requests), 2)
             self.assertFalse(session.checkpoint)
 
+    async def test_owner_change_requires_clear_and_old_run_stays_stale(self):
+        model = Offline(Reply("confidential"), Reply("public"))
+        agent = Agent(model)
+        session = AgentSession()
+        await AgentRun(agent, session, scope="one").run("private")
+        old = AgentRun(agent, session, scope="one")
+        with self.assertRaises(ValueError):
+            await AgentRun(agent, session, scope="other").run("read")
+        session.clear()
+        with self.assertRaises(ValueError):
+            await old.run("retry")
+        await AgentRun(agent, session, scope="other").run("ok")
+        self.assertEqual([m.text for m in model.requests[-1].messages], ["ok"])
+
+    async def test_revoke_after_commit_invalidates_history_and_runs(self):
+        model = Offline(Reply("confidential"), Reply("public"))
+        agent = Agent(model)
+        session = agent.session(scope="one")
+        await session.run("private")
+        old = session.turn()
+        revoked = await AgentRun(
+            agent, session, scope="one", current=AsyncMock(return_value=False)
+        ).run("go")
+        self.assertEqual(revoked.reason, "revoked")
+        with self.assertRaises(ValueError):
+            await old.run("retry")
+        with self.assertRaises(ValueError):
+            await session.run("read old history")
+        session.clear()
+        self.assertEqual((await session.run("public")).text, "public")
+
     async def test_commit_error_and_unserializable_output_do_not_reissue(self):
         class Unavailable(list):
             def __setitem__(self, index, value):

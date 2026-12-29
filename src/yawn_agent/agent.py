@@ -538,6 +538,9 @@ class AgentRun:
         self._owner = asyncio.current_task()
         budget = self._plan.budget
         state = self._resume
+        if self._writes:
+            self._offered = self._tools
+            await self._verify_writes()
         if budget.tokens is not None and self._tokens is None:
             return AgentResult(reason="usage_missing", rounds=self._rounds)
         remaining = (
@@ -570,9 +573,6 @@ class AgentRun:
                 )
             return None
 
-        if self._writes:
-            self._offered = self._tools
-            await self._verify_writes()
         if remaining is not None and remaining <= 0:
             return end("budget")
         if state and state.operations:
@@ -1167,8 +1167,12 @@ class AgentRun:
             raise RuntimeError("Verify the previous write and reconcile its call ID")
         if self.session.checkpoint is not self._resume:
             raise RuntimeError("Resume or clear the pending session first")
-        if self._epoch != self.session._epoch:
-            raise ValueError("Session cleared")
+        if self._epoch != self.session._epoch or self.session._revoked:
+            raise ValueError("Session cleared or revoked")
+        if self.session._scope is not None and self.scope != self.session._scope:
+            raise ValueError("Session scope changed")
+        if not self.dry_run:
+            self.session._scope = self.scope
         self.session._running = self
         self._used = True
         self._started = monotonic()
@@ -1210,12 +1214,13 @@ class AgentRun:
             self.result = self._result(result)
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:
-            self.session.checkpoint = None
             revoked = (
                 isinstance(exc, _Revoked)
                 or self._control() == "revoke"
                 or self._epoch != self.session._epoch
             )
+            if revoked and self._epoch == self.session._epoch:
+                self.session._invalidate()
             why = "revoked" if revoked else "cancelled"
             await self._emit(why, self._step)
             if not revoked and self._control() != "cancel":

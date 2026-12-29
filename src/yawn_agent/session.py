@@ -55,6 +55,7 @@ class Agent:
         from .agent import AgentRun
 
         session = AgentSession(history_chars=history_chars, checkpoint=checkpoint)
+        session._scope = scope
         session._factory = partial(
             AgentRun,
             self,
@@ -75,6 +76,8 @@ class AgentSession:
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
     _running: AgentRun | None = field(init=False, default=None, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
+    _scope: str | None = field(init=False, default=None, repr=False)
+    _revoked: bool = field(init=False, default=False, repr=False)
 
     history_chars: int | None = field(default=None, kw_only=True)
     _factory: Callable[[AgentSession], AgentRun] | None = field(
@@ -156,11 +159,17 @@ class AgentSession:
             self.checkpoint._consume()
             self.checkpoint = None
 
-    def clear(self) -> None:
+    def _invalidate(self) -> None:
         self._epoch += 1
+        if self.checkpoint and not self.checkpoint._spent:
+            self.checkpoint._consume()
+        self.checkpoint = None
+        self._revoked = bool(self.messages)
+
+    def clear(self) -> None:
+        self._invalidate()
+        self._scope = None
+        self._revoked = False
         if self._running:
             self._running._interrupt()
         self.messages.clear()
-        if self.checkpoint:
-            object.__setattr__(self.checkpoint, "_spent", True)
-            self.checkpoint = None
