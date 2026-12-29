@@ -248,6 +248,9 @@ def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:
     return replace(
         result,
         reason=reason,
+        phase="authorization"
+        if result.reason == "stop" and reason != "rejected"
+        else result.phase,
         text="",
         value=None,
         writes=(),
@@ -569,7 +572,7 @@ class Team(Generic[K]):
             await visit(recheck)
             ordered = {}
             for key, member in members.items():
-                result = results[key]
+                result = results.pop(key)
                 if not self._owns(key, member):
                     result = _hidden(result, "revoked")
                 elif on_result is None and result.reason == "stop":

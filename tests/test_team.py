@@ -311,6 +311,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 await team.collect({"a": "decide"}, timeout=0.1, on_result=callback)
             )["a"]
             self.assertEqual((result.reason, result.text), ("timeout", ""))
+            self.assertEqual(result.phase, "authorization")
             self.assertTrue(result.task_id)
             self.assertFalse(result.committed)
             self.assertEqual((result.tokens, result.rounds), (2, 1))
