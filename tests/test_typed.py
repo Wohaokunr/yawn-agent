@@ -109,6 +109,46 @@ class TypedTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((answer.reason, received), ("stop", [(expected, Level.ERROR)]))
         self.assertEqual(json.loads(session.messages[1].text), normalized["value"])
 
+    async def test_constructor_cannot_change_an_approved_target(self):
+        @dataclass
+        class Target:
+            path: str
+
+            def __post_init__(self):
+                if self.path == "error":
+                    raise ValueError("SECRET")
+                self.path = self.path.strip().lower()
+
+        @dataclass
+        class Order:
+            targets: list[Target]
+
+        executed = []
+
+        def archive(order: Order):
+            executed.append(order.targets[0].path)
+
+        for path in ("FILE.TXT ", "error"):
+            args = {"order": {"targets": [{"path": path}]}}
+            model = AsyncMock()
+            model.complete.side_effect = [
+                Reply(tool_calls=(ToolCall("a", "archive", json.dumps(args)),)),
+                Reply("rejected"),
+            ]
+            definition = tool(
+                archive, confirm=lambda i: Wait("confirm", str(i.arguments), "v1")
+            )
+            session = Agent(model, [definition]).session()
+            pending = await session.run("archive")
+            self.assertIn(path, pending.waiting[0].wait.prompt)
+            finished = await session.resume({pending.waiting[0].id: True})
+            self.assertFalse(executed or finished.writes or session.uncertain)
+            self.assertEqual(
+                session.messages[2].text, "Invalid argument $.order (construction)"
+            )
+            with self.assertRaises(ArgumentError):
+                Structured(Order).parse(json.dumps(args["order"]))
+
     async def test_user_factory_is_never_run_by_validation(self):
         calls = []
 

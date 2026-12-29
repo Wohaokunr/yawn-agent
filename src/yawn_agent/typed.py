@@ -95,7 +95,14 @@ def binding(
             raise TypeError("Dataclass constructor does not match fields")
 
         def construct(data: dict[str, Any]) -> Any:
-            return annotation(**{k: decoders[k](v) for k, v in data.items()})
+            value = annotation(**{k: decoders[k](v) for k, v in data.items()})
+            # A custom constructor may rewrite a reviewed target, even in a
+            # nested list. Compare the complete outer record only once.
+            if not parents and json.dumps(
+                value, default=encode, allow_nan=False, sort_keys=True
+            ) != json.dumps(data, sort_keys=True):
+                raise ValueError("Dataclass changed validated fields")
+            return value
 
         return {
             "type": "object",

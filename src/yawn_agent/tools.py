@@ -182,7 +182,14 @@ def tool(
     )
 
     async def execute(values: dict[str, object]) -> str | ToolOutput:
-        args = {k: decoders[k](v) if k != context else v for k, v in values.items()}
+        args = {}
+        for key, value in values.items():
+            try:
+                args[key] = decoders[key](value) if key != context else value
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                return ToolOutput(
+                    f"Invalid argument $.{key} (construction)", status="invalid"
+                )
         if thread_limit:
             job = asyncio.create_task(asyncio.to_thread(function, **args))
             try:
