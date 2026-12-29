@@ -450,6 +450,9 @@ class AgentRun(Generic[T]):
             self.current is not None and await self.current() is not True
         ) or not self._live():
             raise _Revoked
+        self._check_time()
+
+    def _check_time(self) -> None:
         if (
             self._budget.seconds is not None
             and monotonic() - self._started >= self._budget.seconds
@@ -589,6 +592,13 @@ class AgentRun(Generic[T]):
             await self._replay(batch.reply, batch.outputs)
             self._batch = None
             waiting = ()
+        if self.shared and waiting:
+            self.shared.check(needs_round=True)
+            for p in waiting:
+                if p.wait.kind == "external" and not (
+                    self._resume and p in self._resume.waiting
+                ):
+                    self.shared.claim(1)
         state = self._snapshot()
         if self.persist:
             self._stage("persist")
@@ -638,6 +648,8 @@ class AgentRun(Generic[T]):
             or self.session._running
         ):
             raise ValueError("Missing or mismatched checkpoint")
+        if self._budget.seconds is not None and state.elapsed >= self._budget.seconds:
+            raise asyncio.TimeoutError
         if state.groups != self.active_groups or state.selected != self._selected:
             raise ValueError("Tool selection changed")
         bound = state.operations + tuple(w.call for w in state.writes)
@@ -746,6 +758,7 @@ class AgentRun(Generic[T]):
                     if isinstance(agent, Agent)
                     else None
                 )
+                self._check_time()
                 if shared:
                     shared.begin()
                 self._usage.rounds += 1
@@ -1150,6 +1163,7 @@ class AgentRun(Generic[T]):
             raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
+        self._check_time()
         if self.shared:
             terminal = (
                 isinstance(self.agent, RunPlan) and name in self.agent.final_tools
@@ -1171,6 +1185,7 @@ class AgentRun(Generic[T]):
                     raise
                 try:
                     await self._recheck(item, review, write_key)
+                    self._check_time()
                     if self.shared:
                         self.shared.check(needs_round=True)
                 except BaseException:
@@ -1373,8 +1388,6 @@ class AgentRun(Generic[T]):
             return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
             self._usage.check(self._budget, self.shared, more=True)
-            if self.shared and not approval and request.kind == "external":
-                self.shared.claim(1)
             batch.answers[call.id] = approval or Pending(call, request)
             # Never expose a later request before its own permission and
             # budget check. Static local reviews can be answered together.
@@ -1666,6 +1679,18 @@ class AgentRun(Generic[T]):
             raise
         finally:
             reason = self.result.reason if self.result else "interrupted"
+            pending = self.session.checkpoint
+            if (
+                pending
+                and reason in {"failed", "timeout", "cancelled"}
+                and not pending.reconciliation_only
+            ):
+                # The last persistence or access check can outlive the approval.
+                # Retire the old cursor before saving the true elapsed time.
+                pending._consume()
+                self.session.checkpoint = replace(
+                    pending, id=uuid4().hex, elapsed=monotonic() - self._started
+                )
             if self._writes and self.session.checkpoint is None:
                 if not self._live():
                     # A revoked run must not restore a grant or its private transcript.

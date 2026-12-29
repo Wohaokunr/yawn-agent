@@ -318,3 +318,30 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             (result.reason, result.dispatched, account.calls, account.tokens),
             ("budget", 0, 0, 5),
         )
+
+    async def test_expired_shared_offer_is_not_a_new_handoff(self):
+        for kind in ("confirm", "external"):
+            account = SharedBudget(Budget(tokens=5, rounds=2))
+            checks = 0
+            model = AsyncMock()
+            model.complete.side_effect = [
+                Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),
+                Reply("other", tokens=4),
+            ]
+
+            def save():
+                self.fail("No grant")
+
+            async def permit(_):
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    await Agent(model).session(shared=account).run("parallel")
+                return True
+
+            session = Agent(model, [tool(save, writes=True)]).session(
+                shared=account, permit=permit, review=lambda _: Wait(kind, "ok?", "v1")
+            )
+            result = await session.run("go")
+            self.assertEqual(result.reason, "budget")
+            self.assertFalse(session.checkpoint or result.waiting)

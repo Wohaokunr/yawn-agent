@@ -520,3 +520,53 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(session.messages or session.checkpoint)
         with self.assertRaises(ValueError):
             await session.resume()
+
+    async def test_slow_approval_save_cannot_reopen_expired_grant(self):
+        from unittest.mock import patch
+
+        stored = []
+
+        def save():
+            self.fail("Expired approval executed")
+
+        def persist(state):
+            stored.append(state)
+            clock.return_value = 12
+
+        session = Agent(
+            Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
+        ).session(review=lambda _: Wait("confirm", "ok?", "v1"), persist=persist)
+        with patch("yawn_agent.agent.monotonic", return_value=10) as clock:
+            with self.assertRaises(asyncio.TimeoutError):
+                await session.run("go")
+        pending = session.checkpoint
+        assert pending
+        self.assertIs(stored[-1], pending)
+        self.assertGreaterEqual(pending.elapsed, 2)
+        self.assertNotEqual(stored[0].id, pending.id)
+        with self.assertRaises(asyncio.TimeoutError):
+            await session.resume({pending.waiting[0].id: True})
+
+    async def test_synchronous_reviewer_cannot_dispatch_past_deadline(self):
+        from unittest.mock import patch
+
+        def save():
+            self.fail("Review outlived the run")
+
+        def review(_):
+            if late:
+                clock.return_value = 12
+            return Wait("confirm", "ok?", "v1")
+
+        session = Agent(
+            Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
+        ).session(review=review)
+        with patch("yawn_agent.agent.monotonic", return_value=10) as clock:
+            late = False
+            (request,) = (await session.run("go")).waiting
+            late = True
+            run = session.turn()
+            with self.assertRaises(asyncio.TimeoutError):
+                await run.resume({request.id: True})
+        assert run.result
+        self.assertEqual(run.result.dispatched, 0)
