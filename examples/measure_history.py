@@ -12,7 +12,7 @@ class Offline:
         return Reply("ok")
 
 
-async def measure(history_chars: int | None) -> None:
+async def measure(history_chars: int | None) -> dict[str, int]:
     gc.collect()
     tracemalloc.start()
     try:
@@ -26,15 +26,16 @@ async def measure(history_chars: int | None) -> None:
     finally:
         tracemalloc.stop()
     media = sum(len(a.source) for m in session.messages for a in m.media)
-    print(
-        f"history_chars={history_chars} rows={len(session.messages)} "
-        f"media_chars={media} peak_bytes={peak}"
-    )
+    return {"rows": len(session.messages), "media_chars": media, "peak_bytes": peak}
 
 
 async def main() -> None:
-    await measure(None)
-    await measure(32768)
+    for limit in (None, 32768):
+        stats = await measure(limit)
+        print(
+            f"history_chars={limit} rows={stats['rows']} "
+            f"media_chars={stats['media_chars']} peak_bytes={stats['peak_bytes']}"
+        )
 
 
 if __name__ == "__main__":

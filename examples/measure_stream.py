@@ -5,7 +5,7 @@ import asyncio
 from yawn_agent import Agent, ModelRequest, Reply
 
 
-async def measure() -> None:
+async def measure() -> dict[str, int]:
     sending = asyncio.Event()
     count = 10_000
 
@@ -33,8 +33,13 @@ async def measure() -> None:
                 seen += 1
         assert last and last.kind == "end" and last.status == "stop"
     assert seen == count and run.result and run.result.text == "done"
-    print(f"deltas={seen} queued_peak={peak} audit={len(run.events)}")
+    assert peak <= 32
+    return {"deltas": seen, "queued_peak": peak, "audit": len(run.events)}
 
 
 if __name__ == "__main__":
-    asyncio.run(measure())
+    print(
+        "deltas={deltas} queued_peak={queued_peak} audit={audit}".format(
+            **asyncio.run(measure())
+        )
+    )
