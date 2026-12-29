@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from .model import Message
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 
 def _fingerprint(item: dict[str, Any]) -> str:
@@ -200,7 +200,7 @@ def _chars(message: Message) -> int:
 
 
 def _units(
-    messages: tuple[Message, ...], boundary: int
+    messages: Sequence[Message], boundary: int, *, committed: bool = False
 ) -> tuple[list[list[int]], list[range]]:
     """Find whole history turns and settled tool exchanges in one pass."""
     turns: list[list[int]] = []
@@ -245,7 +245,28 @@ def _units(
         turn.extend(range(index, end))
         index = end
     # The last turn may itself be the active request (e.g. run with no new input).
+    if committed and turn and turn[-1] < boundary:
+        turns.append(turn)
     return turns, batches
+
+
+def retain_history(messages: list[Message], chars: int) -> list[Message]:
+    """Keep a suffix of complete turns on successful commit.
+
+    The opt-in limit covers conversation data, including attachments and calls.
+    Fixed instructions and any unfinished exchange are exempt. A turn larger
+    than the entire limit is dropped as a unit, never split or summarized.
+    """
+    turns, _ = _units(messages, len(messages), committed=True)
+    for turn in reversed(turns):
+        chars -= sum(max(1, _chars(messages[i])) for i in turn)
+        if chars < 0:
+            return [
+                replace(row, continuation=None) if row.continuation is not None else row
+                for i, row in enumerate(messages)
+                if i > turn[-1] or row.role in {"system", "developer"}
+            ]
+    return messages
 
 
 def _shorten(text: str, limit: int) -> str:

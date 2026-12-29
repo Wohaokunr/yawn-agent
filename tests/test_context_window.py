@@ -1,6 +1,6 @@
 import unittest
 
-from yawn_agent.context import ContextOverflow, ContextWindow
+from yawn_agent.context import ContextOverflow, ContextWindow, retain_history
 from yawn_agent.model import Media, Message, ToolCall
 
 
@@ -17,6 +17,30 @@ def batch(*ids):
 
 
 class ContextTests(unittest.TestCase):
+    def test_retention_evicts_whole_turns_including_attachments_and_call_data(self):
+        prefix = Message("system", "always keep")
+        image = Media("image", "x" * 256)
+        old = Message("user", "old", (image,))
+        recent = [
+            Message("user", "q"),
+            *batch("a"),
+            Message("assistant", "ok", continuation=object()),
+        ]
+        original = [prefix, old, Message("assistant", "yes"), *recent]
+        # q + (a, read, {}) + (result, a) + ok
+        kept = retain_history(original, 17)
+        self.assertEqual(kept, [prefix, *recent])
+        self.assertIs(kept[0], prefix)
+        self.assertTrue(all(row.continuation is None for row in kept))
+        self.assertIsNotNone(original[-1].continuation)
+        self.assertEqual(retain_history(original, 16), [prefix])
+        self.assertIs(retain_history(original, 300), original)
+
+    def test_retention_preserves_unfinished_exchanges(self):
+        pending = [Message("user", "u"), *batch("a", "b")[:2]]
+        original = [Message("user", "old"), Message("assistant", "ok"), *pending]
+        self.assertEqual(retain_history(original, 1), pending)
+
     def test_explicit_boundary_keeps_current_consecutive_inputs_together(self):
         history = (
             Message("user", "old" * 10),
