@@ -131,15 +131,21 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
     )
 
 
+def _counts(usage: dict[str, int]) -> dict[str, int | None]:
+    return {
+        "tokens": usage.get("total_tokens"),
+        "input_tokens": usage.get("prompt_tokens"),
+        "output_tokens": usage.get("completion_tokens"),
+    }
+
+
 def reply(value: Completion) -> Reply:
     return Reply(
         value.text,
         tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls),
         value.finish,
-        tokens=value.usage.get("total_tokens"),
         continuation=value.continuation,
-        input_tokens=value.usage.get("prompt_tokens"),
-        output_tokens=value.usage.get("completion_tokens"),
+        **_counts(value.usage),
     )
 
 
@@ -178,7 +184,7 @@ class InferenceModel:
             stream = self.client.stream(data, route=self.route)
             return reply(await collect_stream(stream, on_text=on_text))
         except InferenceError as exc:
-            raise ModelError(exc.kind) from exc
+            raise ModelError(exc.kind, **_counts(exc.usage)) from exc
 
 
 __all__ = [

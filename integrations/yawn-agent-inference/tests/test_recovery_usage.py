@@ -1,0 +1,104 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from yawn_agent import Agent, Budget, ModelError, ModelRequest, tool
+from yawn_inference import (
+    Client,
+    Completion,
+    Endpoint,
+    InferenceError,
+    Invocation,
+    Request,
+    Route,
+)
+
+from yawn_agent_inference import InferenceModel
+
+
+class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_billed_retry_failure_then_inference_only_resume(self):
+        writes = []
+        calls: list[Request] = []
+
+        def save():
+            writes.append("saved")
+            return "ok"
+
+        class Offline:
+            async def complete(self, route, request, timeout) -> Completion:
+                calls.append(request)
+                if len(calls) == 1:
+                    return Completion(
+                        calls=(Invocation("a", "save", "{}"),),
+                        usage={"prompt_tokens": 2, "completion_tokens": 1},
+                    )
+                if len(calls) in (2, 3):
+                    raise InferenceError(
+                        "server",
+                        usage={
+                            "prompt_tokens": 2,
+                            "completion_tokens": 0,
+                            "total_tokens": 2,
+                        },
+                    )
+                return Completion(
+                    "done", usage={"prompt_tokens": 1, "completion_tokens": 1}
+                )
+
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=Offline(),
+            retries=1,
+        ) as client:
+            session = Agent(
+                InferenceModel(client), [tool(save, writes=True)], Budget(tokens=10)
+            ).session()
+            with (
+                patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
+                self.assertRaisesRegex(ModelError, "server") as failure,
+            ):
+                await session.run("save once")
+            error = failure.exception
+            self.assertEqual(
+                (error.tokens, error.input_tokens, error.output_tokens), (4, 4, 0)
+            )
+            self.assertFalse(session.messages)
+            state = session.checkpoint
+            assert state is not None
+            self.assertEqual((state.rounds, state.calls, state.tokens), (2, 1, 7))
+            self.assertEqual([w.status for w in state.writes], ["success"])
+            result = await session.resume(inference_only=True)
+            self.assertEqual(
+                (result.text, result.rounds, result.tokens), ("done", 3, 9)
+            )
+            self.assertEqual(client.usage["total_tokens"], 9)
+            self.assertEqual([c.max_tokens for c in calls], [10, 7, 7, 3])
+            self.assertFalse(calls[-1].tools)
+            self.assertEqual(writes, ["saved"])
+
+    async def test_invalid_stream_exposes_only_known_usage(self):
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(), finish_reason="tool_calls"
+                        )
+                    ]
+                )
+                yield SimpleNamespace(choices=[], usage={"prompt_tokens": 2})
+
+        model = InferenceModel(Endpoint(None, "m", 1), streaming=True)
+        with (
+            patch("yawn_inference.transport.request_completion", return_value=Stream()),
+            self.assertRaisesRegex(ModelError, "invalid_tool_calls") as failure,
+        ):
+            await model.complete(ModelRequest(()))
+        error = failure.exception
+        self.assertEqual(
+            (error.tokens, error.input_tokens, error.output_tokens), (None, 2, None)
+        )
+        Stream.close.assert_awaited_once()

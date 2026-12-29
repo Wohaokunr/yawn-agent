@@ -8,6 +8,8 @@ The model forwards each run's access check to the transport. It stays local even
 
 `ModelRequest.max_output_tokens` limits one response. The adapter uses the lower of that limit and the remaining task allowance, including for callers that set only `remaining_tokens`. Without a reliable input estimate the request can still exceed a task budget. `Reply.tokens`, `input_tokens` and `output_tokens` report available counts independently. Missing counts remain `None`.
 
+Version 0.6.0 requires `yawn-agent>=0.6.0,<0.7` and `yawn-inference>=0.1.10,<0.2`. On a classified failure, `ModelError` exposes the same three counters. The agent charges them before saving recovery state. If a write succeeded and only the final answer is missing, use `await session.resume(inference_only=True)` after verifying the task can continue. A missing total with a task token cap stops recovery with `usage_missing`. Keep the client's cumulative counters separate from task totals.
+
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
 ## Streaming
@@ -25,9 +27,10 @@ Python 3.10 or newer is required. Install the matching yawn-agent and yawn-infer
 
 import asyncio
 
-from yawn_agent import Agent, AgentRun, AgentSession, Message, Tool, ToolSpec
-from yawn_agent_inference import InferenceModel
+from yawn_agent import Agent, tool
 from yawn_inference import Client, Completion, Invocation, Request, Route
+
+from yawn_agent_inference import InferenceModel
 
 
 class Offline:
@@ -44,25 +47,17 @@ class Offline:
         return Completion(last["content"])
 
 
-async def add(values):
-    return str(values["a"] + values["b"])
+@tool
+def add(a: int, b: int) -> str:
+    """Add two integers."""
+    return str(a + b)
 
 
 async def main():
     route = Route("example", "https://example.invalid", "offline")
     async with Client({"default": route}, transport=Offline()) as client:
-        spec = ToolSpec(
-            "add",
-            "add two integers",
-            {
-                "type": "object",
-                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-                "required": ["a", "b"],
-            },
-        )
-        definition = Agent(InferenceModel(client), (Tool(spec, add),))
-        session = AgentSession()
-        answer = await AgentRun(definition, session).run(Message("user", "3+8"))
+        session = Agent(InferenceModel(client), tools=[add]).session()
+        answer = await session.run("3+8")
         assert answer.text == "11"
         print(answer.text)
 

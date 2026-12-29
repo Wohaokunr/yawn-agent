@@ -2,9 +2,10 @@
 
 import asyncio
 
-from yawn_agent import Agent, AgentRun, AgentSession, Message, Tool, ToolSpec
-from yawn_agent_inference import InferenceModel
+from yawn_agent import Agent, tool
 from yawn_inference import Client, Completion, Invocation, Request, Route
+
+from yawn_agent_inference import InferenceModel
 
 
 class Offline:
@@ -21,25 +22,17 @@ class Offline:
         return Completion(last["content"])
 
 
-async def add(values):
-    return str(values["a"] + values["b"])
+@tool
+def add(a: int, b: int) -> str:
+    """Add two integers."""
+    return str(a + b)
 
 
 async def main():
     route = Route("example", "https://example.invalid", "offline")
     async with Client({"default": route}, transport=Offline()) as client:
-        spec = ToolSpec(
-            "add",
-            "add two integers",
-            {
-                "type": "object",
-                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-                "required": ["a", "b"],
-            },
-        )
-        definition = Agent(InferenceModel(client), (Tool(spec, add),))
-        session = AgentSession()
-        answer = await AgentRun(definition, session).run(Message("user", "3+8"))
+        session = Agent(InferenceModel(client), tools=[add]).session()
+        answer = await session.run("3+8")
         assert answer.text == "11"
         print(answer.text)
 

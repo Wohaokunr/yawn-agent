@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 — local candidate
+
+Map the request's reported usage to `ModelError` on classified failure, including failed retries and rejected streams. A resumed task keeps that charge. Requires `yawn-agent>=0.6.0,<0.7` and `yawn-inference>=0.1.10,<0.2`.
+
 ## 0.5.0 — local candidate
 
 Forward the run's per-request output limit and expose reported input, output and total token counts separately. Use YawnInference's single completion contract for partial responses, refusals and replay state. Requires yawn-agent 0.5.0 and yawn-inference 0.1.9 or newer in their respective minor series.
