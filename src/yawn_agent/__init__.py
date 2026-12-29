@@ -24,6 +24,7 @@ from .model import (
     ToolCall,
     ToolSpec,
 )
+from .results import Results
 from .schema import ArgumentError, normalize_arguments
 from .session import Agent, AgentSession
 from .team import WorkerPool, ready_tasks, run_team
@@ -71,6 +72,7 @@ __all__ = [
     "ReadCache",
     "Receipt",
     "Reply",
+    "Results",
     "RunPlan",
     "SharedBudget",
     "Structured",
