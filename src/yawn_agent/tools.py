@@ -42,6 +42,9 @@ class ToolContext:
     _report: Callable[[int, int, str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False
     )
+    current: Callable[[], Awaitable[bool]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     async def progress(self, done: int, total: int, stage: str) -> None:
         """Report counts and a short, non-sensitive stage code."""

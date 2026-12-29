@@ -57,6 +57,30 @@ class Claims(IsolatedAsyncioTestCase):
         )
         self.assertFalse(effects)
 
+    async def test_external_handoff_rechecks_commit_and_projects_answers(self):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("a", "save", "{}"),)),
+            Reply(tool_calls=(ToolCall("b", "save", "{}"),)),
+            Reply("ok"),
+        ]
+        agent = Agent(model, [definition([])], project=lambda item, result: "short")
+        permit = AsyncMock(return_value=True)
+
+        def revoke(state):
+            permit.return_value = False
+
+        def review(item):
+            return Wait("external", "save?", "v1")
+
+        session = agent.session(permit=permit, review=review, persist=revoke)
+        result = await session.run("save")
+        self.assertEqual((result.reason, result.waiting), ("revoked", ()))
+        session = agent.session(review=review)
+        pending = await session.run("save")
+        await session.resume({pending.waiting[0].id: "unprojected" * 2000})
+        self.assertEqual(session.messages[-2].text, "short")
+
     async def test_crash_recovery_preserves_read_and_can_skip_later_writes(self):
         effects, records = [], []
         model = AsyncMock()

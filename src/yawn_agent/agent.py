@@ -536,21 +536,17 @@ class AgentRun:
         for p in waiting:
             await self._emit("waiting", self._step, p.call, p.wait.kind)
         await self._emit("paused", self._step)
-        # An observer or a blocked subscriber may have changed the grant.
-        if batch and waiting:
-            proposals = {item.call.id: item for item, _ in batch}
-            for pending in waiting:
-                item = proposals[pending.call.id]
-                if self.permit and await self.permit(pending.call) is not True:
-                    raise _Revoked
-                if (
-                    self._tools_closed()
-                    or self._tools.get(item.call.name)
-                    is not self._offered.get(item.call.name)
-                    or self._review(item)[0] != pending.wait
-                ):
-                    raise _Revoked
-        await self._authorize()
+
+        async def verify_waiting() -> None:
+            if batch and waiting:
+                proposals = {item.call.id: item for item, _ in batch}
+                for pending in waiting:
+                    await self._recheck(proposals[pending.call.id], pending.wait, None)
+            else:
+                await self._authorize()
+
+        # Both the subscriber and the host transaction can change access.
+        await verify_waiting()
         if self._control() == "cancel":
             return AgentResult(reason="cancelled")
         if operations and self._redirect():
@@ -560,7 +556,9 @@ class AgentRun:
         self._save(state)
         self.session.checkpoint = state
         if self.persist:
-            await self._authorize()
+            await verify_waiting()
+            if waiting and self._redirect():
+                raise _Revoked
         return AgentResult(
             reason="waiting" if waiting else "paused",
             rounds=self._rounds,
@@ -1013,7 +1011,24 @@ class AgentRun:
                         retain=False,
                     )
 
-            context = ToolContext(self.task_id, self.run_id, item.operation_id, report)
+            async def current() -> bool:
+                # A transport may have waited for a slot after entering the tool.
+                if not active or (
+                    self.permit and await self.permit(item.call) is not True
+                ):
+                    return False
+                return (
+                    (self.current is None or await self.current() is True)
+                    and active
+                    and self._live()
+                    and not self._redirect()
+                    and not self._tools_closed()
+                    and self._tools.get(item.call.name) is tool
+                )
+
+            context = ToolContext(
+                self.task_id, self.run_id, item.operation_id, report, current
+            )
             args = {**args, tool.context: context}
             try:
                 value = await tool.execute(args)
@@ -1060,14 +1075,18 @@ class AgentRun:
                 return await self._dispatch(item, write_key, review, queued=True)
         return await self._dispatch(item, write_key, review)
 
-    async def _recheck(self, item: Invocation, review: Wait | None, key: str) -> None:
+    async def _recheck(
+        self, item: Invocation, review: Wait | None, key: str | None
+    ) -> None:
         if self.permit and await self.permit(item.call) is not True:
             raise _Revoked
         await self._authorize()
         name = item.call.name
+        decision, binding = self._review(item)
         if (
             self._tools_closed()
-            or self._review(item) != (review, key)
+            or decision != review
+            or (key is not None and binding != key)
             or (
                 isinstance(self.agent, Agent)
                 and self._tools.get(name) is not self._offered.get(name)
@@ -1326,6 +1345,14 @@ class AgentRun:
                     continue
                 needed, other = self._review(later)
                 if needed and not self._completed(other, step.index):
+                    # A projected external result must be consumed in order,
+                    # never serialized as an unprojected, out-of-order answer.
+                    if (
+                        needed.kind == "external"
+                        and isinstance(self.agent, Agent)
+                        and self.agent.project
+                    ):
+                        break
                     requests.append(Pending(later.call, needed))
             self._answers = tuple(requests)
             return None
@@ -1342,6 +1369,12 @@ class AgentRun:
                 self._settle_write(
                     replace(item, operation_id=approval.id), key, "success", request
                 )
+            if (
+                approval.wait.kind == "external"
+                and isinstance(self.agent, Agent)
+                and self.agent.project
+            ):
+                result = replace(result, content=self.agent.project(item, result))
             await self._emit("tool_done", step.index, call, approval.wait.kind)
             self._progress(item, "")
         else:

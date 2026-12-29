@@ -275,7 +275,12 @@ class Stdio:
             try:
                 async with self._lock:
                     fresh = (await self._listing()).get(name)
-                    if fresh != record or await self._current(name) is not True:
+                    if (
+                        fresh != record
+                        or await self._current(name) is not True
+                        or context.current is None
+                        or not await context.current()
+                    ):
                         return ToolOutput(
                             "Tool changed or no longer permitted.", status="denied"
                         )

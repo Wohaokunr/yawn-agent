@@ -105,6 +105,28 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await server.tools()
 
+    async def test_session_revoked_while_waiting_for_stdio(self):
+        async with self.server() as server:
+            _, save = await server.tools()
+            granted = True
+            entered = asyncio.Event()
+
+            async def permit(call):
+                entered.set()
+                return granted
+
+            session = Agent(OneCall(save.spec.name), [save]).session(permit=permit)
+            pending = await session.run("save")
+            async with server._lock:
+                entered.clear()
+                resume = asyncio.create_task(
+                    session.resume({pending.waiting[0].id: True})
+                )
+                await asyncio.wait_for(entered.wait(), 2)
+                granted = False
+            await resume
+            self.assertFalse(self.calls.exists() or self.target.exists())
+
     async def test_unanswered_write_requires_reconciliation(self):
         for issue in ("disconnect", "timeout", "oversize", "malformed"):
             with self.subTest(issue=issue):
