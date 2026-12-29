@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 — local candidate
+
+Carry per-run authorization into typed model requests and discard pending history when the model reports revocation.
+
 ## 0.4.1 — local candidate
 
 Opt-in isolated session continuations including final answers. Run explicitly independent typed tool batches concurrently in request order.

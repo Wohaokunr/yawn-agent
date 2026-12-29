@@ -62,6 +62,9 @@ class ModelRequest:
     on_text: Callable[[str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False
     )
+    current: Callable[[], Awaitable[bool]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)

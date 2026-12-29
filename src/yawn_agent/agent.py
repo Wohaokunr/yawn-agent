@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from .engine import AgentResult, AgentRound, Budget
-from .model import Message, ModelRequest, Reply
+from .model import Message, ModelError, ModelRequest, Reply
 from .tools import (
     InvalidToolCall,
     Invocation,
@@ -168,7 +168,12 @@ class AgentRun:
                 self.current,
             )
             self._record(Event("model", rounds))
-            message = await self._plan.complete(step)
+            try:
+                message = await self._plan.complete(step)
+            except ModelError as exc:
+                if str(exc) != "revoked":
+                    raise
+                raise _Revoked from exc
             rounds += 1
             await self._authorize()
             if message is None:
@@ -234,6 +239,7 @@ class AgentRun:
                 tools,
                 step.remaining_tokens,
                 step.on_text,
+                step.current,
             )
         )
 

@@ -109,6 +109,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.reason, "revoked")
         self.assertEqual(len(session.messages), 1)
         self.assertEqual(len(model.requests), 1)
+        self.assertIs(model.requests[0].current, current)
 
     async def test_accounting_and_private_continuations(self):
         handler = AsyncMock(return_value="ok")
