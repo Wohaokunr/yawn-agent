@@ -163,7 +163,7 @@ async def run_team(
     work: Callable[[K], Coroutine[Any, Any, T]],
     settle: Callable[[list[T]], bool],
     *,
-    current: Callable[[], Awaitable[bool]] | None = None,
+    current: Callable[[], Awaitable[bool]],
 ) -> bool:
     """Run each newly claimed wave, settling as soon as any member completes.
 
@@ -173,7 +173,7 @@ async def run_team(
     """
     active: dict[K, asyncio.Task[T]] = {}
     try:
-        while current is None or await current() is True:
+        while await current() is True:
             ready, finished = claim()
             if finished:
                 return not active and not ready
@@ -184,7 +184,7 @@ async def run_team(
             if not active:
                 break
             await asyncio.wait(active.values(), return_when=asyncio.FIRST_COMPLETED)
-            if current is not None and await current() is not True:
+            if await current() is not True:
                 break
             results = []
             failure = None
@@ -239,6 +239,8 @@ class Team(Generic[K]):
 
     async def tell(self, text: str, *, to: Iterable[K] | None = None) -> None:
         """Deliver one approved message to idle recipients. Never forward a run."""
+        if isinstance(to, (str, bytes)):
+            raise TypeError("Pass a list of recipients, even for one name")
         recipients = dict(self._members) if to is None else {k: self[k] for k in to}
         for key, session in recipients.items():
             if not await self._current(key, session):
@@ -270,25 +272,15 @@ class Team(Generic[K]):
         point. Only expected model/timeout failures become per-member reasons.
         """
         tasks = {k: (self[k], text) for k, text in prompts.items()}
-        results: dict[K, AgentResult[T]] = {}
-        ready = list(tasks)
-
-        def claim() -> tuple[list[K], bool]:
-            nonlocal ready
-            batch, ready = ready, []
-            return batch, len(results) == len(tasks)
 
         async def decide(name: K) -> AgentResult[T]:
             session, text = tasks[name]
             if self._members.get(name) is not session or session._revoked:
                 return AgentResult(reason="revoked")
             contract = output(name) if callable(output) else output
-            result = await session.run(
+            return await session.run(
                 text, output=contract, context=context(name) if context else ()
             )
-            if result.reason == "stop" and not await self._current(name, session):
-                return AgentResult(reason="revoked")
-            return result
 
         async def admitted(name: K) -> AgentResult[T]:
             if self._pool is None:
@@ -298,23 +290,22 @@ class Team(Generic[K]):
 
         async def work(name: K) -> tuple[K, AgentResult[T]]:
             try:
-                return name, await bounded(admitted(name), timeout)
+                result = await bounded(admitted(name), timeout)
             except asyncio.TimeoutError:
-                return name, AgentResult(reason="timeout")
+                result = AgentResult(reason="timeout")
             except ModelError:
-                return name, AgentResult(reason="unavailable")
+                result = AgentResult(reason="unavailable")
+            if name not in self._members or (
+                result.reason == "stop"
+                and not await self._current(name, tasks[name][0])
+            ):
+                result = AgentResult(reason="revoked")
+            if on_result:
+                on_result(name, result)
+            return name, result
 
-        def settle(batch: list[tuple[K, AgentResult[T]]]) -> bool:
-            for key, result in batch:
-                if key not in self._members:
-                    result = AgentResult(reason="revoked")
-                results[key] = result
-                if on_result:
-                    on_result(key, result)
-            return True
-
-        await run_team(claim, work, settle)
+        results = dict(await run_concurrent(work(name) for name in tasks))
         for key, (session, _) in tasks.items():
             if results[key].reason == "stop" and not await self._current(key, session):
                 results[key] = AgentResult(reason="revoked")
-        return {key: results[key] for key in tasks}
+        return results

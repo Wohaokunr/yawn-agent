@@ -73,14 +73,19 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return ()
 
-        shared = SharedBudget(Budget(rounds=1))
+        shared = SharedBudget(Budget(rounds=1, tokens=5))
         model = AsyncMock()
         model.complete.return_value = Reply("ok", tokens=1)
         slow = Agent(model, context=context, window=ContextWindow(chars=32))
         task = asyncio.create_task(slow.session(shared=shared).run("x" * 100))
         await entered.wait()
         self.assertEqual(
-            (await Agent(model).session(shared=shared).run("short")).reason, "stop"
+            (
+                await asyncio.wait_for(
+                    Agent(model).session(shared=shared).run("short"), 1
+                )
+            ).reason,
+            "stop",
         )
         release.set()
         self.assertEqual((await task).reason, "context_limit")

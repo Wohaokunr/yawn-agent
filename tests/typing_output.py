@@ -1,9 +1,9 @@
-"""Pyright checks. No runtime or development dependencies on typing extensions."""
+"""Pyright checks. The assert_type import is for static checking only."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from yawn_agent import Agent, AgentRun, Model, Structured
+from yawn_agent import Agent, AgentRun, Model, Structured, Team
 
 
 @dataclass
@@ -24,3 +24,5 @@ if TYPE_CHECKING:
         chat = Agent(model).session()
         assert_type((await chat.run("test", output=output)).require(), Answer)
         assert_type((await chat.turn(output=output).run("test")).value, Answer | None)
+        decisions = await Team({"a": chat}).collect({"a": "vote"}, output=output)
+        assert_type(decisions["a"].require(), Answer)

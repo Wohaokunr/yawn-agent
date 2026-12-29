@@ -268,6 +268,8 @@ class Members(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             Team({"a": sessions["A"], "b": sessions["A"]})
         team = Team(sessions)
+        with self.assertRaises(TypeError):
+            await team.tell("private", to="AB")
         await team.tell("public")
         await team.tell("pair", to=["A", "B"])
         await team.tell("PRIVATE-check", to=["A"])

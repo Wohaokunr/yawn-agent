@@ -94,6 +94,8 @@ class SessionRecovery(IsolatedAsyncioTestCase):
         current = AsyncMock(return_value=True)
         session = agent.session(scope="A", current=current)
         await session.run("first")
+        request = model.complete.await_args.args[0]
+        self.assertFalse(await request.current())
         saved = session.snapshot()
         with self.assertRaises(ValueError):
             agent.session(scope="B", snapshot=saved, current=current)

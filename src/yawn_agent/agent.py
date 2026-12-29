@@ -730,13 +730,38 @@ class AgentRun(Generic[T]):
         if isinstance(agent, Agent):
             messages = await self._context(step)
         await self._record("model", step.index)
+        if shared and shared.limit.tokens is not None:
+            self._stage("queue")
+            async with shared._meter:
+                return await self._infer(step, messages)
+        return await self._infer(step, messages)
+
+    async def _infer(
+        self, step: AgentRound, messages: tuple[Message, ...]
+    ) -> tuple[AgentRound, Reply | None]:
+        agent, shared = self.agent, self.shared
         if isinstance(agent, Agent) or shared:
             await self._authorize()
         # Nothing yields between the final offer, validation and commit. A
         # preparation error never takes a slot from another member.
         if shared:
             step = shared.offer(step, preview=self.dry_run)
+        owner: AgentRun | None = None
         if isinstance(agent, Agent):
+            if step.current is not None:
+                owner = self
+
+                async def current() -> bool:
+                    if owner is None or not owner._live():
+                        return False
+                    assert owner.current is not None
+                    return (
+                        await owner.current() is True
+                        and owner is not None
+                        and owner._live()
+                    )
+
+                step = replace(step, current=current)
             call = partial(
                 agent.model.complete, self._model_request(agent, step, messages)
             )
@@ -756,6 +781,8 @@ class AgentRun(Generic[T]):
             failure = exc if isinstance(exc, ModelError) else None
             self._account(failure)
             raise
+        finally:
+            owner = None
         self._account(message)
         return step, message
 
@@ -870,12 +897,7 @@ class AgentRun(Generic[T]):
                 minimum(remaining, budget.max_output_tokens),
             )
             try:
-                if self.shared and self.shared.limit.tokens is not None:
-                    self._stage("queue")
-                    async with self.shared._meter:
-                        step, message = await self._request(step)
-                else:
-                    step, message = await self._request(step)
+                step, message = await self._request(step)
             except Exhausted:
                 return end("budget")
             except ContextOverflow:
