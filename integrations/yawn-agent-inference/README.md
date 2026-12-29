@@ -6,7 +6,7 @@ InferenceModel translates the public agent model port to the public inference cl
 
 ## Streaming
 
-Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. Tools run only after the stream finishes. For routes requiring reasoning text in tool continuations, use `InferenceModel(client, include_reasoning=True)`. Responses API continuation items are preserved within the run.
+Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `AgentSession(retain_continuations=True)` also preserves final text turns. Keep the default for durable or shared history.
 
 ## Local build
 

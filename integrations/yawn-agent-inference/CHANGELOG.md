@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 — local candidate
+
+Pass private continuation objects through tool and text turns. The protocol package decides which fields can be sent.
+
 ## 0.4.0 — local candidate
 
 InferenceModel accepts prepared Request values on a Client or a borrowed Endpoint. Both paths preserve finish status, tool correlation, usage and private continuations.

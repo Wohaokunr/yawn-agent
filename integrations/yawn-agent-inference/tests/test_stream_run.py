@@ -96,3 +96,50 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             translate(request, include_reasoning=True).messages[0]["reasoning_content"],
             "private",
         )
+
+    async def test_scoped_replay_across_tool_and_text_turns(self):
+        from unittest.mock import AsyncMock
+
+        from yawn_agent import Tool, ToolSpec
+
+        def response(text, reasoning, calls=()):
+            msg = SimpleNamespace(
+                content=text, reasoning_content=reasoning, tool_calls=calls
+            )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=msg, finish_reason="tool_calls" if calls else "stop"
+                    )
+                ]
+            )
+
+        fn = SimpleNamespace(name="read", arguments="{}")
+        create = AsyncMock(
+            side_effect=[
+                response(None, "opaque-one", [SimpleNamespace(id="id", function=fn)]),
+                response("result", "opaque-two"),
+                response("next", "opaque-three"),
+            ]
+        )
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+            base_url="https://api.deepseek.com",
+        )
+        model = InferenceModel(Endpoint(client, "deepseek-flash", 3))
+        tool = Tool(
+            ToolSpec("read", "read", {"type": "object"}), AsyncMock(return_value="ok")
+        )
+        agent = Agent(model, (tool,))
+        session = AgentSession(retain_continuations=True)
+        await AgentRun(agent, session).run("query")
+        await AgentRun(agent, session).run("more")
+        sent = create.await_args.kwargs["messages"]
+        self.assertEqual(
+            [m.get("reasoning_content") for m in sent if m["role"] == "assistant"],
+            ["opaque-one", "opaque-two"],
+        )
+        self.assertNotIn("opaque", repr(session.messages))
+        self.assertNotIn(
+            "opaque", repr(translate(ModelRequest(tuple(session.messages))).messages)
+        )

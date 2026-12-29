@@ -52,7 +52,7 @@ def _message(item: Message, include_reasoning: bool) -> dict[str, Any]:
             *([{"type": "text", "text": item.text}] if item.text else []),
             *(_media(part) for part in item.media),
         ]
-    if item.calls:
+    if item.calls or (item.role == "assistant" and item.continuation is not None):
         if item.role != "assistant":
             raise ModelError("unsupported_calls")
         return assistant_message(
@@ -65,30 +65,22 @@ def _message(item: Message, include_reasoning: bool) -> dict[str, Any]:
 def assistant_message(
     reply: Reply, *, include_reasoning: bool = False
 ) -> dict[str, Any]:
-    """Replay one model tool turn. Reasoning stays private unless the route requires it."""
-    if not reply.tool_calls:
-        raise ModelError("missing_tool_calls")
-    data: dict[str, Any] = {
-        "role": "assistant",
-        "content": reply.content or None,
-        "tool_calls": [
+    """Carry opaque state even when a tool-enabled turn ended with text."""
+    data: dict[str, Any] = {"role": "assistant", "content": reply.content or None}
+    if reply.tool_calls:
+        data["tool_calls"] = [
             {
                 "id": call.id,
                 "type": "function",
                 "function": {"name": call.name, "arguments": call.arguments},
             }
             for call in reply.tool_calls
-        ],
-    }
+        ]
     if reply.continuation is None:
         return data
     from yawn_inference.openai import assistant_turn
 
-    if include_reasoning:
-        reasoning = getattr(reply.continuation, "reasoning_content", None)
-        if reasoning is not None:
-            data["reasoning_content"] = reasoning
-    return assistant_turn(reply.continuation, data)
+    return assistant_turn(reply.continuation, data, include_reasoning=include_reasoning)
 
 
 def replay_batch(
@@ -99,6 +91,8 @@ def replay_batch(
     include_reasoning: bool = False,
 ) -> None:
     """Append one complete, correlated tool exchange to a native chat transcript."""
+    if not reply.tool_calls:
+        raise ModelError("missing_tool_calls")
     if len(outputs) != len(reply.tool_calls):
         raise ModelError("unpaired_tool_output")
     assistant = assistant_message(reply, include_reasoning=include_reasoning)
