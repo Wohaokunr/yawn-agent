@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from .batch import Batch, RunPlan, prepare
+from .batch import Batch, RunPlan, ToolPlan, prepare
 from .budget import Exhausted, SharedBudget, accumulate
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
 from .context import ContextOverflow
@@ -76,6 +77,10 @@ class AgentRun:
     _last_issue: str = field(default="", init=False, repr=False)
     _repeats: int = field(default=0, init=False)
     _input: int | None = field(default=0, init=False)
+    _attempts: int | None = field(default=0, init=False)
+    _proposals: int = field(default=0, init=False)
+    _dispatched: int = field(default=0, init=False)
+    _reused: int = field(default=0, init=False)
     _output: int | None = field(default=0, init=False)
     _step: int = field(default=0, init=False)
     _owner: asyncio.Task | None = field(default=None, init=False, repr=False)
@@ -97,7 +102,7 @@ class AgentRun:
     _tokens: int | None = field(default=0, init=False)
     _inference_only: bool = field(default=False, init=False)
     _round_limit: int = field(init=False, repr=False)
-    _plan: RunPlan = field(init=False, repr=False)
+    _plan: ToolPlan = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._epoch = self.session._epoch
@@ -110,8 +115,7 @@ class AgentRun:
         if isinstance(self.agent, Agent):
             self._tools = {}
             self.activate(*self.active_groups)
-            self._plan = RunPlan(
-                complete=self._complete,
+            self._plan = ToolPlan(
                 execute=self._handle,
                 preflight=self._accepts,
                 replay=self._append,
@@ -427,6 +431,10 @@ class AgentRun:
             self.shared.id if self.shared else "",
             self._parent.run_id if self._parent else "",
             writes=tuple(self._writes),
+            attempts=self._attempts,
+            proposals=self._proposals,
+            dispatched=self._dispatched,
+            reused=self._reused,
             task_id=self.task_id,
         )
 
@@ -510,40 +518,48 @@ class AgentRun:
         shared = self.shared
         if shared:
             await self._authorize()
-            # Claim and decide the closing round together, after all queue waits.
-            shared.begin()
-            remaining = minimum(step.remaining_tokens, shared.remaining_tokens)
-            step = replace(
-                step,
-                final=step.final
-                or (shared.rounds == shared.limit.rounds and not self.dry_run),
-                remaining_tokens=remaining,
-                remaining_calls=minimum(step.remaining_calls, shared.remaining_calls),
-                max_output_tokens=minimum(
-                    step.max_output_tokens, remaining, shared.limit.max_output_tokens
-                ),
-            )
-        self._rounds += 1
+            step = shared.offer(step, preview=self.dry_run)
+        agent = self.agent
+        messages = ()
+        if isinstance(agent, Agent):
+            messages = await self._context(step)
         await self._record(Event("model", step.index))
+        if isinstance(agent, Agent) or shared:
+            await self._authorize()
+        # Nothing yields between the final offer, validation and commit. A
+        # preparation error never takes a slot from another member.
+        if shared:
+            step = shared.offer(step, preview=self.dry_run)
+        if isinstance(agent, Agent):
+            call = partial(
+                agent.model.complete, self._model_request(agent, step, messages)
+            )
+        else:
+            call = partial(agent.complete, step)
+        if shared:
+            shared.begin()
+        self._rounds += 1
         try:
-            duration = self.agent.budget.model_seconds
-            if shared and (cap := shared.limit.model_seconds) is not None:
-                duration = min(duration, cap) if duration is not None else cap
-            message = await asyncio.wait_for(self._plan.complete(step), duration)
-        except (ContextOverflow, Exhausted):
-            raise
+            duration = minimum(
+                agent.budget.model_seconds,
+                shared.limit.model_seconds if shared else None,
+            )
+            message = await asyncio.wait_for(call(), duration)
         except BaseException as exc:
             failure = exc if isinstance(exc, ModelError) else None
             self._account(failure)
-            if shared:
-                shared.settle(failure)
             raise
-        if shared:
-            shared.settle(message)
         self._account(message)
         return step, message
 
     def _account(self, message: Reply | ModelError | None) -> None:
+        if self.shared:
+            self.shared.settle(message)
+        self._attempts = accumulate(
+            self._attempts, message.attempts if message else None
+        )
+        if isinstance(message, Reply):
+            self._proposals += len(message.tool_calls)
         self._input = accumulate(self._input, message.input_tokens if message else None)
         self._output = accumulate(
             self._output, message.output_tokens if message else None
@@ -738,16 +754,9 @@ class AgentRun:
             return end("stop", text)
         return end("budget")
 
-    async def _complete(self, step: AgentRound) -> Reply:
+    async def _context(self, step: AgentRound) -> tuple[Message, ...]:
         assert isinstance(self.agent, Agent)
         context = await self.agent.context(step) if self.agent.context else ()
-        self._offered = (
-            {}
-            if step.final
-            or step.remaining_calls == 0
-            or self.agent.budget.batch.calls == 0
-            else self._tools
-        )
         prefix = (
             (Message("system", self.agent.instructions),)
             if self.agent.instructions
@@ -769,6 +778,16 @@ class AgentRun:
                 )
                 await self._emit("compressed", step.index)
                 messages = selected
+        return messages
+
+    def _model_request(
+        self, agent: Agent, step: AgentRound, messages: tuple[Message, ...]
+    ) -> ModelRequest:
+        self._offered = (
+            {}
+            if step.final or step.remaining_calls == 0 or agent.budget.batch.calls == 0
+            else self._tools
+        )
         request = ModelRequest(
             messages,
             tuple(t.spec for t in self._offered.values()),
@@ -777,8 +796,8 @@ class AgentRun:
             step.current,
             step.max_output_tokens,
         )
-        if self.agent.estimate_input and step.remaining_tokens is not None:
-            estimate = self.agent.estimate_input(request)
+        if agent.estimate_input and step.remaining_tokens is not None:
+            estimate = agent.estimate_input(request)
             if type(estimate) is not int or estimate < 0:
                 raise ValueError("Invalid input estimate")
             available = step.remaining_tokens - estimate
@@ -787,14 +806,11 @@ class AgentRun:
             request = replace(
                 request, max_output_tokens=minimum(available, step.max_output_tokens)
             )
-        await self._authorize()
-        return await self.agent.model.complete(request)
+        return request
 
     def _accepts(self, item: Invocation) -> bool | dict[str, object]:
         tool = self._offered.get(item.call.name)
-        if not tool or not tool.accepts(item.arguments):
-            return False
-        return {**dict(tool._defaults), **item.arguments} if tool._defaults else True
+        return tool.normalize(item.arguments) if tool else False
 
     async def _handle(self, item: Invocation) -> ToolOutput:
         assert isinstance(self.agent, Agent)
@@ -846,6 +862,7 @@ class AgentRun:
             self._reads.clear()
         elif source := self._reads.get(key):
             assert self.reads is not None
+            self._reused += 1
             await self._record(Event("reused", item.step.index, item.call.id, name))
             self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
@@ -871,6 +888,7 @@ class AgentRun:
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
         try:
+            self._dispatched += 1
             result = await self._plan.execute(item)
         except OutputError:
             if write_key:
@@ -1016,6 +1034,7 @@ class AgentRun:
         # (e.g. save, inspect, save). A later model turn cannot replay that batch.
         if self._completed(key, step.index):
             self._answers = tuple(pending.values())
+            self._reused += 1
             await self._record(Event("reused", step.index, call.id, call.name))
             self._progress(item, "reused")
             return ToolOutput("Already completed in this run. No new write was made.")
@@ -1162,6 +1181,10 @@ class AgentRun:
             output_tokens=self._output,
             calls=self.calls,
             task_id=self.task_id,
+            attempts=self._attempts,
+            proposals=self._proposals,
+            dispatched=self._dispatched,
+            reused=self._reused,
             elapsed=monotonic() - self._started,
             writes=tuple(self._writes) if result.reason != "revoked" else (),
         )
@@ -1189,6 +1212,8 @@ class AgentRun:
         state = self._resume
         if state:
             self.calls = state.calls
+            self._attempts, self._proposals = state.attempts, state.proposals
+            self._dispatched, self._reused = state.dispatched, state.reused
             state._consume()
             self._writes.extend(state.writes)
             self._seen.update(state.seen)

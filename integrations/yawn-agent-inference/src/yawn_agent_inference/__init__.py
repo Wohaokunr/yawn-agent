@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from yawn_agent import ModelError, Reply, ToolCall
@@ -173,18 +173,33 @@ class InferenceModel:
 
     async def complete(self, request: ModelRequest | Request) -> Reply:
         """Use native prompts directly, including private continuation objects."""
+        attempts = 0
+
+        def record() -> None:
+            nonlocal attempts
+            if observer:
+                observer()
+            attempts += 1
+
         try:
             if isinstance(request, Request):
                 data, on_text = request, None
             else:
                 data = translate(request, include_reasoning=self.include_reasoning)
                 on_text = request.on_text
+            observer = data.on_attempt
+            data = replace(data, on_attempt=record)
             if not self.streaming and on_text is None:
-                return reply(await self.client.complete(data, route=self.route))
-            stream = self.client.stream(data, route=self.route)
-            return reply(await collect_stream(stream, on_text=on_text))
+                result = await self.client.complete(data, route=self.route)
+            else:
+                stream = self.client.stream(data, route=self.route)
+                result = await collect_stream(stream, on_text=on_text)
+            return replace(reply(result), attempts=attempts)
         except InferenceError as exc:
-            raise ModelError(exc.kind, **_counts(exc.usage)) from exc
+            raise ModelError(exc.kind, attempts=attempts, **_counts(exc.usage)) from exc
+        except ModelError as exc:
+            exc.attempts = attempts
+            raise
 
 
 __all__ = [

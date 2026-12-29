@@ -26,14 +26,7 @@ Batch = list[tuple[Invocation, ToolOutput | None]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class RunPlan:
-    """A prepared model context, e.g. a host-owned multimodal transcript.
-
-    The model callback supplies one reply. The runtime owns validation, dispatch,
-    authorization, budgets and correlation. Replay receives only settled calls.
-    """
-
-    complete: Callable[[AgentRound], Awaitable[Reply | None]]
+class ToolPlan:
     budget: Budget = field(default_factory=Budget)
     execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
     replay: Callable[[Reply, tuple[str, ...]], None] | None = None
@@ -56,8 +49,19 @@ class RunPlan:
             raise ValueError("Bind a preflight validator for executable tools")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunPlan(ToolPlan):
+    """A prepared model context, e.g. a host-owned multimodal transcript.
+
+    The model callback supplies one reply. The runtime owns validation, dispatch,
+    authorization, budgets and correlation. Replay receives only settled calls.
+    """
+
+    complete: Callable[[AgentRound], Awaitable[Reply | None]]
+
+
 def prepare(
-    plan: RunPlan,
+    plan: ToolPlan,
     reply: Reply,
     step: AgentRound,
     seen: set[str],

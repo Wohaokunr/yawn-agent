@@ -58,6 +58,11 @@ class AgentResult:
     elapsed: float = 0.0
     writes: tuple[WriteReceipt, ...] = field(default=(), repr=False)
 
+    attempts: int | None = None
+    proposals: int = 0
+    dispatched: int = 0
+    reused: int = 0
+
     def cost(self, input_rate: float, output_rate: float) -> float | None:
         """Prices per reported token. No guess when either counter is missing."""
         if self.input_tokens is None or self.output_tokens is None:

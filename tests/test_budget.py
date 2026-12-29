@@ -6,6 +6,7 @@ from yawn_agent import (
     Agent,
     AgentRun,
     Budget,
+    ContextWindow,
     Reply,
     SharedBudget,
     ToolCall,
@@ -16,6 +17,76 @@ from yawn_agent import (
 
 
 class TaskBudgets(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_preparation_does_not_take_the_last_round(self):
+        model = AsyncMock()
+        model.complete.return_value = Reply("done", tokens=1, attempts=1)
+        shared = SharedBudget(Budget(rounds=1, tokens=8))
+        session = Agent(model, window=ContextWindow(chars=32)).session(shared=shared)
+        failed = await session.run("x" * 100)
+        self.assertEqual(
+            (failed.reason, failed.rounds, failed.attempts), ("context_limit", 0, 0)
+        )
+        blocked = (
+            await Agent(model, estimate_input=lambda _: 8)
+            .session(shared=shared)
+            .run("x")
+        )
+        self.assertEqual(
+            (blocked.reason, shared.rounds, shared.tokens), ("budget", 0, 0)
+        )
+        answer = await session.run("ok")
+        self.assertEqual((answer.reason, shared.rounds, shared.tokens), ("stop", 1, 1))
+        model.complete.assert_awaited_once()
+
+    async def test_cancel_or_revoke_in_meter_queue_cannot_spend_a_round(self):
+        for cancel in (True, False):
+            shared = SharedBudget(Budget(rounds=1, tokens=8))
+            model = AsyncMock()
+            queued = asyncio.Event()
+            live = asyncio.Event()
+            live.set()
+
+            async def current(ready=queued, access=live):
+                ready.set()
+                return access.is_set()
+
+            session = Agent(model).session(current=current, shared=shared)
+            async with shared._meter:
+                task = asyncio.create_task(session.run("x"))
+                await queued.wait()
+                live.clear()
+                if cancel:
+                    task.cancel()
+            if cancel:
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            else:
+                self.assertEqual((await task).reason, "revoked")
+            self.assertEqual((shared.rounds, shared.tokens), (0, 0))
+            model.complete.assert_not_awaited()
+
+    async def test_slow_local_preparation_cannot_starve_another_member(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def context(step):
+            entered.set()
+            await release.wait()
+            return ()
+
+        shared = SharedBudget(Budget(rounds=1))
+        model = AsyncMock()
+        model.complete.return_value = Reply("ok", tokens=1)
+        slow = Agent(model, context=context, window=ContextWindow(chars=32))
+        task = asyncio.create_task(slow.session(shared=shared).run("x" * 100))
+        await entered.wait()
+        self.assertEqual(
+            (await Agent(model).session(shared=shared).run("short")).reason, "stop"
+        )
+        release.set()
+        self.assertEqual((await task).reason, "context_limit")
+        self.assertEqual(shared.rounds, 1)
+        model.complete.assert_awaited_once()
+
     def test_reconstruction_cannot_enlarge_task_limit(self):
         old = Budget(
             rounds=5, seconds=8, tool_calls=2, tokens=10, batch=ToolLimits(2, 20)

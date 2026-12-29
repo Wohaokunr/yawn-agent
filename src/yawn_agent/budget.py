@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from uuid import uuid4
 
-from .engine import Budget
+from .engine import AgentRound, Budget, minimum
 from .model import ModelError, Reply
 
 
@@ -76,6 +76,20 @@ class SharedBudget:
         if self.remaining_tokens == 0 or (left is not None and count > left):
             raise Exhausted
         self.calls += count
+
+    def offer(self, step: AgentRound, *, preview: bool) -> AgentRound:
+        if self.rounds >= self.limit.rounds or self.remaining_tokens == 0:
+            raise Exhausted
+        remaining = minimum(step.remaining_tokens, self.remaining_tokens)
+        return replace(
+            step,
+            final=step.final or (not preview and self.rounds + 1 == self.limit.rounds),
+            remaining_tokens=remaining,
+            remaining_calls=minimum(step.remaining_calls, self.remaining_calls),
+            max_output_tokens=minimum(
+                step.max_output_tokens, remaining, self.limit.max_output_tokens
+            ),
+        )
 
     def begin(self) -> None:
         if self.rounds >= self.limit.rounds or self.remaining_tokens == 0:

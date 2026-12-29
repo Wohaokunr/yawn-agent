@@ -77,6 +77,7 @@ class Reply:
     continuation: object = field(default=None, repr=False, compare=False)
     input_tokens: int | None = None
     output_tokens: int | None = None
+    attempts: int | None = None
 
 
 class Model(Protocol):
@@ -93,8 +94,10 @@ class ModelError(Exception):
         tokens: int | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        attempts: int | None = None,
     ) -> None:
         super().__init__(reason)
+        self.attempts = attempts
         self.tokens = tokens
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens

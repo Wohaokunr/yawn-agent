@@ -72,6 +72,9 @@ class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (result.text, result.rounds, result.tokens), ("done", 3, 9)
             )
+            self.assertEqual(
+                (result.attempts, result.proposals, result.dispatched), (4, 1, 1)
+            )
             self.assertEqual(client.usage["total_tokens"], 9)
             self.assertEqual([c.max_tokens for c in calls], [10, 7, 7, 3])
             self.assertFalse(calls[-1].tools)
@@ -101,4 +104,5 @@ class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (error.tokens, error.input_tokens, error.output_tokens), (None, 2, None)
         )
+        self.assertEqual(error.attempts, 1)
         Stream.close.assert_awaited_once()
