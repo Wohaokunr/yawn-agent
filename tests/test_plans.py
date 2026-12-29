@@ -247,6 +247,33 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restricted.events[-1].kind, "denied")
         execute.assert_not_called()
 
+    async def test_call_limit_keeps_only_explicit_control_tools_available(self):
+        execute = AsyncMock(return_value=ToolOutput("ok"))
+        replay = Mock()
+        complete = AsyncMock(
+            side_effect=[
+                batch("read", "write", "progress"),
+                Reply(tool_calls=(ToolCall("end", "finish", "{}"),)),
+            ]
+        )
+        plan = RunPlan(
+            budget=Budget(rounds=2, tool_calls=1),
+            complete=complete,
+            execute=execute,
+            preflight=lambda _: True,
+            replay=replay,
+            repair=lambda _, reason: reason,
+            control_tools=frozenset({"progress", "finish"}),
+            final_tools=frozenset({"finish"}),
+        )
+        await AgentRun(plan).run()
+        self.assertEqual(
+            [entry.args[0].call.name for entry in execute.await_args_list],
+            ["read", "progress", "finish"],
+        )
+        self.assertEqual(replay.call_args_list[0].args[1], ("ok", "budget", "ok"))
+        self.assertEqual(complete.await_args.args[0].remaining_calls, 0)
+
     async def test_final_and_budget_guards(self):
         execute = AsyncMock(return_value=ToolOutput("ok", stop=True))
         for names in (("finish", "write"), ("write",)):

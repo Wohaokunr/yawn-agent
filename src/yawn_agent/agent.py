@@ -53,9 +53,13 @@ class RunPlan:
     repair: Callable[[ToolCall, str], str] | None = None
     after_batch: Callable[[], Awaitable[None]] | None = None
     final_tools: frozenset[str] = frozenset()
+    control_tools: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "final_tools", frozenset(self.final_tools))
+        object.__setattr__(self, "control_tools", frozenset(self.control_tools))
+        if self.control_tools and self.repair is None:
+            raise ValueError("Bind a repair response for calls beyond the budget")
         if (self.execute is None) != (self.replay is None):
             raise ValueError("Tool execution and replay must be bound together")
         if self.execute is not None and self.preflight is None:
@@ -175,7 +179,7 @@ class AgentRun:
                 stopped or (not self.dry_run and rounds + 1 == self._round_limit),
                 stopped,
                 remaining,
-                budget.tool_calls - self.calls
+                max(0, budget.tool_calls - self.calls)
                 if budget.tool_calls is not None
                 else None,
                 self._publish
@@ -223,6 +227,7 @@ class AgentRun:
                 if (
                     step.remaining_calls is not None
                     and len(calls) > step.remaining_calls
+                    and not self._plan.control_tools
                 ):
                     return end("budget")
                 if self.allowed_tools is not None:
@@ -356,6 +361,15 @@ class AgentRun:
                 call, values, step, index, self.calls + index + 1, reply.content
             )
             decision = plan.preflight(item)
+            if (
+                decision is True
+                and step.remaining_calls is not None
+                and index >= step.remaining_calls
+                and call.name not in plan.control_tools
+            ):
+                # Plans with control tools can still report progress or finish.
+                assert plan.repair is not None
+                decision = ToolOutput(plan.repair(call, "budget"))
             if decision is True:
                 batch.append((item, None))
             elif isinstance(decision, ToolOutput):
