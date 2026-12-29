@@ -63,7 +63,8 @@ class SharedBudget:
     def restore(cls, data: dict[str, Any], *, limit: Budget) -> SharedBudget:
         """Rebind a trusted, exclusively claimed account under today's ceiling."""
         if (
-            data.get("format") != 1
+            type(data.get("format")) is not int
+            or data["format"] != 1
             or not isinstance(data.get("id"), str)
             or not data["id"]
             or any(type(data[k]) is not int or data[k] < 0 for k in ("calls", "rounds"))

@@ -346,3 +346,165 @@ class Members(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(results["a"].reason, "revoked")
         self.assertEqual(observed[0].text, "")
+
+    async def test_inflight_broadcast_and_explicit_delivery(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Listener:
+            async def complete(self, request):
+                if request.messages[-1].text == "ask":
+                    entered.set()
+                    await release.wait()
+                    return Reply("obsolete")
+                assert receipts["seat"].status == "in_context"
+                return Reply(request.messages[-1].text)
+
+        def commit(key, result):
+            self.assertEqual(result.text, "update")
+            self.assertEqual(receipts[key].status, "processed")
+            self.assertFalse(receipts[key].delivered)
+            self.assertEqual(set(team.snapshot(only=[key])), {key})
+            return True
+
+        agent = Agent(Listener())
+        team = Team({k: agent.session(scope=k) for k in ["idle", "seat"]})
+        task = asyncio.create_task(team.collect({"seat": "ask"}, on_result=commit))
+        await entered.wait()
+        with self.assertRaises(RuntimeError):
+            team.snapshot()
+        with self.assertRaises(RuntimeError):
+            await team.collect({"seat": "conflict", "idle": "unexpected"})
+        receipts = await team.tell("update")
+        self.assertEqual(list(receipts), ["seat"])
+        self.assertEqual(receipts["seat"].status, "pending")
+        self.assertEqual([m.text for m in team["idle"].messages], ["update"])
+        release.set()
+        self.assertEqual((await task)["seat"].text, "update")
+        self.assertTrue(receipts["seat"].delivered)
+        self.assertEqual(
+            [m.text for m in team["seat"].messages], ["ask", "update", "update"]
+        )
+
+    async def test_broadcast_backpressure_precedes_idle_commit(self):
+        entered = asyncio.Event()
+        model = AsyncMock()
+
+        async def wait(request):
+            entered.set()
+            await asyncio.Event().wait()
+
+        model.complete.side_effect = wait
+        team = Team({k: Agent(model).session() for k in ["idle", "active"]})
+        task = asyncio.create_task(team.collect({"active": "ask"}))
+        await entered.wait()
+        receipts = await team.tell("queued", to=["active"])
+        for _ in range(31):
+            await team.tell("queued", to=["active"])
+        with self.assertRaises(asyncio.QueueFull):
+            await team.tell("blocked")
+        self.assertFalse(team["idle"].messages)
+        team.leave("active")
+        self.assertEqual((await task)["active"].reason, "revoked")
+        self.assertEqual(await receipts["active"].wait(), "unconsumed")
+        self.assertFalse(receipts["active"].delivered)
+
+    async def test_queued_rejoin_and_bounded_fanout(self):
+        pool = WorkerPool(lambda: (2, 1))
+        ready, release = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        class Peer:
+            async def complete(self, request):
+                text = request.messages[-1].text
+                seen.append(text)
+                ready.set()
+                await release.wait()
+                return Reply(text)
+
+        agent = Agent(Peer())
+        team = Team({k: agent.session(scope=str(k)) for k in range(40)}, pool=pool)
+        baseline = len(asyncio.all_tasks())
+        task = asyncio.create_task(team.collect({i: str(i) for i in team}))
+        await ready.wait()
+        self.assertLessEqual(len(asyncio.all_tasks()) - baseline, 3)
+        queued = team[39]
+        team.leave(39)
+        team.join(39, queued)
+        team.leave(38)
+        team.join(38, agent.session(scope="replacement"))
+        with self.assertRaises(ValueError):
+            team.join(40, queued)
+        release.set()
+        results = await task
+        self.assertEqual(list(results), list(range(40)))
+        for k in (38, 39):
+            self.assertEqual(results[k].reason, "revoked")
+            self.assertNotIn(str(k), seen)
+            self.assertFalse(team[k].messages)
+        self.assertEqual((await team.collect({39: "new"}))[39].text, "new")
+        self.assertFalse(pool._waiting or pool._active)
+
+    async def test_leave_while_a_peers_result_is_being_rechecked(self):
+        committed = []
+
+        async def current():
+            if len(committed) == 2 and "first" in team:
+                team.leave("first")
+            return True
+
+        agent = Agent(ReadModel())
+        team = Team({"first": agent.session(), "last": agent.session(current=current)})
+        results = await team.collect(
+            {"first": "private", "last": "normal"},
+            on_result=lambda k, r: committed.append((k, r.text)),
+        )
+        self.assertEqual(committed, [("first", "private"), ("last", "normal")])
+        self.assertEqual(results["first"].reason, "revoked")
+        self.assertFalse(results["first"].text)
+
+    async def test_timeout_includes_admission_without_reentering_slow_guard(self):
+        async def current():
+            return await asyncio.Event().wait()
+
+        pool = WorkerPool(lambda: (1, 1))
+        model = AsyncMock()
+        team = Team({k: Agent(model).session(current=current) for k in "AB"}, pool=pool)
+        results = await asyncio.wait_for(
+            team.collect({"A": "a", "B": "b"}, timeout=0.1), 1
+        )
+        self.assertEqual([r.reason for r in results.values()], ["timeout", "timeout"])
+        self.assertFalse(pool._active or pool._waiting)
+        model.complete.assert_not_called()
+
+    async def test_one_restored_account_per_identity_and_tightened_limits(self):
+        account = SharedBudget(Budget(rounds=2))
+        agent = Agent(ReadModel())
+        team = Team({k: agent.session(scope=k, shared=account) for k in "AB"})
+        await team.tell("private", to=["A"])
+        await team.collect({"B": "one"})
+        usage, saved = account.snapshot(), team.snapshot()
+
+        def restore():
+            return SharedBudget.restore(usage, limit=Budget(rounds=10))
+
+        with self.assertRaises(ValueError):
+            Team(
+                {
+                    k: agent.session(scope=k, snapshot=s, shared=restore())
+                    for k, s in saved.items()
+                }
+            )
+        restored = restore()
+        fresh = Team(
+            {
+                k: agent.session(scope=k, snapshot=s, shared=restored)
+                for k, s in saved.items()
+            }
+        )
+        with self.assertRaises(ValueError):
+            fresh.join("C", agent.session(shared=restore()))
+        self.assertEqual(fresh.snapshot(), saved)
+        results = await fresh.collect({"A": "two", "B": "three"})
+        self.assertCountEqual([r.reason for r in results.values()], ["stop", "budget"])
+        self.assertEqual(restored.rounds, 2)
+        self.assertNotIn("private", str(fresh.snapshot(only=["B"])))

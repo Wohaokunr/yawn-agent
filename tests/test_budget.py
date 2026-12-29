@@ -213,3 +213,11 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
                     now.return_value = 13
                 now.return_value = 14
             self.assertEqual(meter.elapsed, 4)
+
+    def test_account_format_requires_an_integer(self):
+        account = SharedBudget(Budget())
+        for version in (True, 1.0, 2):
+            with self.assertRaises(ValueError):
+                SharedBudget.restore(
+                    dict(account.snapshot(), format=version), limit=Budget()
+                )
