@@ -1,0 +1,135 @@
+"""The only package that imports both APIs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from yawn_agent import ModelError, Reply, ToolCall
+from yawn_inference import (
+    Completion,
+    InferenceError,
+    Request,
+    StreamCollector,
+    message_result,
+)
+
+if TYPE_CHECKING:
+    from yawn_agent import Media, Message, ModelRequest
+    from yawn_inference import Client
+
+
+def _media(part: Media) -> dict[str, Any]:
+    if not part.source:
+        raise ModelError("empty_media")
+    if part.kind == "image":
+        return {"type": "image_url", "image_url": {"url": part.source}}
+    if part.kind == "file":
+        return {"type": "file", "file": {"file_id": part.source}}
+    if part.kind == "audio" and part.format in {"wav", "mp3"}:
+        return {
+            "type": "input_audio",
+            "input_audio": {"data": part.source, "format": part.format},
+        }
+    raise ModelError("unsupported_media")
+
+
+def _message(item: Message) -> dict[str, Any]:
+    if item.role not in {"system", "developer", "user", "assistant", "tool"}:
+        raise ModelError("unsupported_role")
+    data: dict[str, Any] = {"role": item.role, "content": item.text}
+    if item.role == "tool":
+        if not item.call_id:
+            raise ModelError("missing_call_id")
+        data["tool_call_id"] = item.call_id
+    elif item.call_id:
+        raise ModelError("unexpected_call_id")
+    if item.media:
+        if item.role != "user":
+            raise ModelError("unsupported_media_role")
+        data["content"] = [
+            *([{"type": "text", "text": item.text}] if item.text else []),
+            *(_media(part) for part in item.media),
+        ]
+    if item.calls:
+        if item.role != "assistant":
+            raise ModelError("unsupported_calls")
+        data["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }
+            for call in item.calls
+        ]
+        if item.continuation is not None:
+            from yawn_inference.openai import assistant_turn
+
+            if reasoning := getattr(item.continuation, "reasoning_content", None):
+                data["reasoning_content"] = reasoning
+            return assistant_turn(item.continuation, data)
+    return data
+
+
+def translate(request: ModelRequest) -> Request:
+    return Request(
+        tuple(_message(item) for item in request.messages),
+        tuple(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": dict(tool.parameters),
+                },
+            }
+            for tool in request.tools
+        ),
+        request.remaining_tokens,
+        frozenset(
+            {"text", *(part.kind for msg in request.messages for part in msg.media)}
+        ),
+    )
+
+
+def reply(value: Completion) -> Reply:
+    calls = tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls)
+    if value.finish not in {"stop", "tool_calls"}:
+        calls = ()
+    return Reply(
+        value.text,
+        calls,
+        value.finish,
+        value.usage.get("total_tokens"),
+        value.continuation,
+    )
+
+
+def provider_reply(message: object, finish: str | None = None) -> Reply:
+    """Decode responses from an already-configured or host-owned transport."""
+    try:
+        return reply(message_result(message, finish))
+    except InferenceError as error:
+        return Reply(finish=error.kind)
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceModel:
+    client: Client
+    route: str = "default"
+    streaming: bool = False
+
+    async def complete(self, request: ModelRequest) -> Reply:
+        data = translate(request)
+        try:
+            if not self.streaming:
+                return reply(await self.client.complete(data, route=self.route))
+            collector = StreamCollector()
+            async for delta in self.client.stream(data, route=self.route):
+                collector.feed(delta)
+            return reply(collector.result())
+        except InferenceError as exc:
+            raise ModelError(exc.kind) from None
+
+
+__all__ = ["InferenceModel", "translate", "reply", "provider_reply"]

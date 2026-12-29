@@ -1,0 +1,66 @@
+# yawn-agent-inference
+
+Model adapter from yawn-agent to yawn-inference.
+
+InferenceModel translates the public agent model port to the public inference client. The adapter supports text, links to images, audio, file references, tool calls and an optional streaming mode. Unsupported fields produce errors. Missing usage remains unknown. Routes only receive declared input modalities. Provider credentials belong in Client, never in an agent prompt.
+
+## Local build
+
+Python 3.10 or newer is required. Install the matching yawn-agent and yawn-inference wheels first. This is an unpublished candidate. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/calculator.py`. Tests use the standard library and offline fixtures.
+
+## Example
+
+```python
+"""Exercise the entire adapter loop using an offline transport."""
+
+import asyncio
+
+from yawn_agent import Agent, AgentRun, AgentSession, Message, Tool, ToolSpec
+from yawn_agent_inference import InferenceModel
+from yawn_inference import Client, Completion, Invocation, Request, Route
+
+
+class Offline:
+    async def complete(
+        self, route: Route, request: Request, timeout: float
+    ) -> Completion:
+        last = request.messages[-1]
+        if last["role"] == "user":
+            assert request.tools[0]["function"]["name"] == "add"
+            return Completion(
+                calls=(Invocation("x", "add", '{"a":3,"b":8}'),), finish="tool_calls"
+            )
+        assert last["tool_call_id"] == "x"
+        return Completion(last["content"])
+
+
+async def add(values):
+    return str(values["a"] + values["b"])
+
+
+async def main():
+    route = Route("example", "https://example.invalid", "offline")
+    async with Client({"default": route}, transport=Offline()) as client:
+        spec = ToolSpec(
+            "add",
+            "add two integers",
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                "required": ["a", "b"],
+            },
+        )
+        definition = Agent(InferenceModel(client), (Tool(spec, add),))
+        session = AgentSession()
+        answer = await AgentRun(definition, session).run(Message("user", "3+8"))
+        assert answer.text == "11"
+        print(answer.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## License
+
+Apache-2.0, carried forward from the source project. See LICENSE and ORIGIN.md.

@@ -1,0 +1,49 @@
+import unittest
+
+from yawn_agent import Media, Message, ModelError, ModelRequest, ToolSpec
+from yawn_agent_inference import reply, translate
+from yawn_inference import Completion, Delta, StreamCollector
+
+
+class MappingTests(unittest.TestCase):
+    def test_roles_media_and_tool_declarations(self):
+        request = ModelRequest(
+            (
+                Message("developer", "constraints"),
+                Message(
+                    "user",
+                    "read",
+                    (Media("image", "https://example.invalid/x"), Media("file", "id")),
+                ),
+            ),
+            (ToolSpec("read", "read", {"type": "object"}),),
+        )
+        output = translate(request)
+        self.assertEqual(output.messages[0]["role"], "developer")
+        self.assertEqual(output.modalities, {"image", "text", "file"})
+        self.assertEqual(output.messages[1]["content"][1]["type"], "image_url")
+        self.assertEqual(output.tools[0]["function"]["name"], "read")
+        with self.assertRaises(ModelError):
+            translate(
+                ModelRequest(
+                    (Message("user", "", (Media("audio", "data", "unsupported"),)),)
+                )
+            )
+
+    def test_interleaved_calls(self):
+        state = StreamCollector()
+        for part in [
+            Delta(index=1, call_id="b", name="second", arguments="{"),
+            Delta(index=0, call_id="a", name="first", arguments="{}"),
+            Delta(index=1, arguments="}"),
+            Delta(finish="tool_calls"),
+            Delta(usage={"total_tokens": 0}),
+        ]:
+            state.feed(part)
+        result = reply(state.result())
+        self.assertEqual(
+            [(call.id, call.arguments) for call in result.tool_calls],
+            [("a", "{}"), ("b", "{}")],
+        )
+        self.assertEqual(result.tokens, 0)
+        self.assertIsNone(reply(Completion()).tokens)
