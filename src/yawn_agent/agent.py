@@ -18,6 +18,7 @@ from .context import ContextOverflow
 from .engine import AgentResult, AgentRound, minimum
 from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
+from .schema import ArgumentError
 from .session import Agent, AgentSession
 from .team import cancel_and_join, run_concurrent
 from .tools import (
@@ -79,6 +80,7 @@ class AgentRun:
     )
     _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
     _last_issue: str = field(default="", init=False, repr=False)
+    _repairs: int = field(default=0, init=False)
     _repeats: int = field(default=0, init=False)
     _input: int | None = field(default=0, init=False)
     _attempts: int | None = field(default=0, init=False)
@@ -438,6 +440,7 @@ class AgentRun:
             self.shared.id if self.shared else "",
             self._parent.run_id if self._parent else "",
             writes=tuple(self._writes),
+            repairs=self._repairs,
             attempts=self._attempts,
             proposals=self._proposals,
             dispatched=self._dispatched,
@@ -651,7 +654,7 @@ class AgentRun:
             injected = self._inject()
             await self._emit("context", rounds)
             stopped = self._tools_closed()
-            finishing = self._inference_only or self._repeats >= 3
+            finishing = self._inference_only or self._repeats >= 3 or self._repairs > 0
             step = AgentRound(
                 rounds,
                 stopped
@@ -759,11 +762,29 @@ class AgentRun:
                 if remaining == 0:
                     return end("budget")
                 continue
+            value = None
+            if isinstance(self.agent, Agent) and (output := self.agent.output):
+                try:
+                    value = output.parse(text)
+                except ArgumentError as error:
+                    if (
+                        self._repairs >= output.repairs
+                        or self._rounds >= self._round_limit
+                        or remaining == 0
+                    ):
+                        return end("invalid_output")
+                    self._repairs += 1
+                    self._pending.append(Message("user", str(error)))
+                    continue
             if text and isinstance(self.agent, Agent):
                 self._pending.append(
                     Message("assistant", text, continuation=message.continuation)
                 )
-            return end("stop", text)
+            return (
+                replace(end("stop", text), value=value)
+                if value is not None
+                else end("stop", text)
+            )
         return end("budget")
 
     async def _context(self, step: AgentRound) -> tuple[Message, ...]:
@@ -774,6 +795,8 @@ class AgentRun:
             if self.agent.instructions
             else ()
         )
+        if self.agent.output:
+            prefix += (Message("system", self.agent.output.instructions),)
         messages = (*prefix, *self._pending, *context)
         if self.agent.window:
             selected = self.agent.window.fit(
@@ -1254,6 +1277,7 @@ class AgentRun:
         self._started = monotonic()
         state = self._resume
         if state:
+            self._repairs = state.repairs
             self.calls = state.calls
             self._attempts, self._proposals = state.attempts, state.proposals
             self._dispatched, self._reused = state.dispatched, state.reused

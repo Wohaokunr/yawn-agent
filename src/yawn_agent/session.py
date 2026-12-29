@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .context import retain_history
 from .engine import Budget
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .engine import AgentResult, AgentRound
     from .events import Event
     from .model import Message, Model, ModelRequest, ToolCall
-    from .tools import Invocation, Tool, ToolOutput
+    from .tools import Invocation, Structured, Tool, ToolOutput
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +33,8 @@ class Agent:
     estimate_input: Callable[[ModelRequest], int] | None = None
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
     project: Callable[[Invocation, ToolOutput], str] | None = None
+
+    output: Structured[Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tools", tuple(self.tools))

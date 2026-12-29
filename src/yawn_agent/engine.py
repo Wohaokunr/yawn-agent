@@ -62,6 +62,7 @@ class AgentResult:
     proposals: int = 0
     dispatched: int = 0
     reused: int = 0
+    value: object = field(default=None, repr=False)
 
     def cost(self, input_rate: float, output_rate: float) -> float | None:
         """Prices per reported token. No guess when either counter is missing."""
