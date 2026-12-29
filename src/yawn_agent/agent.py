@@ -231,13 +231,24 @@ class AgentRun:
 
     @asynccontextmanager
     async def stream(
-        self, message: Message | str | None = None
+        self,
+        message: Message | str | None = None,
+        *,
+        answers: dict[str, bool | str] | None = None,
+        inference_only: bool = False,
     ) -> AsyncIterator[AsyncIterator[Event]]:
         """Own one run. Closing the context early cancels and joins the producer."""
         if self._used or self._stream is not None:
             raise RuntimeError("Run consumed")
+        resume = answers is not None or inference_only
+        if resume and message is not None:
+            raise ValueError("Cannot submit a new task while resuming")
         queue = self._stream = asyncio.Queue(maxsize=32)
-        task = asyncio.create_task(self.run(message))
+        task = asyncio.create_task(
+            self.resume(answers, inference_only=inference_only)
+            if resume
+            else self.run(message)
+        )
         try:
 
             async def visible() -> AsyncIterator[Event]:
@@ -420,6 +431,7 @@ class AgentRun:
         )
 
     async def _park(self, operations: tuple[ToolCall, ...] = ()) -> AgentResult:
+        await self._authorize()
         self.session.checkpoint = self._snapshot(operations)
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
@@ -981,7 +993,7 @@ class AgentRun:
         if self.review:
             before = call_key(item.call.name, item.arguments)
             wait = self.review(item)
-            if before != call_key(item.call.name, item.arguments):
+            if not self._live() or before != call_key(item.call.name, item.arguments):
                 raise _Revoked
         if not definition.writes or (wait and wait.kind == "ask"):
             return wait, ""

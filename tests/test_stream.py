@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
-from yawn_agent import Agent, ModelError, Reply, ToolCall, tool
+from yawn_agent import Agent, ModelError, Reply, ToolCall, Wait, tool
 
 
 class Flood:
@@ -131,6 +131,36 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[-1].status, "revoked")
         self.assertFalse(run.session.messages)
         self.assertFalse(wrote)
+
+    async def test_streamed_approval_and_clear_during_review(self):
+        effects = []
+
+        def save():
+            effects.append(1)
+            return "ok"
+
+        model = AsyncMock()
+        calls = Reply(tool_calls=(ToolCall("a", "save", "{}"),))
+        model.complete.side_effect = [calls, calls, Reply("done")]
+        reset = True
+
+        def review(_):
+            if reset:
+                session.clear()
+            return Wait("confirm", "save?", "v1")
+
+        session = Agent(model, [tool(save, writes=True)]).session(review=review)
+        first = await session.run("private")
+        self.assertEqual(first.reason, "revoked")
+        self.assertIsNone(session.checkpoint)
+        reset = False
+        (approval,) = (await session.run("save")).waiting
+        run = session.turn()
+        async with run.stream(answers={approval.id: True}) as events:
+            seen = [e async for e in events]
+        self.assertEqual([seen[0].kind, seen[-1].kind], ["resumed", "end"])
+        assert run.result
+        self.assertEqual((run.result.text, effects), ("done", [1]))
 
     async def test_stream_failure_raised_after_end(self):
         model = AsyncMock()
