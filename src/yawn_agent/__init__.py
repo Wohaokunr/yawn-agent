@@ -30,7 +30,6 @@ from .session import Agent, AgentSession
 from .team import Team, WorkerPool, cancel_and_join, ready_tasks, run_team
 from .tools import (
     CallCheck,
-    InvalidToolCall,
     Invocation,
     ReadCache,
     Structured,
@@ -43,7 +42,6 @@ from .tools import (
     call_key,
     decode_arguments,
     parse_arguments,
-    parse_batch,
     run_blocking,
     tool,
     unique_json_fields,
@@ -62,7 +60,6 @@ __all__ = [
     "ContextOverflow",
     "ContextWindow",
     "Event",
-    "InvalidToolCall",
     "Invocation",
     "Media",
     "Message",
@@ -98,7 +95,6 @@ __all__ = [
     "decode_arguments",
     "normalize_arguments",
     "parse_arguments",
-    "parse_batch",
     "ready_tasks",
     "run_blocking",
     "run_team",

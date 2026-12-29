@@ -437,16 +437,7 @@ class AgentRun(Generic[T]):
             receipt.delivered = True
         self._processed.clear()
 
-    def extend_rounds(self, limit: int) -> None:
-        """Extend a live run after discovery without changing the reusable definition."""
-        if type(limit) is not int or limit < 1:
-            raise ValueError("Invalid round limit")
-        if isinstance(self.agent, Agent) and limit > self._budget.rounds:
-            raise ValueError("Cannot expand an agent budget")
-        if limit > self._budget.rounds:
-            self._budget = replace(self._budget, rounds=limit)
-
-    def forget_reads(self, call_ids: set[str]) -> None:
+    def _forget_reads(self, call_ids: set[str]) -> None:
         """Allow a fresh read when the original tool output left the context."""
         self._reads = {
             key: source
@@ -716,7 +707,7 @@ class AgentRun(Generic[T]):
         # Providers may retain a request. Only the pending call owns a live binding.
         owner: AgentRun | None = self
         try:
-            if step.on_text is not None or step.current is not None:
+            if step.on_text is not None or step.current is not None or self.reads:
 
                 async def current() -> bool:
                     if owner is None or not owner._live():
@@ -732,8 +723,13 @@ class AgentRun(Generic[T]):
                     if owner is not None:
                         await owner._publish(text)
 
+                def forget_reads(call_ids: set[str]) -> None:
+                    if owner is not None:
+                        owner._forget_reads(call_ids)
+
                 step = replace(
                     step,
+                    forget_reads=forget_reads if self.reads else None,
                     current=current if step.current is not None else None,
                     on_text=publish if step.on_text else None,
                 )
@@ -848,6 +844,7 @@ class AgentRun(Generic[T]):
                 else None,
                 self.current,
                 minimum(remaining, budget.max_output_tokens),
+                settled_tools=self._settled,
             )
             step, message = await self._request(step, feedback)
             await self._emit(
@@ -959,7 +956,7 @@ class AgentRun(Generic[T]):
         if compressed:
             if self._reads:
                 retained = {id(m) for m in selected if m.role == "tool"}
-                self.forget_reads(
+                self._forget_reads(
                     {
                         m.call_id
                         for m in self._pending
@@ -1068,10 +1065,15 @@ class AgentRun(Generic[T]):
             )
         else:
             assert self.agent.replay is not None
-            self.agent.replay(reply, tuple(outputs))
-            if self.agent.after_batch is not None:
-                await self.agent.after_batch()
+            commit = self.agent.replay(reply, tuple(outputs))
+            if commit is not None:
+                limit = await commit
                 await self._authorize()
+                if limit is not None:
+                    if type(limit) is not int or limit < 1:
+                        raise ValueError("Invalid round limit")
+                    if limit > self._budget.rounds:
+                        self._budget = replace(self._budget, rounds=limit)
 
     async def _invoke(
         self, item: Invocation, write_key: str = "", review: Wait | None = None

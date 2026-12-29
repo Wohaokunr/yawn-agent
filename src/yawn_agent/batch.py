@@ -33,12 +33,13 @@ class RunPlan:
     complete: Callable[[AgentRound], Awaitable[Reply | None]]
     budget: Budget = field(default_factory=Budget)
     execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
-    replay: Callable[[Reply, tuple[str, ...]], None] | None = None
+    replay: Callable[[Reply, tuple[str, ...]], Awaitable[int | None] | None] | None = (
+        None
+    )
     preflight: Callable[[Invocation], bool | ToolOutput | dict[str, object]] | None = (
         None
     )
     repair: Callable[[ToolCall, str], str] | None = None
-    after_batch: Callable[[], Awaitable[None]] | None = None
     final_tools: frozenset[str] = frozenset()
     control_tools: frozenset[str] = frozenset()
 

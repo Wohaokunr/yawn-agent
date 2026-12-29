@@ -39,6 +39,10 @@ class AgentRound:
         default=None, repr=False, compare=False
     )
     max_output_tokens: int | None = None
+    settled_tools: frozenset[str] = frozenset()
+    forget_reads: Callable[[set[str]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

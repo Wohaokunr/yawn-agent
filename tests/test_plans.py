@@ -102,15 +102,18 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             return ToolOutput("ok", stop=item.call.name == "send")
 
         async def complete(step):
-            if step.index == 1:
-                run.extend_rounds(4)
+            if step.index == 2:
+                self.assertFalse(step.final)
+                self.assertEqual(step.settled_tools, {"other"})
             return next(replies)
 
         def observer(event):
             raise ValueError
 
-        async def settle():
+        async def settle(reply, values):
+            replayed.append((reply, values))
             settled.append(len(replayed))
+            return 4
 
         run = AgentRun(
             RunPlan(
@@ -121,8 +124,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                     ToolOutput("not_allowed") if item.call.name == "hidden" else True
                 ),
                 repair=lambda call, reason: reason,
-                replay=lambda reply, values: replayed.append((reply, values)),
-                after_batch=settle,
+                replay=settle,
             ),
             reads=ReadCache(
                 lambda name, args: call_key(name, args) if name == "read" else None,
@@ -159,7 +161,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         execute.assert_awaited_once()
 
     async def test_settlement_needs_successful_replay_and_commit(self):
-        async def commit():
+        async def commit(*_):
             self.assertFalse(run.settled_tools)
             raise OSError
 
@@ -168,8 +170,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                 complete=AsyncMock(return_value=batch("read")),
                 preflight=lambda _: True,
                 execute=AsyncMock(return_value=ToolOutput("ok")),
-                replay=lambda *_: None,
-                after_batch=commit,
+                replay=commit,
             )
         )
         with self.assertRaises(OSError):
@@ -184,8 +185,8 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             complete = AsyncMock(side_effect=[calls, Reply("done")])
             permit = AsyncMock(return_value=True)
             execute = AsyncMock(return_value=ToolOutput("confirm"))
-            replay = Mock()
-            settle = AsyncMock()
+            settle = AsyncMock(return_value=None)
+            replay = Mock(side_effect=lambda *_: settle())
             gate = {"model": complete, "permit": permit, "tool": execute}[close_at]
             run = AgentRun(
                 RunPlan(
@@ -193,7 +194,6 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                     execute=execute,
                     preflight=lambda _: True,
                     replay=replay,
-                    after_batch=settle,
                 ),
                 permit=permit,
                 stop_tools=lambda gate=gate: gate.await_count > 0,
@@ -218,13 +218,13 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             continuation=object(),
         )
         execute = AsyncMock(return_value=ToolOutput("received"))
-        replay, settle = Mock(), AsyncMock()
+        settle = AsyncMock(return_value=None)
+        replay = Mock(side_effect=lambda *_: settle())
         plan = RunPlan(
             complete=AsyncMock(return_value=calls),
             execute=execute,
             preflight=lambda _: True,
             replay=replay,
-            after_batch=settle,
         )
         run = AgentRun(plan, permit=AsyncMock(side_effect=[True, False]))
         self.assertEqual((await run.run()).reason, "stopped")
@@ -292,7 +292,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
 
     async def test_call_limit_keeps_only_explicit_control_tools_available(self):
         execute = AsyncMock(return_value=ToolOutput("ok"))
-        replay = Mock()
+        replay = Mock(return_value=None)
         complete = AsyncMock(
             side_effect=[
                 batch("read", "write", "progress"),
@@ -407,3 +407,30 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(result)
         self.assertTrue(drained.is_set())
+
+    async def test_round_scoped_cache_invalidation_expires_on_return(self):
+        steps = []
+        execute = AsyncMock(return_value=ToolOutput("data"))
+
+        async def complete(step):
+            steps.append(step)
+            if step.index == 1:
+                steps[0].forget_reads({"0"})  # no authority after completion
+            elif step.index == 2:
+                step.forget_reads({"0"})
+            elif step.index == 3:
+                return Reply("ok")
+            return Reply(tool_calls=(ToolCall(str(step.index), "read", "{}"),))
+
+        result = await AgentRun(
+            RunPlan(
+                complete=complete,
+                execute=execute,
+                preflight=lambda _: True,
+                replay=lambda *_: None,
+            ),
+            reads=ReadCache(call_key, lambda _: "cached"),
+        ).run()
+        self.assertEqual(
+            (result.dispatched, result.reused, execute.await_count), (2, 1, 2)
+        )
