@@ -1,5 +1,8 @@
 import asyncio
+import gc
+import sys
 import unittest
+import weakref
 
 from yawn_agent import (
     Agent,
@@ -19,6 +22,21 @@ CALL = ToolCall("call_1", "test", "{}")
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.implementation.name == "cpython", "reference counting")
+    async def test_completed_chat_releases_model_without_cyclic_collection(self):
+        class Offline:
+            async def complete(self, request):
+                return Reply("done")
+
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        model = Offline()
+        ref = weakref.ref(model)
+        self.assertEqual((await Agent(model).session().run("hello")).text, "done")
+        del model
+        self.assertIsNone(ref())
+
     async def test_sessions_and_reuse(self):
         class Echo:
             async def complete(self, request: ModelRequest) -> Reply:

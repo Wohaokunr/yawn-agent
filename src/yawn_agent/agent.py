@@ -118,7 +118,7 @@ class AgentRun:
     _tokens: int | None = field(default=0, init=False)
     _inference_only: bool = field(default=False, init=False)
     _round_limit: int = field(init=False, repr=False)
-    _plan: ToolPlan = field(init=False, repr=False)
+    _plan: ToolPlan = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._epoch = self.session._epoch
@@ -131,14 +131,6 @@ class AgentRun:
         if isinstance(self.agent, Agent):
             self._tools = {}
             self.activate(*self.active_groups)
-            self._plan = ToolPlan(
-                execute=self._handle,
-                preflight=self._accepts,
-                replay=self._append,
-                budget=budget,
-            )
-        else:
-            self._plan = self.agent
 
     def child(
         self,
@@ -1520,6 +1512,17 @@ class AgentRun:
             raise ValueError("Session scope changed")
         if not self.dry_run:
             self.session._scope = self.scope
+        # Bound callbacks keep the entire session alive. Own them only while running.
+        self._plan = (
+            self.agent
+            if isinstance(self.agent, RunPlan)
+            else ToolPlan(
+                execute=self._handle,
+                preflight=self._accepts,
+                replay=self._append,
+                budget=self.agent.budget,
+            )
+        )
         self.session._running = self
         self._used = True
         self._started = monotonic()
@@ -1591,6 +1594,7 @@ class AgentRun:
             ):
                 self.session.checkpoint = self._snapshot(self._suffix)
             self._closed = True
+            del self._plan
             self._owner = None
             for item in self._inputs:
                 item.receipt._settle(
