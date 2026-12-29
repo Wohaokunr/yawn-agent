@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 — local candidate
+
+Delegate stream collection, cleanup and assistant message encoding to yawn-inference. Preserve typed requests, prepared prompts and private replay state.
+
 ## 0.4.2 — local candidate
 
 Forward ModelRequest.current to the inference transport so delayed retries obey the original grant.

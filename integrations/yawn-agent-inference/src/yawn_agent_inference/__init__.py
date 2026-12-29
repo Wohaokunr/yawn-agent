@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -11,7 +10,8 @@ from yawn_inference import (
     Completion,
     InferenceError,
     Request,
-    StreamCollector,
+    assistant_payload,
+    collect_stream,
     message_result,
 )
 
@@ -66,21 +66,12 @@ def assistant_message(
     reply: Reply, *, include_reasoning: bool = False
 ) -> dict[str, Any]:
     """Carry opaque state even when a tool-enabled turn ended with text."""
-    data: dict[str, Any] = {"role": "assistant", "content": reply.content or None}
-    if reply.tool_calls:
-        data["tool_calls"] = [
-            {
-                "id": call.id,
-                "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments},
-            }
-            for call in reply.tool_calls
-        ]
-    if reply.continuation is None:
-        return data
-    from yawn_inference.openai import assistant_turn
-
-    return assistant_turn(reply.continuation, data, include_reasoning=include_reasoning)
+    return assistant_payload(
+        reply.content or "",
+        ((c.id, c.name, c.arguments) for c in reply.tool_calls),
+        continuation=reply.continuation,
+        include_reasoning=include_reasoning,
+    )
 
 
 def replay_batch(
@@ -167,13 +158,8 @@ class InferenceModel:
         try:
             if not self.streaming and on_text is None:
                 return reply(await self.client.complete(data, route=self.route))
-            collector = StreamCollector()
-            async with aclosing(self.client.stream(data, route=self.route)) as stream:
-                async for delta in stream:
-                    collector.feed(delta)
-                    if delta.text and on_text is not None:
-                        await on_text(delta.text)
-            return reply(collector.result())
+            stream = self.client.stream(data, route=self.route)
+            return reply(await collect_stream(stream, on_text=on_text))
         except InferenceError as exc:
             raise ModelError(exc.kind) from exc
 
