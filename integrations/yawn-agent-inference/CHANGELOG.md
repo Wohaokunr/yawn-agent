@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0rc2 — local candidate
+
+Forward total token allowance and estimated input separately from the output ceiling. Return metered budget and usage_missing outcomes to the agent. Requires yawn-agent>=0.7.0rc4,<0.8 and yawn-inference>=0.1.13,<0.2.
+
 ## 0.7.0rc1 — local candidate
 
 Report transport attempts on replies and classified errors. Preserve the caller's attempt observer. Requires yawn-agent>=0.7.0rc1,<0.8 and yawn-inference>=0.1.11,<0.2.

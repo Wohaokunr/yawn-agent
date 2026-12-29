@@ -8,7 +8,7 @@ The model forwards each run's access check to the transport. It stays local even
 
 `ModelRequest.max_output_tokens` limits one response. The adapter uses the lower of that limit and the remaining task allowance, including for callers that set only `remaining_tokens`. Without a reliable input estimate the request can still exceed a task budget. `Reply.tokens`, `input_tokens` and `output_tokens` report available counts independently. Missing counts remain `None`.
 
-Version 0.7.0rc1 requires `yawn-agent>=0.7.0rc1,<0.8` and `yawn-inference>=0.1.11,<0.2`. The adapter reports explicit transport attempts separately from reasoning rounds, including protocol fallback and retries. On a classified failure, `ModelError` exposes the same three counters. The agent charges them before saving recovery state. If a write succeeded and only the final answer is missing, use `await session.resume(inference_only=True)` after verifying the task can continue. A missing total with a task token cap stops recovery with `usage_missing`. Keep the client's cumulative counters separate from task totals.
+Version 0.7.0rc2 requires `yawn-agent>=0.7.0rc4,<0.8` and `yawn-inference>=0.1.13,<0.2`. The adapter reports explicit transport attempts separately from reasoning rounds, including protocol fallback and retries. On a classified failure, `ModelError` exposes the same three counters. The agent charges them before saving recovery state. If a write succeeded and only the final answer is missing, use `await session.resume(inference_only=True)` after verifying the task can continue. A missing total with a task token cap stops recovery with `usage_missing`. Keep the client's cumulative counters separate from task totals.
 
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
@@ -76,9 +76,12 @@ Use `await InferenceModel(endpoint, route=task).complete(request)` with a native
 `yawn_inference.Request` when the application already builds a chat transcript.
 The adapter skips message translation and maps the normalized result to one
 `Reply`. Bind a fresh `Endpoint` per exchange and pass the current round's
-access check into `Request.current`. When using a run token budget, pass
-`max_tokens=step.remaining_tokens` on the prepared request. Typed requests forward
-both fields automatically.
+access check into `Request.current`. For a prepared request pass
+`token_budget=step.remaining_tokens` and `max_tokens=step.max_output_tokens`.
+Supply `input_reserve` when the host knows the input estimate. Typed requests
+forward all three. A capped Client stops retries on missing usage or when the
+same input cannot fit again. The adapter maps these limits to metered
+`usage_missing` and `budget` replies.
 
 `replay_batch(messages, reply, outputs)` appends an assistant turn and one text
 output per call in the original order. Incomplete batches, missing or duplicate
