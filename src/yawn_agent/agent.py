@@ -9,6 +9,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from .batch import Batch, RunPlan, prepare
 from .budget import Exhausted, SharedBudget, accumulate, minimum
 from .checkpoint import Checkpoint, Pending, Wait
 from .context import ContextOverflow, ContextWindow
@@ -18,14 +19,11 @@ from .model import Message, ModelError, ModelRequest, Reply
 from .team import cancel_and_join
 from .tools import (
     CallCheck,
-    InvalidToolCall,
     Invocation,
     ReadCache,
     ToolLimits,
     ToolOutput,
-    accept_calls,
     call_key,
-    parse_batch,
 )
 
 if TYPE_CHECKING:
@@ -51,37 +49,6 @@ class Agent:
         object.__setattr__(self, "tools", tuple(self.tools))
         if len({item.spec.name for item in self.tools}) != len(self.tools):
             raise ValueError("Duplicate tool definition")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RunPlan:
-    """A prepared model context, e.g. a host-owned multimodal transcript.
-
-    The model callback supplies one reply. The runtime owns validation, dispatch,
-    authorization, budgets and correlation. Replay receives only settled calls.
-    """
-
-    complete: Callable[[AgentRound], Awaitable[Reply | None]]
-    budget: Budget = field(default_factory=Budget)
-    execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
-    replay: Callable[[Reply, tuple[str, ...]], None] | None = None
-    preflight: Callable[[Invocation], bool | ToolOutput | dict[str, object]] | None = (
-        None
-    )
-    repair: Callable[[ToolCall, str], str] | None = None
-    after_batch: Callable[[], Awaitable[None]] | None = None
-    final_tools: frozenset[str] = frozenset()
-    control_tools: frozenset[str] = frozenset()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "final_tools", frozenset(self.final_tools))
-        object.__setattr__(self, "control_tools", frozenset(self.control_tools))
-        if self.control_tools and self.repair is None:
-            raise ValueError("Bind a repair response for calls beyond the budget")
-        if (self.execute is None) != (self.replay is None):
-            raise ValueError("Tool execution and replay must be bound together")
-        if self.execute is not None and self.preflight is None:
-            raise ValueError("Bind a preflight validator for executable tools")
 
 
 @dataclass(slots=True)
@@ -146,6 +113,7 @@ class AgentRun:
     _input: int | None = field(default=0, init=False)
     _output: int | None = field(default=0, init=False)
     _step: int = field(default=0, init=False)
+    _owner: asyncio.Task | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False)
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
@@ -323,6 +291,12 @@ class AgentRun:
             raise ValueError("Use the plan owner's native transcript")
         receipt = Receipt(self.run_id)
         self._inputs.append(Input(kind, text, receipt))
+        if (
+            kind in {"cancel", "revoke"}
+            and self._owner
+            and self._owner is not asyncio.current_task()
+        ):
+            self._owner.cancel()
         return receipt
 
     def _control(self) -> str:
@@ -378,11 +352,21 @@ class AgentRun:
 
     async def _publish(self, text: str) -> None:
         await self._authorize()
-        if self._redirect():
+        if any(
+            i.kind in {"pause", "correct", "cancel", "revoke"}
+            and i.receipt.status == "pending"
+            for i in self._inputs
+        ):
             return
         if self._stream is not None:
             self._stream.put_nowait(
-                Event("text", self._step, run_id=self.run_id, text=text)
+                Event(
+                    "text",
+                    self._step,
+                    run_id=self.run_id,
+                    parent_id=self._parent.run_id if self._parent else "",
+                    text=text,
+                )
             )
         if self.on_text is not None:
             await self.on_text(text)
@@ -508,6 +492,7 @@ class AgentRun:
         return message
 
     async def _run(self) -> AgentResult:
+        self._owner = asyncio.current_task()
         budget = self._plan.budget
         state = self._resume
         rounds = state.rounds if state else 0
@@ -518,7 +503,9 @@ class AgentRun:
         def end(reason: str, text: str = "") -> AgentResult:
             return AgentResult(text, reason == "budget", reason, rounds, tokens)
 
-        async def dispatch(message: Reply, step: AgentRound, batch):
+        async def dispatch(
+            message: Reply, step: AgentRound, batch: Batch
+        ) -> AgentResult | None:
             before = self.calls
             try:
                 if terminal := await self._execute(message, step, batch):
@@ -527,7 +514,9 @@ class AgentRun:
                 return end("budget")
             if self._control() == "cancel":
                 return end("cancelled")
-            if self._answers and not self._redirect():
+            if self._redirect():
+                self._answers = ()
+            if self._answers:
                 return self._park(
                     rounds,
                     tokens,
@@ -583,10 +572,7 @@ class AgentRun:
                 and not self.dry_run
                 else None,
                 self.current,
-                min(
-                    (v for v in (remaining, budget.max_output_tokens) if v is not None),
-                    default=None,
-                ),
+                minimum(remaining, budget.max_output_tokens),
             )
             if (
                 self.shared
@@ -638,6 +624,10 @@ class AgentRun:
                     not self.shared.remaining_tokens and message.tool_calls
                 ):
                     return end("budget")
+            if not message.tool_calls and (
+                message.finish != "stop" or not message.content.strip()
+            ):
+                return end("empty" if message.finish == "stop" else "invalid_calls")
             self._consume(injected)
             if self._control() == "cancel":
                 return end("cancelled")
@@ -658,8 +648,6 @@ class AgentRun:
                         return end("budget")
                     continue
                 checks, batch, reason = self._prepare(message, step, seen)
-                for check in checks:
-                    self._emit("validated", step.index, check.call, check.schema)
                 if self.dry_run:
                     for call in calls:
                         self._record(Event("planned", step.index, call.id, call.name))
@@ -677,11 +665,9 @@ class AgentRun:
                 if outcome := await dispatch(message, step, batch):
                     return outcome
                 continue
-            if message.finish != "stop":
-                return end("invalid_calls")
             text = (message.content or "").strip()
             if self.dry_run:
-                return end("preview" if text else "empty", text)
+                return end("preview", text)
             if not step.final and self.regenerate is not None and self.regenerate(text):
                 if remaining == 0:
                     return end("budget")
@@ -690,7 +676,7 @@ class AgentRun:
                 self._pending.append(
                     Message("assistant", text, continuation=message.continuation)
                 )
-            return end("stop" if text else "empty", text)
+            return end("stop", text)
         return end("budget")
 
     async def _complete(self, step: AgentRound) -> Reply:
@@ -800,7 +786,7 @@ class AgentRun:
             self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         self._record(Event("tool", item.step.index, item.call.id, name))
-        if self._epoch != self.session._epoch:
+        if self._epoch != self.session._epoch or self._control() == "revoke":
             raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
@@ -851,9 +837,11 @@ class AgentRun:
         )
         self._last_issue = key
 
-    def _prepare(self, reply: Reply, step: AgentRound, seen: set[str]):
+    def _prepare(
+        self, reply: Reply, step: AgentRound, seen: set[str]
+    ) -> tuple[tuple[CallCheck, ...], Batch, str]:
         """A single pure binding/validation pass shared by previews and dispatch."""
-        plan, calls = self._plan, reply.tool_calls
+        plan = self._plan
         limits = plan.budget.batch
         if self.shared:
             shared_limits = self.shared.limit.batch
@@ -872,125 +860,33 @@ class AgentRun:
             if isinstance(self.agent, Agent)
             else self.allowed_tools
         )
-        checks = [
-            CallCheck(
-                c,
-                visible=isinstance(c.name, str) and c.name in allowed
-                if allowed is not None
-                else None,
-            )
-            for c in calls
-        ]
-        batch: list[tuple[Invocation, ToolOutput | None]] = []
-
-        def reject(reason: str = "invalid_calls"):
-            return (
-                tuple(
-                    replace(c, reason="batch_rejected") if c.ready else c
-                    for c in checks
-                ),
-                batch,
-                reason,
-            )
-
-        if not accept_calls(calls, seen, limits):
-            issue = "budget" if len(calls) > limits.calls else "invalid_calls"
-            checks = [replace(c, reason=issue) for c in checks]
-            return reject(issue)
-        if (
-            step.remaining_calls is not None
-            and len(calls) > step.remaining_calls
-            and not plan.control_tools
-        ):
-            checks = [replace(c, reason="budget") for c in checks]
-            return reject("budget")
-        if any(c.visible is False for c in checks):
-            for i, check in enumerate(checks):
-                if check.visible is False:
-                    self._record(Event("denied", step.index, check.call.id))
-                    checks[i] = replace(check, reason="unavailable")
-                else:
-                    checks[i] = replace(check, reason="batch_rejected")
-            return reject()
-        try:
-            arguments = parse_batch(calls)
-        except InvalidToolCall as exc:
-            self._record(Event("invalid", step.index, calls[exc.index].id))
-            for i, check in enumerate(checks):
-                checks[i] = replace(
-                    check, reason="invalid_args" if i == exc.index else "batch_rejected"
-                )
-            if self.dry_run or plan.repair is None:
-                return reject()
-            for i, check in enumerate(checks):
-                item = Invocation(check.call, {}, step, i, self.calls + i + 1)
-                batch.append(
-                    (
-                        item,
-                        ToolOutput(
-                            plan.repair(check.call, check.reason), status="invalid"
-                        ),
+        checks, batch, reason = prepare(
+            plan,
+            reply,
+            step,
+            seen,
+            allowed=allowed,
+            limits=limits,
+            offset=self.calls,
+            preview=self.dry_run,
+        )
+        for check in checks:
+            if check.reason in {"unavailable", "invalid_args"}:
+                self._record(
+                    Event(
+                        "denied" if check.reason == "unavailable" else "invalid",
+                        step.index,
+                        check.call.id,
                     )
                 )
-            return tuple(checks), batch, ""
-
-        invalid = False
-        over = False
-        rejected = False
-        for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
-            call = check.call
-            item = Invocation(
-                call, values, step, i, self.calls + i + 1, reply.content, values
-            )
-            decision = plan.preflight(item) if plan.preflight else None
-            if isinstance(decision, dict):
-                item = replace(item, arguments=decision)
-                decision = True
-            rejection = None
-            if decision is True:
-                checks[i] = replace(
-                    check, arguments=item.arguments, schema="valid", reason="ready"
-                )
-            elif isinstance(decision, ToolOutput):
-                rejection = decision
-                denied = decision.status != "invalid"
-                checks[i] = replace(
-                    check,
-                    rejection=decision,
-                    permission="denied" if denied else "unchecked",
-                    schema="unchecked" if denied else "invalid",
-                    reason="denied" if denied else "invalid_args",
-                )
-                rejected = True
-            elif decision is not None or not self.dry_run:
-                checks[i] = replace(check, reason="invalid_args", schema="invalid")
-                self._record(Event("invalid", step.index, call.id))
-                invalid = True
-            if (
-                step.remaining_calls is not None
-                and i >= step.remaining_calls
-                and call.name not in plan.control_tools
-            ):
-                checks[i] = replace(checks[i], reason="budget")
-                if not plan.control_tools or self.dry_run:
-                    over = True
-                elif rejection is None:
-                    assert plan.repair
-                    rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
-            batch.append((item, rejection))
-        if over or invalid:
-            return reject("budget" if over else "invalid_calls")
-        return (
-            tuple(checks),
-            batch,
-            "invalid_calls" if self.dry_run and rejected else "",
-        )
+            self._emit("validated", step.index, check.call, check.schema)
+        return checks, batch, reason
 
     async def _execute(
         self,
         reply: Reply,
         step: AgentRound,
-        batch: list[tuple[Invocation, ToolOutput | None]],
+        batch: Batch,
     ) -> str:
         if self._plan.execute is None:
             return "invalid_calls"
@@ -1139,8 +1035,8 @@ class AgentRun:
             self._input, self._output = state.input_tokens, state.output_tokens
             self._started -= state.elapsed
             self.session.checkpoint = None
-        self._emit("resumed" if state else "start", state.rounds if state else 0)
         try:
+            self._emit("resumed" if state else "start", state.rounds if state else 0)
             if isinstance(message, str):
                 message = Message("user", message)
             self._pending = (
@@ -1156,7 +1052,7 @@ class AgentRun:
                 left = self.shared.limit.seconds - (monotonic() - self.shared.started)
                 timeout = min(timeout, left) if timeout is not None else left
             result = await asyncio.wait_for(self._run(), timeout=timeout)
-            if self._epoch != self.session._epoch:
+            if self._epoch != self.session._epoch or self._control() == "revoke":
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
                 self.session.messages[:] = [
@@ -1170,25 +1066,38 @@ class AgentRun:
                 result, input_tokens=self._input, output_tokens=self._output
             )
             return self.result
-        except _Revoked:
+        except (_Revoked, asyncio.CancelledError) as exc:
             self.session.checkpoint = None
-            self._emit("revoked", self._step)
+            revoked = isinstance(exc, _Revoked) or self._control() == "revoke"
+            why = "revoked" if revoked else "cancelled"
+            self._emit(why, self._step)
+            if not revoked and self._control() != "cancel":
+                raise
             self.result = AgentResult(
-                reason="revoked", rounds=sum(e.kind == "model" for e in self.events)
+                reason=why,
+                rounds=(state.rounds if state else 0)
+                + sum(e.kind == "model" for e in self.events),
             )
             return self.result
-        except BaseException as exc:
+        except BaseException:
             self._emit(
-                "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                "failed",
                 self._step,
             )
             raise
         finally:
             self._closed = True
+            self._owner = None
             for item in self._inputs:
                 item.receipt._settle(
                     "processed"
-                    if item.kind == self._control() and self.result
+                    if self.result
+                    and {
+                        "pause": "paused",
+                        "cancel": "cancelled",
+                        "revoke": "revoked",
+                    }.get(item.kind)
+                    == self.result.reason
                     else "unconsumed"
                 )
             self._inputs.clear()

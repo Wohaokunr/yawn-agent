@@ -461,3 +461,23 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             session.reconcile("wrong")
         session.reconcile("op")
         self.assertEqual((await AgentRun(agent, session).run("check")).text, "verified")
+
+    async def test_revoke_while_model_blocked_settles_input_receipts(self):
+        import asyncio
+
+        entered = asyncio.Event()
+
+        class Blocked:
+            async def complete(self, request):
+                entered.set()
+                await asyncio.Event().wait()
+
+        run = AgentRun(Agent(Blocked()))
+        task = asyncio.create_task(run.run("work"))
+        await entered.wait()
+        note = run.steer("added")
+        revoke = run.steer(kind="revoke")
+        self.assertEqual((await asyncio.wait_for(task, 1)).reason, "revoked")
+        self.assertEqual(await note.wait(), "unconsumed")
+        self.assertEqual(await revoke.wait(), "processed")
+        self.assertFalse(run.session.messages)

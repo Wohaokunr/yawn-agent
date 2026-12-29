@@ -43,10 +43,11 @@ class Tool:
 
     def restrict(self, **choices: list[object]) -> Tool:
         """Narrow scalar arguments for both display and dispatch."""
-        schema = self.spec.parameters
+        schema: dict[str, Any] = self.spec.parameters
         for name, values in choices.items():
             prop = schema["properties"][name]
-            if not all(compile_schema(prop)(value) for value in values):
+            valid = compile_schema(prop)
+            if not all(valid(value) for value in values):
                 raise ValueError(f"Cannot widen {name}")
             if "default" in prop and prop["default"] not in values:
                 raise ValueError(f"Default outside allowed values for {name}")
@@ -76,6 +77,7 @@ def tool(
     function: Callable[..., Any],
     *,
     group: str = "",
+    version: str | None = None,
     writes: bool = False,
     parallel_safe: bool = False,
     discoverable: bool = True,
@@ -119,6 +121,7 @@ def tool(
         spec,
         execute,
         group=group,
+        version=version or uuid4().hex,
         writes=writes,
         parallel_safe=parallel_safe,
         discoverable=discoverable,

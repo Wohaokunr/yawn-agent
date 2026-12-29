@@ -1,6 +1,7 @@
 """Public API for independent agent definitions, sessions and runs."""
 
-from .agent import Agent, AgentRun, AgentSession, RunPlan
+from .agent import Agent, AgentRun, AgentSession
+from .batch import RunPlan
 from .budget import SharedBudget
 from .checkpoint import Checkpoint, Pending, Wait
 from .context import (
