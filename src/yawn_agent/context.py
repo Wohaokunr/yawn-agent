@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+from .model import Message
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -182,3 +184,152 @@ def compact_tools(
     if compacted and on_compact is not None:
         on_compact(compacted)
     return changed
+
+
+class ContextOverflow(ValueError):
+    """The model view cannot preserve its required inputs within the window."""
+
+
+def _chars(message: Message) -> int:
+    return (
+        len(message.text)
+        + len(message.call_id)
+        + sum(len(c.id) + len(c.name) + len(c.arguments) for c in message.calls)
+        + sum(len(m.source) + len(m.format) for m in message.media)
+    )
+
+
+def _units(
+    messages: tuple[Message, ...], boundary: int
+) -> tuple[list[list[int]], list[range]]:
+    """Find whole history turns and settled tool exchanges in one pass."""
+    turns: list[list[int]] = []
+    batches: list[range] = []
+    turn: list[int] = []
+    index = 0
+    while index < len(messages):
+        item = messages[index]
+        if item.role in {"system", "developer"}:
+            index += 1
+            continue
+        if item.role == "tool":
+            raise ContextOverflow("Unpaired tool result")
+        if (
+            item.role == "user"
+            and turn
+            and (index == boundary or messages[turn[-1]].role != "user")
+        ):
+            if turn[-1] < boundary:
+                turns.append(turn)
+            turn = []
+        end = index + 1
+        if item.calls:
+            pending = {call.id for call in item.calls}
+            if (
+                item.role != "assistant"
+                or "" in pending
+                or len(pending) != len(item.calls)
+            ):
+                raise ContextOverflow("Invalid tool batch")
+            while end < len(messages) and messages[end].role == "tool":
+                call_id = messages[end].call_id
+                if call_id not in pending:
+                    raise ContextOverflow("Unpaired tool result")
+                pending.remove(call_id)
+                end += 1
+            if pending:
+                # Never move a split across an outstanding request.
+                boundary = min(boundary, index)
+            else:
+                batches.append(range(index, end))
+        turn.extend(range(index, end))
+        index = end
+    # The last turn may itself be the active request (e.g. run with no new input).
+    return turns, batches
+
+
+def _shorten(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return clip_message(text, limit - 1) if limit > 1 else "…"
+
+
+@dataclass(frozen=True, slots=True)
+class ContextWindow:
+    """Bound visible characters, including call arguments and media references.
+
+    The host owns the full transcript and permission state. The optional summary
+    receives only evicted messages without attachments or private continuations.
+    """
+
+    chars: int
+    tool_chars: int = 4000
+    summarize: Callable[[tuple[Message, ...]], str] | None = None
+
+    def __post_init__(self) -> None:
+        if any(type(n) is not int or n <= 0 for n in (self.chars, self.tool_chars)):
+            raise ValueError("Context limits must be positive integers")
+
+    def fit(
+        self, messages: tuple[Message, ...], *, protected_from: int
+    ) -> tuple[Message, ...]:
+        """Keep current inputs, instructions, unfinished batches and latest exchange."""
+        if type(protected_from) is not int or not 0 <= protected_from <= len(messages):
+            raise ValueError("Invalid context boundary")
+        turns, batches = _units(messages, protected_from)
+        rows = list(messages)
+        total = sum(map(_chars, rows))
+
+        def shrink(index: int, limit: int) -> None:
+            nonlocal total
+            item = rows[index]
+            if len(item.text) > limit:
+                text = _shorten(item.text, limit)
+                rows[index] = replace(item, text=text, continuation=None)
+                total -= len(item.text) - len(text)
+
+        for batch in batches:
+            for index in batch[1:]:
+                shrink(index, self.tool_chars)
+        removed: set[int] = set()
+        for unit in (*turns, *batches[:-1]):
+            if total <= self.chars:
+                break
+            if unit[0] not in removed:
+                total -= sum(_chars(rows[i]) for i in unit)
+                removed.update(unit)
+        if total > self.chars and batches:
+            for index in batches[-1][1:]:
+                if total <= self.chars or index in removed:
+                    break
+                shrink(index, max(1, len(rows[index].text) - (total - self.chars)))
+        if total > self.chars:
+            raise ContextOverflow("Required messages exceed the character limit")
+        if not removed and all(a is b for a, b in zip(rows, messages)):
+            return messages
+
+        summary = None
+        marker = "[history] "
+        space = self.chars - total - len(marker)
+        if removed and self.summarize and space > 0:
+            history = tuple(
+                replace(rows[i], media=(), continuation=None) for i in sorted(removed)
+            )
+            text = self.summarize(history).strip()
+            if text:
+                summary = Message("assistant", marker + _shorten(text, space))
+
+        result = []
+        changed = False
+        for i, item in enumerate(rows):
+            if i in removed:
+                if summary is not None:
+                    result.append(summary)
+                    summary = None
+                changed = True
+                continue
+            changed |= item is not messages[i]
+            if changed and item.continuation is not None:
+                item = replace(item, continuation=None)
+            result.append(item)
+        return tuple(result)

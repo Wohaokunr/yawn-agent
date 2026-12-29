@@ -1,0 +1,107 @@
+import unittest
+
+from yawn_agent.context import ContextOverflow, ContextWindow
+from yawn_agent.model import Media, Message, ToolCall
+
+
+def batch(*ids):
+    return (
+        Message(
+            "assistant",
+            "",
+            calls=tuple(ToolCall(i, "read", "{}") for i in ids),
+            continuation=object(),
+        ),
+        *(Message("tool", "result", call_id=i) for i in ids),
+    )
+
+
+class ContextTests(unittest.TestCase):
+    def test_explicit_boundary_keeps_current_consecutive_inputs_together(self):
+        history = (
+            Message("user", "old" * 10),
+            Message("user", "part 1"),
+            Message("user", "part 2"),
+        )
+        self.assertEqual(ContextWindow(12).fit(history, protected_from=1), history[1:])
+        with self.assertRaises(ContextOverflow):
+            ContextWindow(11).fit(history, protected_from=1)
+
+    def test_prefix_stays_stable_and_oldest_whole_turn_leaves_first(self):
+        prefix = Message("system", "fixed")
+        old = (Message("user", "long" * 12), *batch("a", "b"))
+        recent = (
+            Message("user", "more"),
+            Message("assistant", "ok", continuation=object()),
+        )
+        current = (Message("user", "question"), Message("user", "details"))
+        history = (prefix, *old, *recent, *current)
+        self.assertIs(ContextWindow(200).fit(history, protected_from=7), history)
+        kept = ContextWindow(35).fit(history, protected_from=7)
+        self.assertEqual(kept, (prefix, *recent, *current))
+        self.assertIs(kept[0], prefix)
+        self.assertIsNone(kept[2].continuation)
+        self.assertIsNotNone(recent[1].continuation)
+        self.assertIs(ContextWindow(35).fit(kept, protected_from=3), kept)
+
+    def test_older_tool_exchanges_can_leave_without_dropping_active_inputs(self):
+        first = Message("user", "start")
+        change = Message("user", "instead")
+        latest = batch("c")
+        messages = (first, *batch("a", "b"), change, *latest)
+        result = ContextWindow(30).fit(messages, protected_from=0)
+        self.assertEqual(result, (first, change, *latest))
+        self.assertIsNone(result[2].continuation)
+        self.assertIsNotNone(latest[0].continuation)
+
+    def test_long_tool_results_have_strict_limits_and_keep_ids(self):
+        prefix = (Message("user", "x"), *batch("a", "b")[:1])
+        replies = (
+            Message("tool", "0123456789", call_id="b"),
+            Message("tool", "0123456789", call_id="a"),
+        )
+        result = ContextWindow(24, tool_chars=5).fit(
+            (*prefix, *replies), protected_from=0
+        )
+        self.assertEqual([m.call_id for m in result[-2:]], ["b", "a"])
+        self.assertEqual([len(m.text) for m in result[-2:]], [2, 5])
+        self.assertTrue(result[-1].text.endswith("89"))
+        self.assertIs(result[1], prefix[1])
+        self.assertEqual(replies[0].text, "0123456789")
+
+    def test_pending_exchange_cannot_be_evicted_or_partially_compacted(self):
+        active = (Message("user", "x"), *batch("a", "b")[:2], Message("user", "new"))
+        window = ContextWindow(32, tool_chars=2)
+        self.assertEqual(window.fit(active, protected_from=3), active)
+        with self.assertRaises(ContextOverflow):
+            ContextWindow(18).fit(active, protected_from=3)
+        with self.assertRaises(ContextOverflow):
+            window.fit((*active[:3], active[2]), protected_from=3)
+
+    def test_fixed_content_and_media_cannot_be_cut_to_fit(self):
+        image = Media("image", "image-reference")
+        messages = (Message("developer", "keep"), Message("user", "now", (image,)))
+        with self.assertRaises(ContextOverflow):
+            ContextWindow(20).fit(messages, protected_from=1)
+        self.assertIs(ContextWindow(24).fit(messages, protected_from=1), messages)
+        with self.assertRaises(ContextOverflow):
+            ContextWindow(5).fit(messages, protected_from=len(messages))
+
+    def test_summary_cannot_replace_instructions_or_see_private_continuations(self):
+        seen = []
+
+        def summarize(items):
+            seen.extend(items)
+            return "user agreed " * 20
+
+        prefix = Message("system", "fixed")
+        old = Message("user", "previous", (Media("file", "private" * 15),))
+        current = Message("user", "new")
+        history = (prefix, old, *batch("a"), current)
+        result = ContextWindow(40, summarize=summarize).fit(history, protected_from=4)
+        self.assertEqual((result[0], result[-1]), (prefix, current))
+        self.assertEqual(result[1].role, "assistant")
+        self.assertTrue(result[1].text.startswith("[history] "))
+        self.assertLessEqual(sum(len(m.text) for m in result), 40)
+        self.assertEqual([m.role for m in seen], ["user", "assistant", "tool"])
+        self.assertTrue(all(not m.media and m.continuation is None for m in seen))
