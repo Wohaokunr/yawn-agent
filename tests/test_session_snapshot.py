@@ -155,7 +155,7 @@ class SessionRecovery(IsolatedAsyncioTestCase):
         self.assertIsNone(restored.tokens)
         self.assertEqual(restored.remaining_tokens, 0)
         outcome = await Agent(model).session(shared=restored).run("retry")
-        self.assertEqual(outcome.reason, "budget")
+        self.assertEqual(outcome.reason, "usage_missing")
         model.complete.assert_awaited_once()
 
     async def test_lower_ceiling_keeps_spent_calls_but_hides_tools(self):

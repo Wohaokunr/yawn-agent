@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from inspect import iscoroutine
 from itertools import chain, islice
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
 
 from .batch import Batch, RunPlan, prepare
-from .budget import Exhausted, SharedBudget, accumulate
+from .budget import Exhausted, SharedBudget, _Usage
 from .checkpoint import (
     Checkpoint,
     Pending,
@@ -50,37 +50,6 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 U = TypeVar("U")
-
-
-@dataclass
-class _Usage:
-    """Cumulative task counters. Both checkpoint and result take the same snapshot."""
-
-    rounds: int = 0
-    calls: int = 0
-    attempts: int | None = 0
-    proposals: int = 0
-    dispatched: int = 0
-    reused: int = 0
-    tokens: int | None = 0
-    input_tokens: int | None = 0
-    output_tokens: int | None = 0
-
-    @classmethod
-    def restore(cls, state: Checkpoint) -> _Usage:
-        return cls(**{f.name: getattr(state, f.name) for f in fields(cls)})
-
-    def settle(self, reply: Reply | ModelError | None) -> None:
-        self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
-        self.tokens = accumulate(self.tokens, reply.tokens if reply else None)
-        self.input_tokens = accumulate(
-            self.input_tokens, reply.input_tokens if reply else None
-        )
-        self.output_tokens = accumulate(
-            self.output_tokens, reply.output_tokens if reply else None
-        )
-        if isinstance(reply, Reply):
-            self.proposals += len(reply.tool_calls)
 
 
 class _Revoked(Exception):
@@ -822,14 +791,6 @@ class AgentRun(Generic[T]):
         if self._writes:
             self._offered = self._tools
             await self._verify_writes()
-        remaining = None
-        if budget.tokens is not None:
-            if self._usage.tokens is None:
-                return self._result("usage_missing")
-            remaining = budget.tokens - self._usage.tokens
-            if remaining <= 0:
-                return self._result("budget")
-
         operations = state.operations if state and not inference_only else ()
         feedback = None
         while True:
@@ -842,13 +803,7 @@ class AgentRun(Generic[T]):
                     if control == "pause"
                     else self._result("cancelled")
                 )
-            if self._usage.rounds >= self._budget.rounds:
-                return self._result("budget")
-            calls_left = (
-                max(0, budget.tool_calls - self.calls)
-                if budget.tool_calls is not None
-                else None
-            )
+            remaining, calls_left = self._usage.offer(self._budget)
             if operations:
                 self._offered = self._tools
                 step = AgentRound(
@@ -892,12 +847,7 @@ class AgentRun(Generic[T]):
                 self.current,
                 minimum(remaining, budget.max_output_tokens),
             )
-            try:
-                step, message = await self._request(step, feedback)
-            except Exhausted:
-                return self._result("budget")
-            except ContextOverflow:
-                return self._result("context_limit")
+            step, message = await self._request(step, feedback)
             await self._emit(
                 "model_done",
                 status=message.finish if message else "unavailable",
@@ -909,10 +859,7 @@ class AgentRun(Generic[T]):
             await self._emit("budget", tokens=self._usage.tokens)
             if message.finish not in {"stop", "tool_calls", "function_call"}:
                 return self._result(message.finish)
-            if budget.tokens is not None and self._usage.tokens is not None:
-                remaining = budget.tokens - self._usage.tokens
-            if issue := self._usage_limit(bool(message.tool_calls)):
-                return self._result(issue)
+            self._usage.check(budget, self.shared, more=bool(message.tool_calls))
             if not message.tool_calls and (
                 message.finish != "stop" or not message.content.strip()
             ):
@@ -932,8 +879,6 @@ class AgentRun(Generic[T]):
             if self.dry_run:
                 return self._result("preview", text)
             if not step.final and self.regenerate is not None and self.regenerate(text):
-                if remaining == 0:
-                    return self._result("budget")
                 continue
             value = None
             if output := self._contract:
@@ -943,7 +888,6 @@ class AgentRun(Generic[T]):
                     if (
                         self._repairs >= output.repairs
                         or self._usage.rounds >= self._budget.rounds
-                        or remaining == 0
                     ):
                         return self._result("invalid_output")
                     self._repairs += 1
@@ -954,22 +898,6 @@ class AgentRun(Generic[T]):
                     Message("assistant", text, continuation=message.continuation)
                 )
             return self._result("stop", text, value=value)
-
-    def _usage_limit(self, more: bool) -> str:
-        for account in (self._usage, self.shared):
-            if account is None:
-                continue
-            cap = (
-                account.limit.tokens
-                if isinstance(account, SharedBudget)
-                else self._budget.tokens
-            )
-            if cap is not None:
-                if account.tokens is None:
-                    return "usage_missing"
-                if account.tokens > cap or (account.tokens == cap and more):
-                    return "budget"
-        return ""
 
     async def _tools_reply(
         self, message: Reply, step: AgentRound, *, resumed: bool = False
@@ -998,11 +926,8 @@ class AgentRun(Generic[T]):
         if reason:
             return self._result(reason)
         before = self.calls
-        try:
-            if terminal := await self._execute(message, step, batch):
-                return self._result(terminal)
-        except Exhausted:
-            return self._result("budget")
+        if terminal := await self._execute(message, step, batch):
+            return self._result(terminal)
         if self._control() == "cancel":
             return self._result("cancelled")
         if self._redirect():
@@ -1227,6 +1152,8 @@ class AgentRun(Generic[T]):
             raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
+        if self.shared:
+            self.shared.claim(1)
         self._usage.calls = max(self.calls, item.number)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
@@ -1242,6 +1169,8 @@ class AgentRun(Generic[T]):
                     self._writes.pop()
                     raise
                 await self._recheck(item, review, write_key)
+                if self.shared:
+                    self.shared.check()
                 if self._redirect():
                     self._settle_write(
                         item, write_key, "not_executed", dispatched=False
@@ -1431,6 +1360,7 @@ class AgentRun(Generic[T]):
             self._progress(item, "reused")
             return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
+            self._usage.check(self._budget, self.shared, more=True)
             if self.shared and not approval and request.kind == "external":
                 self.shared.claim(1)
             self._answers[call.id] = approval or Pending(call, request)
@@ -1475,8 +1405,6 @@ class AgentRun(Generic[T]):
             await self._emit("tool_done", call, approval.wait.kind)
             self._progress(item, "")
         else:
-            if self.shared:
-                self.shared.claim(1)
             result = await self._invoke(item, key, request)
         return result
 
@@ -1520,8 +1448,6 @@ class AgentRun(Generic[T]):
                 ):
                     end += 1
             if end > start + 1:
-                if self.shared:
-                    self.shared.claim(end - start)
                 self._usage.calls += end - start
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch[start:end]
@@ -1672,7 +1598,12 @@ class AgentRun(Generic[T]):
             with self.shared.active() if self.shared else nullcontext(None) as left:
                 timeout = minimum(timeout, left)
                 started = monotonic() if timeout is not None else 0
-                result = await bounded(self._run(inference_only), timeout)
+                try:
+                    result = await bounded(self._run(inference_only), timeout)
+                except Exhausted as exc:
+                    result = self._result(exc.reason)
+                except ContextOverflow:
+                    result = self._result("context_limit")
                 # Timed tasks yield back to the loop. Validators can also revoke access.
                 if self.current is not None and (
                     result.reason == "stop" or self._stream

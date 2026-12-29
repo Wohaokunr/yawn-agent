@@ -221,3 +221,96 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
                 SharedBudget.restore(
                     dict(account.snapshot(), format=version), limit=Budget()
                 )
+
+    async def test_exact_charge_closes_every_continuation(self):
+        from yawn_agent import RunPlan
+
+        for mode in ("note", "correct", "regenerate", "tool", "plan"):
+            for pooled in (False, True):
+                budget = Budget(tokens=5)
+                receipts, offers = [], []
+
+                async def complete(step):
+                    offers.append((step.remaining_tokens, step.max_output_tokens))
+                    if mode in {"note", "correct"}:
+                        receipts.append(run.steer("update", kind=mode))
+                    if mode == "tool":
+                        return Reply(
+                            tool_calls=(ToolCall("x", "save", "{}"),), tokens=5
+                        )
+                    return Reply("old", tokens=5)
+
+                def save():
+                    self.fail("Dispatched without a budget")
+
+                model = AsyncMock()
+                model.complete.side_effect = complete
+                agent = (
+                    RunPlan(complete=complete, budget=budget)
+                    if mode == "plan"
+                    else Agent(model, [tool(save, writes=True)], budget)
+                )
+                run = AgentRun(
+                    agent,
+                    shared=SharedBudget(budget) if pooled else None,
+                    regenerate=lambda _: True,
+                )
+                result = await run.run()
+                self.assertEqual(
+                    (offers, result.reason, result.tokens), ([(5, 5)], "budget", 5)
+                )
+                self.assertTrue(all(r.status == "unconsumed" for r in receipts))
+
+    async def test_tighter_resume_and_missing_usage_block_dispatch(self):
+        def save():
+            self.fail("No quota")
+
+        for charge, expected in ((2, "budget"), (None, "usage_missing")):
+            model = AsyncMock()
+            model.complete.return_value = Reply(
+                tool_calls=(ToolCall("x", "save", "{}"),), tokens=charge
+            )
+            session = Agent(model, [tool(save, writes=True)]).session(
+                review=lambda _: Wait("confirm", "save", "target")
+            )
+            (pending,) = (await session.run("start")).waiting
+            result = await session.turn(budget=Budget(tokens=2)).resume(
+                {pending.id: True}
+            )
+            self.assertEqual(
+                (result.reason, result.tokens, result.dispatched), (expected, charge, 0)
+            )
+            model.complete.assert_awaited_once()
+
+    async def test_queued_write_rechecks_shared_tokens_after_thread_admission(self):
+        def save():
+            self.fail("Dispatched after another member spent the balance")
+
+        entered = asyncio.Event()
+
+        async def permit(call):
+            entered.set()
+            return True
+
+        definition = tool(save, writes=True, thread_limit=1)
+        account = SharedBudget(Budget(tokens=5))
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),
+            Reply("ok", tokens=4),
+        ]
+        async with definition._slots:
+            task = asyncio.create_task(
+                Agent(model, [definition])
+                .session(shared=account, permit=permit)
+                .run("write")
+            )
+            await entered.wait()
+            self.assertEqual(
+                (await Agent(model).session(shared=account).run("other")).reason, "stop"
+            )
+        result = await task
+        self.assertEqual(
+            (result.reason, result.dispatched, account.calls, account.tokens),
+            ("budget", 0, 0, 5),
+        )

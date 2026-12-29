@@ -6,11 +6,12 @@ import asyncio
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from .checkpoint import Checkpoint
 from .engine import AgentRound, Budget, minimum
 from .model import ModelError, Reply
 
@@ -18,11 +19,73 @@ from .model import ModelError, Reply
 class Exhausted(Exception):
     """No further business operation may be started."""
 
+    def __init__(self, reason: str = "budget") -> None:
+        self.reason = reason
+
+
+def token_balance(
+    limit: int | None, spent: int | None, *, more: bool = True
+) -> int | None:
+    """An exact fit can finish. Only a positive balance can start more work."""
+    if limit is None:
+        return None
+    if spent is None:
+        raise Exhausted("usage_missing")
+    left = limit - spent
+    if left < 0 or (more and not left):
+        raise Exhausted
+    return left
+
 
 def accumulate(total: int | None, amount: int | None) -> int | None:
     if total is None or type(amount) is not int or amount < 0:
         return None
     return total + amount
+
+
+@dataclass
+class _Usage:
+    """Cumulative task counters. Both checkpoint and result take the same snapshot."""
+
+    rounds: int = 0
+    calls: int = 0
+    attempts: int | None = 0
+    proposals: int = 0
+    dispatched: int = 0
+    reused: int = 0
+    tokens: int | None = 0
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+
+    @classmethod
+    def restore(cls, state: Checkpoint) -> _Usage:
+        return cls(**{f.name: getattr(state, f.name) for f in fields(cls)})
+
+    def settle(self, reply: Reply | ModelError | None) -> None:
+        self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
+        self.tokens = accumulate(self.tokens, reply.tokens if reply else None)
+        self.input_tokens = accumulate(
+            self.input_tokens, reply.input_tokens if reply else None
+        )
+        self.output_tokens = accumulate(
+            self.output_tokens, reply.output_tokens if reply else None
+        )
+        if isinstance(reply, Reply):
+            self.proposals += len(reply.tool_calls)
+
+    def offer(self, limit: Budget) -> tuple[int | None, int | None]:
+        tokens = token_balance(limit.tokens, self.tokens)
+        if self.rounds >= limit.rounds:
+            raise Exhausted
+        calls = (
+            None if limit.tool_calls is None else max(0, limit.tool_calls - self.calls)
+        )
+        return tokens, calls
+
+    def check(self, limit: Budget, shared: SharedBudget | None, *, more: bool) -> None:
+        token_balance(limit.tokens, self.tokens, more=more)
+        if shared:
+            shared.check(more=more)
 
 
 @dataclass(slots=True)
@@ -117,16 +180,22 @@ class SharedBudget:
             return 0
         return max(self.limit.tokens - self.tokens, 0)
 
+    def check(self, *, more: bool = True) -> int | None:
+        return token_balance(self.limit.tokens, self.tokens, more=more)
+
     def claim(self, count: int) -> None:
+        self.check()
         left = self.remaining_calls
-        if self.remaining_tokens == 0 or (left is not None and count > left):
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected a positive call count")
+        if left is not None and count > left:
             raise Exhausted
         self.calls += count
 
     def offer(self, step: AgentRound, *, preview: bool) -> AgentRound:
-        if self.rounds >= self.limit.rounds or self.remaining_tokens == 0:
+        remaining = minimum(step.remaining_tokens, self.check())
+        if self.rounds >= self.limit.rounds or remaining == 0:
             raise Exhausted
-        remaining = minimum(step.remaining_tokens, self.remaining_tokens)
         return replace(
             step,
             final=step.final or (not preview and self.rounds + 1 == self.limit.rounds),
@@ -138,7 +207,8 @@ class SharedBudget:
         )
 
     def begin(self) -> None:
-        if self.rounds >= self.limit.rounds or self.remaining_tokens == 0:
+        self.check()
+        if self.rounds >= self.limit.rounds:
             raise Exhausted
         self.rounds += 1
         self._inflight += 1
