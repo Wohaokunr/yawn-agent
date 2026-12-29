@@ -1,0 +1,13 @@
+# 版本档案
+
+[项目文档](../README.md) · [变更日志](../../CHANGELOG.md)
+
+当前规范见[系统架构](../architecture/overview.md)和 [API 参考](../api/README.md)。以下记录按对应候选版本归档。历史代码位置对应报告撰写时的源码，跨仓库证据链接需要原关联项目或本地构建目录。
+
+| 版本 | 架构记录 | API 与迁移 | 团队协作 | 验收 |
+| --- | --- | --- | --- | --- |
+| 0.7.0rc4 | [架构与故障边界](0.7.0rc4/architecture.md) | [迁移说明](0.7.0rc4/migration.md) | [团队提交和恢复](0.7.0rc4/team.md) | [工程验收报告](0.7.0rc4/review.md) |
+| 0.7.0rc3 | [架构记录](0.7.0rc3/architecture.md) | [API 说明](0.7.0rc3/migration.md) | [团队协作](0.7.0rc3/team.md) | — |
+| 0.7.0rc2 | [架构记录](0.7.0rc2/architecture.md) | — | — | — |
+
+各版本测量报告和原始数据统一保存在[性能目录](../performance/README.md)。

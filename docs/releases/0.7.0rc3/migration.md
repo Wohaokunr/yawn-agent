@@ -1,6 +1,6 @@
 # YawnAgent 0.7.0rc3 公开 API 审计与迁移
 
-第一次接入时，如果已有实现 `async complete(request)` 的模型，只需导入 `Agent`。复用定义，每个身份单独建立会话。没有显式的流式、纠偏或委派需求时，直接 `await session.run("问题")`。自写模型端口时再导入 `Reply`。推理适配器持有的客户端由宿主管理，可参考[适配器示例](../integrations/yawn-agent-inference/examples/calculator.py)。
+第一次接入时，如果已有实现 `async complete(request)` 的模型，只需导入 `Agent`。复用定义，每个身份单独建立会话。没有显式的流式、纠偏或委派需求时，直接 `await session.run("问题")`。自写模型端口时再导入 `Reply`。推理适配器持有的客户端由宿主管理，可参考[适配器示例](../../../integrations/yawn-agent-inference/examples/calculator.py)。
 
 ## 类型推导与迁移
 
@@ -14,22 +14,22 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 - 单次覆盖只影响本次任务。下一次未指定 `output` 时继续使用默认类型。读取 `result.value` 仍需处理 `None`。需要自定义校验时传 `Structured(Answer, validate=check, rules=hints)`，内部复用同一套结构校验和修正逻辑。
 - 异构团队通过 `await team.collect(prompts, output=Answer)` 让本次所有结果都有统一类型。按成员动态改变合法候选时，传 `output=lambda name: contract(name)`，回调返回同一结果类型的 `Structured`。不要假定静态检查器能从异构字典里推导出每个键的不同返回类型。
-- `tool(total)` 可注册接收 `list[int]` 的函数，返回 `Tool`。函数参数的注解用来构造运行时契约。Python 3.10 下的推导示例和负例见 [typing_output.py](../tests/typing_output.py)。`output=42`、`allowed_tools="private"`、`tool(42)` 以及给字符串键团队传整数键都是错误用法。给工具白名单传 `frozenset({"private"})`。
+- `tool(total)` 可注册接收 `list[int]` 的函数，返回 `Tool`。函数参数的注解用来构造运行时契约。Python 3.10 下的推导示例和负例见 [typing_output.py](../../../tests/typing_output.py)。`output=42`、`allowed_tools="private"`、`tool(42)` 以及给字符串键团队传整数键都是错误用法。给工具白名单传 `frozenset({"private"})`。
 - 手动构造结果时，只有首个 `text` 可用位置参数。用 `AgentResult(reason="budget")` 表达预算耗尽，`exhausted` 从原因推导。原来内部使用的 `ToolPlan` 不再存在。宿主仍传 `RunPlan`，保留业务自己的多模态消息、审批事务与回填逻辑。
 - 不确定写入必须核实目标端的实际操作，再用 `session.reconcile(op.id, outcome="success")` 或 `"not_executed"`。其中 `op` 是 `session.checkpoint.writes[-1]`，模型给的 `call.id` 只负责配对。证据不足用 `"unknown"` 保持阻塞，不可借清空会话放行。
-- `Team.tell` 现在返回在途收件人的回执映射。只有宿主确实交付后，才从同步 `on_result` 返回 `True`。队列超时、复核、成员离开、局部存档和旧游戏存档的边界见[团队交付与恢复说明](team-rc3.zh.md)。
+- `Team.tell` 现在返回在途收件人的回执映射。只有宿主确实交付后，才从同步 `on_result` 返回 `True`。队列超时、复核、成员离开、局部存档和旧游戏存档的边界见[团队交付与恢复说明](team.md)。
 
 ## 54 个名称在何处使用
 
-基准版本是 YawnAgent `a055f79` 和 YawnBot `d904b9ee`。[顶层导出](../src/yawn_agent/__init__.py)按职责分为六组。下表每格为**显式引用该名称的 Python 文件数**。示例含基准脚本，适配只看 `integrations/*/src`，测试只看根目录 `tests`，Bot 只看关联仓库 `YawnBot/src`。命中文件分别为 14、2、21、29 个，覆盖导出名称分别为 33、13、39、30 个。
+基准版本是 YawnAgent `a055f79` 和 YawnBot `d904b9ee`。[顶层导出](../../../src/yawn_agent/__init__.py)按职责分为六组。下表每格为**显式引用该名称的 Python 文件数**。示例含基准脚本，适配只看 `integrations/*/src`，测试只看根目录 `tests`，Bot 只看关联仓库 `YawnBot/src`。命中文件分别为 14、2、21、29 个，覆盖导出名称分别为 33、13、39、30 个。
 
 按 AST 统计直接导入和子模块导入后的读取，识别 `from ... import X as Y`、`import yawn_agent as ya` 及 `from yawn_agent import context` 后的属性访问。类型注解、`TYPE_CHECKING` 和函数内导入均计入，同一文件只计一次。未读取的 import、字符串里的程序、反射、经其他模块转出和对象字段间接访问不计。按文件处理别名，不做跨作用域的数据流追踪。数字描述源码依赖范围，不能当作线上调用频次或覆盖率。
 
-有三个名称的四列均为零。`Pending` 作为返回值被 [organize.py](../examples/organize.py) 等通过 `result.waiting` 读取。`parse_batch` 与 `InvalidToolCall` 在[批次预检](../src/yawn_agent/batch.py)成对使用。保留这对接口，已有原生消息的宿主可以复用框架的整批解码和索引错误处理。常规应用无需导入。
+有三个名称的四列均为零。`Pending` 作为返回值被 [organize.py](../../../examples/organize.py) 等通过 `result.waiting` 读取。`parse_batch` 与 `InvalidToolCall` 在[批次预检](../../../src/yawn_agent/batch.py)成对使用。保留这对接口，已有原生消息的宿主可以复用框架的整批解码和索引错误处理。常规应用无需导入。
 
 ### 1. 会话和常用配置
 
-[定义与会话](../src/yawn_agent/session.py)持有长期配置和已提交消息，[运行](../src/yawn_agent/agent.py)只消费一次，[结果](../src/yawn_agent/engine.py)记录这次任务的结论。
+[定义与会话](../../../src/yawn_agent/session.py)持有长期配置和已提交消息，[运行](../../../src/yawn_agent/agent.py)只消费一次，[结果](../../../src/yawn_agent/engine.py)记录这次任务的结论。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -44,7 +44,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 ### 2. 模型端口和已有宿主
 
-[模型协议](../src/yawn_agent/model.py)传递通用请求与响应。[RunPlan](../src/yawn_agent/batch.py)供已经拥有消息装配、工具目录和回放协议的宿主接入。YawnBot 的群聊、群主动发言、私聊、私聊 Worker、WebUI 预演和 RPG 六处均显式使用 `AgentRun` 与 `RunPlan`，没有直接导入 `Agent`。普通应用无需复制这些回调。
+[模型协议](../../../src/yawn_agent/model.py)传递通用请求与响应。[RunPlan](../../../src/yawn_agent/batch.py)供已经拥有消息装配、工具目录和回放协议的宿主接入。YawnBot 的群聊、群主动发言、私聊、私聊 Worker、WebUI 预演和 RPG 六处均显式使用 `AgentRun` 与 `RunPlan`，没有直接导入 `Agent`。普通应用无需复制这些回调。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -60,7 +60,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 ### 3. 工具派发与去重
 
-[工具定义与执行协议](../src/yawn_agent/tools.py)把未校验提案、实际派发和结果分开。注册工具的可见范围由 `allowed_tools` 与激活的分组限定，具体调用还需 `permit` 和当前访问权通过。工具排队后，写入前应再次确认目标身份和版本。
+[工具定义与执行协议](../../../src/yawn_agent/tools.py)把未校验提案、实际派发和结果分开。注册工具的可见范围由 `allowed_tools` 与激活的分组限定，具体调用还需 `permit` 和当前访问权通过。工具排队后，写入前应再次确认目标身份和版本。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -77,7 +77,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 ### 4. 事件、恢复与协作
 
-[事件](../src/yawn_agent/events.py)、[检查点](../src/yawn_agent/checkpoint.py)、[共享账户](../src/yawn_agent/budget.py)和[成员调度](../src/yawn_agent/team.py)处理不同期限的数据。长期成员使用 `Team`，临时委派用 `run.child(...)`。宿主已经维护可领取的作业图时才使用 `run_team`。
+[事件](../../../src/yawn_agent/events.py)、[检查点](../../../src/yawn_agent/checkpoint.py)、[共享账户](../../../src/yawn_agent/budget.py)和[成员调度](../../../src/yawn_agent/team.py)处理不同期限的数据。长期成员使用 `Team`，临时委派用 `run.child(...)`。宿主已经维护可领取的作业图时才使用 `run_team`。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -97,7 +97,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 ### 5. 历史、窗口与大结果
 
-[ContextWindow](../src/yawn_agent/context.py)负责每次请求可见的消息，`history_chars` 限制会话已提交历史，[Results](../src/yawn_agent/results.py)负责大正文的私有引用。三者分别约束请求、跨轮保留量和底层数据访问。
+[ContextWindow](../../../src/yawn_agent/context.py)负责每次请求可见的消息，`history_chars` 限制会话已提交历史，[Results](../../../src/yawn_agent/results.py)负责大正文的私有引用。三者分别约束请求、跨轮保留量和底层数据访问。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -111,7 +111,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 ### 6. 参数与错误诊断
 
-[解析入口](../src/yawn_agent/tools.py)共享严格 JSON 解析，[模式校验](../src/yawn_agent/schema.py)负责参数约束。普通注册工具已经自动经过这条路径，不需要手动再解析一次。
+[解析入口](../../../src/yawn_agent/tools.py)共享严格 JSON 解析，[模式校验](../../../src/yawn_agent/schema.py)负责参数约束。普通注册工具已经自动经过这条路径，不需要手动再解析一次。
 
 | API | 示例 | 适配 | 测试 | Bot | 职责与使用边界 |
 | --- | ---: | ---: | ---: | ---: | --- |

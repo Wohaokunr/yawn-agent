@@ -14,7 +14,7 @@
 
 ## 历史研究记录
 
-以下保留上一轮的版本和行号，方便追溯。当前实现以 [rc4 架构](architecture-0.7.0rc4.zh.md) 为准。
+以下保留上一轮的版本和行号，方便追溯。当前实现以 [rc4 架构](../releases/0.7.0rc4/architecture.md) 为准。
 
 ## 五个 Python Agent 框架对 YawnAgent 的启发
 

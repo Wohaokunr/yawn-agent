@@ -1,5 +1,7 @@
 # YawnAgent 中文使用指南
 
+[项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
+
 适用版本为 `yawn-agent 0.7.0rc4`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。每个 Python 代码块都是完整脚本，可以单独保存成 `demo.py` 运行。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
@@ -108,7 +110,7 @@ asyncio.run(main())
 
 长期运行的应用可以在启动时创建客户端，在应用关闭时退出上下文。复用客户端和 Agent，每段对话单独创建会话。客户端必须在所有使用它的任务结束后再关闭。
 
-已有自己的模型客户端时，只需实现第一节的 `complete` 接口。按照 `request.messages` 的顺序发送消息，使用本次 `request.tools`，遵守输出上限。排队后和每次重试前重新检查可选的 `await request.current()`，失去授权就停止发送。通过 `Reply` 或 `ModelError` 上报本次调用中所有尝试的实际用量。未获得的计数保留 `None`。完整的翻译示例见[推理适配器](../integrations/yawn-agent-inference/README.md)。
+已有自己的模型客户端时，只需实现第一节的 `complete` 接口。按照 `request.messages` 的顺序发送消息，使用本次 `request.tools`，遵守输出上限。排队后和每次重试前重新检查可选的 `await request.current()`，失去授权就停止发送。通过 `Reply` 或 `ModelError` 上报本次调用中所有尝试的实际用量。未获得的计数保留 `None`。完整的翻译示例见[推理适配器](../../integrations/yawn-agent-inference/README.md)。
 
 ## 管理会话和上下文
 
@@ -463,7 +465,7 @@ asyncio.run(main())
 4. 重建时绑定相同归属、工具版本、守卫类型和共享账户，重新检查当前访问权。用过单次配置的任务通过 `chat.turn(output=..., context=..., budget=..., allowed_tools=...).resume(answers)` 重新绑定。预算只能收紧。发现 `chat.uncertain` 时先对账。
 5. `chat.discard()` 放弃已知状态的待办并保留历史。`chat.clear()` 清空会话并使旧执行失效。已有未知写入时两者都不能绕过对账。若写入中发生清空或撤权，检查点可能只剩 `reconciliation_only` 凭据。核实、保存结果并放弃该任务，不能继续恢复原私密上下文。
 
-框架无法让外部写入、宿主数据库提交和平台送达同时生效。包含 SQLite 领取、文件移动、断线核验和交付的完整流程见[文件整理示例](../examples/organize.py)。
+框架无法让外部写入、宿主数据库提交和平台送达同时生效。包含 SQLite 领取、文件移动、断线核验和交付的完整流程见[文件整理示例](../../examples/organize.py)。
 
 ## 多成员协作
 
@@ -529,7 +531,7 @@ asyncio.run(main())
 
 **控制并发。** 示例的池允许总共 2 个任务、同一键 1 个任务，最多另排队 8 个。对同一成员的任务应顺序提交。带 token 总额的共享账户会串行核算模型请求，以免并发花掉同一份余额。`timeout` 覆盖排队、执行和回调前复核，汇总复核另有一个等长窗口。同步回调和取消清理可能让实际等待更久。
 
-**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`team.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `team.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](team-rc4.zh.md)。
+**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`team.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `team.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](../releases/0.7.0rc4/team.md)。
 
 ## 接入已有应用
 
@@ -623,10 +625,10 @@ asyncio.run(main())
 
 | 场景 | 直接看代码 |
 | --- | --- |
-| 大型日志分段、引用证据、纠错 | [investigate.py](../examples/investigate.py) |
-| 文件整理、审批、SQLite 领取、写后断线 | [organize.py](../examples/organize.py) |
-| 分角色审核和部分证据缺失 | [team_review.py](../examples/team_review.py) |
-| 多轮讨论与定向交接 | [roundtable.py](../examples/roundtable.py) |
-| 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../examples/werewolf.py) |
+| 大型日志分段、引用证据、纠错 | [investigate.py](../../examples/investigate.py) |
+| 文件整理、审批、SQLite 领取、写后断线 | [organize.py](../../examples/organize.py) |
+| 分角色审核和部分证据缺失 | [team_review.py](../../examples/team_review.py) |
+| 多轮讨论与定向交接 | [roundtable.py](../../examples/roundtable.py) |
+| 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../../examples/werewolf.py) |
 
-从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc3 迁移说明](api-rc4.zh.md)、[架构与故障边界](architecture-0.7.0rc4.zh.md)和[本地 MCP 工具接入](../integrations/yawn-agent-mcp/README.md)。
+从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc3 迁移说明](../releases/0.7.0rc4/migration.md)、[架构与故障边界](../releases/0.7.0rc4/architecture.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。

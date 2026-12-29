@@ -1,6 +1,6 @@
 # 从一次对话到可恢复的应用
 
-初次接入请先看[中文使用指南](guide.zh.md)，其中有安装步骤、可独立运行的示例和故障排查表。本文侧重 API 速查与 rc3 迁移。
+初次接入请先看[中文使用指南](../../guide/README.md)，其中有安装步骤、可独立运行的示例和故障排查表。本文侧重 API 速查与 rc3 迁移。
 
 适用于 Python 3.10 及以上，核心 0.7.0rc4 无第三方运行依赖。需要供应商协议时安装适配器 0.7.0rc2 和 yawn-inference 0.1.13。以下两个例子都只用核心包，离线可直接运行。
 
@@ -62,8 +62,8 @@ asyncio.run(main())
 | 观察与文本流 | 元数据交给 `agent.session(on_event=observe)`。需要增量文本时先取 `run = session.turn()`，进入 `async with run.stream(text) as events` 再异步迭代，退出后检查 `run.result`。结构化任务不推送临时正文。普通增量内容只供授权方预览 |
 | 纠偏与暂停 | 对同一个活跃 run 调 `run.steer("更正", kind="correct", scope=...)`。note 追加，correct 还会阻止尚未派发的旧提案。pause 在安全位置暂停，cancel 和 revoke 尝试中断。未消费的回执由宿主重投。收到实际送达凭据才调用 `await run.mark_delivered(result)` |
 | 正常恢复 | `await session.resume(answers)` 创建新 run，沿用 task_id 和累计量。曾用动态配置就通过 `session.turn(output=..., context=..., budget=...).resume(answers)` 重新绑定。`inference_only=True` 适用于只差回答且无需外部回填的任务 |
-| 协作 | 独立 session 交给 `Team`，用 `tell` 明确收件人、`collect` 收集，`context` 按席提供资料，`on_result` 内同步核验资料版本和身份。参见[接受、回滚与恢复](team-rc4.zh.md) |
-| 大结果与恢复 | `Results` 外置数据，调用者管理有效期、清理和访问。`snapshot()` 保存已提交会话，待办另用 `checkpoint.dumps(accept)` 和 `Checkpoint.load(source, claim)`。示例见[文件整理](../examples/organize.py)与[日志调查](../examples/investigate.py) |
+| 协作 | 独立 session 交给 `Team`，用 `tell` 明确收件人、`collect` 收集，`context` 按席提供资料，`on_result` 内同步核验资料版本和身份。参见[接受、回滚与恢复](team.md) |
+| 大结果与恢复 | `Results` 外置数据，调用者管理有效期、清理和访问。`snapshot()` 保存已提交会话，待办另用 `checkpoint.dumps(accept)` 和 `Checkpoint.load(source, claim)`。示例见[文件整理](../../../examples/organize.py)与[日志调查](../../../examples/investigate.py) |
 
 先看 `reason`、`phase`、`committed`、`task_id`、`rounds`、`attempts`、`tokens` 和 `dispatched`。直接调用遇超时、外部取消、模型或宿主异常仍抛出原异常。若需要失败现场，请先持有 `run = session.turn()`，在捕获异常后检查 `run.result`。框架不会替宿主清洗第三方异常正文。不要把异常堆栈、请求、快照或模型参数原样发给用户。
 

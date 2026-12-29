@@ -6,7 +6,7 @@
 - Give each tool batch its own settled prefix and unresolved suffix. Preserve only reconciliation data when write access is revoked. Session.uncertain now exposes the operation receipt.
 - Stage independent team decisions. A synchronous on_result can reject by returning False. WorkerPool supports a waiting limit. The referee persists changed seats in save format v3.
 - Select indexed mixed turns without scanning old tool exchanges. Keep full processing for summaries, incomplete histories and explicit edits.
-- Replace after_batch and extend_rounds with one replay transaction. Move read invalidation to the active round. See [API changes](docs/api-rc4.zh.md), [architecture](docs/architecture-0.7.0rc4.zh.md) and [measurements](docs/performance-rc4.zh.md).
+- Replace after_batch and extend_rounds with one replay transaction. Move read invalidation to the active round. See [API changes](docs/releases/0.7.0rc4/migration.md), [architecture](docs/releases/0.7.0rc4/architecture.md) and [measurements](docs/performance/performance-rc4.md).
 
 ## 0.7.0rc3 — local candidate
 
@@ -14,7 +14,7 @@
 - Share batch preparation, replay and metering on resume. Expire retained callbacks, recheck final authority and reject malformed recovery data before claiming. Uncertain writes block clear and require an operation ID and verified outcome.
 - Pass a dataclass directly for typed turns. AgentResult accepts only its text positionally and derives exhausted from reason. Prepared hosts can require replayed evidence through settled_tools.
 - Team supports joining, steering active seats, bounded pooled collection, explicit delivery receipts and partial snapshots. Join already-stopping tasks with cancel_and_join(pending=...). Werewolf uses save format v2 and cumulative ballot evidence.
-- See [migration](docs/api-rc3.zh.md) and [measurements](docs/performance-rc3.zh.md). The matching host uses inference 0.1.12 and the unchanged 0.7.0rc1 adapter.
+- See [migration](docs/releases/0.7.0rc3/migration.md) and [measurements](docs/performance/performance-rc3.md). The matching host uses inference 0.1.12 and the unchanged 0.7.0rc1 adapter.
 
 ## 0.7.0rc2 — local candidate
 

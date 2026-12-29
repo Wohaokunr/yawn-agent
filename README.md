@@ -1,6 +1,6 @@
 # yawn-agent
 
-[中文使用指南](docs/guide.zh.md) · [API 与迁移说明](docs/api-rc4.zh.md)
+[中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc4/migration.md)
 
 Asynchronous agent runs, tool orchestration and model ports.
 
@@ -22,7 +22,7 @@ session = Agent(Echo()).session()
 print(asyncio.run(session.run("hello")).text)
 ```
 
-For a typed answer pass a trusted dataclass as `output=Answer` to Agent or a single turn. Add `Structured(Answer, validate=...)` for business rules. See the [API audit and migration guide](docs/api-rc4.zh.md) and [team ownership and recovery](docs/team-rc4.zh.md).
+For a typed answer pass a trusted dataclass as `output=Answer` to Agent or a single turn. Add `Structured(Answer, validate=...)` for business rules. See the [API audit and migration guide](docs/releases/0.7.0rc4/migration.md) and [team ownership and recovery](docs/releases/0.7.0rc4/team.md).
 
 ## Typed turns and independent members · 0.7.0rc4
 
@@ -95,7 +95,7 @@ python -I -X utf8 examples/werewolf.py --seed 7 --save match.db --pause-after 1
 python -I -X utf8 examples/werewolf.py --seed 7 --resume match.db
 ```
 
-See the [research notes](docs/framework-research.zh.md) and [reproducible measurements](docs/performance-rc4.zh.md).
+See the [research notes](docs/research/frameworks.md) and [reproducible measurements](docs/performance/performance-rc4.md).
 
 - `tool(fn)` accepts synchronous or asynchronous trusted functions with named scalar, homogeneous Literal or list arguments. Synchronous code runs on the event loop by default. Bind private resources with a closure. `Annotated[int, "Page number"]` supplies a description. The same static pass fills immutable function defaults before review and dispatch, retaining the original call. An optional parameter annotated `ToolContext` receives task, run and operation IDs at dispatch and is excluded from the schema. For writes, forward `ctx.operation_id` as an idempotency key where the destination supports it. Return a JSON-compatible value, text or a `ToolOutput`. For richer schemas use ToolSpec. `tool(fn, group="files").restrict(path=["notes.txt"])` narrows both the visible schema and actual validator.
 - `run.discover()` returns metadata. `run.activate("files")` changes optional groups in registration order for the next request. `allowed_tools` is the outer ceiling. The async `permit(call)` checks individual dispatches. The async `current()` checks live session access. Models should check `request.current` again after queueing and on every retry. Pass the actual permission source, never model-generated summaries.
@@ -196,7 +196,7 @@ For prepared plans, `run.settled_tools` contains the names of actual successful 
 
 From rc2, use named arguments other than the first text argument when constructing AgentResult. Read `exhausted` from the result. It follows `reason == "budget"`. Replace call-ID reconciliation with operation IDs and check the new in-flight Team.tell behavior above.
 
-Use 0.7.0rc4 with adapter 0.7.0rc2 and inference 0.1.13 for metered retries. See the [execution lifecycle](docs/architecture-0.7.0rc4.zh.md). [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Snapshot format 1 requires the new loader. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
+Use 0.7.0rc4 with adapter 0.7.0rc2 and inference 0.1.13 for metered retries. See the [execution lifecycle](docs/releases/0.7.0rc4/architecture.md). [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Snapshot format 1 requires the new loader. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
 
 Bind `persist=job.save` to the session for durable writes. This synchronous transaction must check the current owner and cursor, atomically replace the record and return None, raising on failure. It saves the approved intent before dispatch, then updates each outcome. After a crash a pre-dispatch record is uncertain until verified by the target. Persist the reconciled state before proceeding. Use explicit tool versions across processes, rotating the version on any implementation, authority or binding change. Never transfer a live parent or allow two owners to spend the same shared account. After verification, inference-only recovery may also discard a pending local suffix. Resolve external handoffs separately. A host must seal success, manage expiry and revocation, and record delivery independently. See [organize](examples/organize.py) for SQLite claims and independent target evidence.
 
