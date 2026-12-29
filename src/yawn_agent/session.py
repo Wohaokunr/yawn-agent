@@ -355,18 +355,23 @@ class AgentSession(Generic[T]):
     def _invalidate(self) -> None:
         self._draft = None
         self._epoch += 1
-        if self.checkpoint and not self.checkpoint._spent:
-            self.checkpoint._consume()
-        self.checkpoint = None
+        state, self.checkpoint = self.checkpoint, None
+        if state and not state._spent:
+            if state.writes:
+                self.checkpoint = state._detach()
+            else:
+                state._consume()
         self._revoked = bool(self.messages)
+        self.messages.clear()
 
     def clear(self) -> None:
         if self.uncertain:
             raise RuntimeError("Reconcile the previous write before clearing")
+        if self._draft is None and self._running is None:
+            self.discard()
         self._invalidate()
         if self._factory is None:
             self._scope = None
         self._revoked = False
         if self._running:
             self._running._interrupt()
-        self.messages.clear()

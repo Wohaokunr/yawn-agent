@@ -22,7 +22,7 @@ from .checkpoint import (
     append_exchange,
     paired_history,
 )
-from .context import ContextOverflow, _chars, _History
+from .context import ContextOverflow
 from .engine import AgentResult, AgentRound, minimum
 from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
@@ -629,6 +629,7 @@ class AgentRun(Generic[T]):
         if (
             not state
             or state._spent
+            or state.reconciliation_only
             or (
                 inference_only
                 and state.operations
@@ -950,43 +951,23 @@ class AgentRun(Generic[T]):
         if feedback:
             tail += (feedback,)
         window = self.agent.window
-        if (
-            window
-            and not window.summarize
-            and isinstance(history, _History)
-            and tail
-            and tail[0].role == "user"
-            and all(
-                m.role != "tool" and not m.calls and m.continuation is None
-                for m in tail
-            )
-        ):
-            start = history.start(window.chars - sum(map(_chars, prefix + tail)))
-            if start is not None:
-                if start:
-                    await self._emit("compressed")
-                    return (*prefix, *history[start:], *tail)
-                return (*prefix, *history, *tail)
-        messages = (*prefix, *history, *tail)
-        if window:
-            selected = window.fit(
-                messages,
-                protected_from=len(prefix)
-                + (self._resume.protected_from if self._resume else len(history)),
-            )
-            if selected is not messages:
-                if self._reads:
-                    retained = {id(m) for m in selected if m.role == "tool"}
-                    self.forget_reads(
-                        {
-                            m.call_id
-                            for m in messages
-                            if m.role == "tool" and id(m) not in retained
-                        }
-                    )
-                await self._emit("compressed")
-                messages = selected
-        return messages
+        if not window:
+            return (*prefix, *history, *tail)
+        selected, compressed = window._select(
+            prefix, history, tail, self._resume.protected_from if self._resume else None
+        )
+        if compressed:
+            if self._reads:
+                retained = {id(m) for m in selected if m.role == "tool"}
+                self.forget_reads(
+                    {
+                        m.call_id
+                        for m in self._pending
+                        if m.role == "tool" and id(m) not in retained
+                    }
+                )
+            await self._emit("compressed")
+        return selected
 
     def _model_request(
         self, agent: Agent, step: AgentRound, messages: tuple[Message, ...]
@@ -1169,9 +1150,15 @@ class AgentRun(Generic[T]):
                     # against the host's durable cursor before recovering.
                     self._writes.pop()
                     raise
-                await self._recheck(item, review, write_key)
-                if self.shared:
-                    self.shared.check()
+                try:
+                    await self._recheck(item, review, write_key)
+                    if self.shared:
+                        self.shared.check()
+                except BaseException:
+                    self._settle_write(
+                        item, write_key, "not_executed", dispatched=False
+                    )
+                    raise
                 if self._redirect():
                     self._settle_write(
                         item, write_key, "not_executed", dispatched=False
@@ -1215,6 +1202,8 @@ class AgentRun(Generic[T]):
         elif write_key and self.persist:
             self._settle_write(item, write_key, "not_executed")
         if isinstance(self.agent, Agent) and self.agent.project:
+            self._stage("project")
+            await self._authorize()
             result = replace(result, content=self.agent.project(item, result))
         await self._emit("tool_done", item.call, result.status)
         if key is not None and result.cacheable:
@@ -1250,7 +1239,8 @@ class AgentRun(Generic[T]):
                     dispatched=dispatched,
                 )
             )
-        if self.persist:
+        if self.persist and self._live():
+            self._stage("persist")
             self._save(self._snapshot())
 
     def _completed(self, key: str, step: int) -> bool:
@@ -1483,8 +1473,7 @@ class AgentRun(Generic[T]):
                     or (isinstance(self.agent, Agent) and call.name not in self._tools)
                 ):
                     break
-                if self.persist:
-                    self._prefix = (reply, outputs)
+                self._prefix = (reply, outputs)
                 dispatched = self._usage.dispatched
                 result = await self._reviewed_call(item, batch)
                 if result is None:
@@ -1658,18 +1647,15 @@ class AgentRun(Generic[T]):
             await self._emit("failed")
             raise
         finally:
-            if (
-                self._writes
-                and self._live()
-                and self.session.checkpoint is None
-                and (
-                    not self.result
-                    or self.result.reason not in {"stop", "stopped", "revoked"}
-                )
-            ):
-                self.session.checkpoint = self._snapshot()
-            self._owner = None
             reason = self.result.reason if self.result else "interrupted"
+            if self._writes and self.session.checkpoint is None:
+                if not self._live():
+                    # A revoked run must not restore a grant or its private transcript.
+                    if not state or len(self._writes) > len(state.writes):
+                        self.session.checkpoint = self._snapshot()._detach()
+                elif reason not in {"stop", "stopped"}:
+                    self.session.checkpoint = self._snapshot()
+            self._owner = None
             for item in self._inputs:
                 final = {
                     "pause": "paused",
@@ -1695,6 +1681,8 @@ class AgentRun(Generic[T]):
                 self.persist
                 and self.session.checkpoint
                 and reason in {"failed", "timeout", "cancelled"}
+                and self._phase != "persist"
+                and not self.session.checkpoint.reconciliation_only
                 and not self.session.uncertain
             ):
                 self._save(self.session.checkpoint)

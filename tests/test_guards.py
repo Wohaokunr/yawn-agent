@@ -165,7 +165,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         ).run("go")
         handler.assert_awaited_once()
         self.assertEqual(result.reason, "revoked")
-        self.assertEqual(len(session.messages), 1)
+        self.assertFalse(session.messages)
         self.assertEqual(len(model.requests), 1)
         # A captured request must stay expired even when the host grants access again.
         allowed = True

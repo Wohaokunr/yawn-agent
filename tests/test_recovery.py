@@ -336,3 +336,124 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         session.reconcile(op.id, outcome="success")
         answer = await AgentRun(agent, session).resume()
         self.assertEqual((len(count), answer.text), (2, "verified"))
+
+    async def test_clearing_or_revoking_a_dispatched_write_keeps_only_reconciliation(
+        self,
+    ):
+        from yawn_agent import ToolContext
+
+        for durable in (False, True):
+            for action in ("clear", "revoke"):
+                entered = asyncio.Event()
+                effects, records = [], []
+
+                async def save(secret: str, ctx: ToolContext):
+                    effects.append(ctx.operation_id)
+                    entered.set()
+                    await asyncio.Event().wait()
+
+                call = ToolCall("private_call", "save", '{"secret":"private_arg"}')
+                agent = Agent(
+                    Offline(Reply("private", (call,), tokens=2)),
+                    [tool(save, writes=True)],
+                )
+                session = agent.session(
+                    scope="private_owner", persist=records.append if durable else None
+                )
+                run = session.turn()
+                job = asyncio.create_task(run.run("private_input"))
+                await entered.wait()
+                if action == "clear":
+                    session.clear()
+                else:
+                    run.steer(kind="revoke", scope=run.scope)
+                result = await job
+                self.assertEqual(
+                    (result.reason, result.tokens, result.dispatched, result.writes),
+                    ("revoked", 2, 1, ()),
+                )
+                state = session.checkpoint
+                assert state and session.uncertain
+                self.assertTrue(state.reconciliation_only)
+                self.assertEqual(effects, [state.writes[-1].id])
+                self.assertFalse(session.messages or state.history or state.operations)
+                raw = state.dumps(lambda _: True)
+                self.assertNotIn("private", raw)
+                self.assertNotIn('"save"', raw)
+                if durable:
+                    self.assertEqual(records[-1].writes[-1].id, effects[0])
+                recovered = agent.session(
+                    checkpoint=Checkpoint.load(raw, lambda *_: True)
+                )
+                for owner in (recovered, session):
+                    with self.assertRaises(RuntimeError):
+                        await owner.run("again")
+                    owner.reconcile(effects[0], outcome="success")
+                    with self.assertRaises(ValueError):
+                        await owner.resume()
+                    owner.discard()
+                self.assertEqual(len(effects), 1)
+
+    async def test_post_write_persistence_failure_is_not_retried_or_replayed(self):
+        effects, records = [], []
+
+        def save():
+            effects.append(1)
+            return "confidential result"
+
+        def persist(state):
+            records.append(state)
+            if state.writes[-1].status == "success":
+                raise OSError("storage")
+
+        session = Agent(
+            Offline(write(), Reply("verified")), [tool(save, writes=True)]
+        ).session(persist=persist)
+        run = session.turn()
+        with self.assertRaisesRegex(OSError, "storage"):
+            await run.run("go")
+        self.assertEqual((len(records), effects), (2, [1]))
+        assert session.checkpoint and run.result
+        self.assertEqual(
+            (session.checkpoint.writes[-1].status, run.result.phase),
+            ("success", "persist"),
+        )
+        self.assertNotIn("confidential", session.checkpoint.dumps(lambda _: True))
+        self.assertEqual((await session.resume(inference_only=True)).text, "verified")
+        self.assertEqual(effects, [1])
+
+    async def test_cancellation_keeps_read_prefix_and_unexecuted_suffix_without_store(
+        self,
+    ):
+        entered = asyncio.Event()
+        effects = []
+
+        def read():
+            return "evidence"
+
+        async def save():
+            effects.append(1)
+            entered.set()
+            await asyncio.Event().wait()
+
+        calls = tuple(
+            ToolCall(str(i), name, "{}")
+            for i, name in enumerate(("read", "save", "read"))
+        )
+        session = Agent(
+            Offline(Reply(tool_calls=calls), Reply("done")),
+            [tool(read), tool(save, writes=True)],
+        ).session()
+        task = asyncio.create_task(session.run("go"))
+        await entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        state = session.checkpoint
+        assert state
+        self.assertEqual(
+            (state.operations, state.history[-3].text), ((calls[2],), "evidence")
+        )
+        session.reconcile(state.writes[-1].id, outcome="success")
+        result = await session.resume()
+        self.assertEqual((result.text, result.calls, effects), ("done", 3, [1]))

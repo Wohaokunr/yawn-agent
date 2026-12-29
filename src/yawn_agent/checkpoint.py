@@ -159,7 +159,34 @@ class Checkpoint:
     repairs: int = 0
     selected: frozenset[str] = frozenset()
     contract: str = ""
+    reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
+
+    def _detach(self) -> Checkpoint:
+        """Withdraw the transcript and grant, retaining only host operation IDs and costs."""
+        self._consume()
+        writes = tuple(
+            replace(w, call=ToolCall(w.id, "", "{}"), key="", reference="")
+            for w in self.writes
+        )
+        return replace(
+            self,
+            id=uuid4().hex,
+            scope="",
+            history=(),
+            protected_from=0,
+            seen=frozenset(w.id for w in writes),
+            writes=writes,
+            operations=(),
+            waiting=(),
+            binding=(),
+            guards=(),
+            groups=frozenset(),
+            selected=frozenset(),
+            allowed=frozenset(),
+            contract="",
+            reconciliation_only=True,
+        )
 
     def _consume(self) -> None:
         if self._spent:
