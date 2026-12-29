@@ -134,7 +134,26 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(replayed[2][0].continuation)
         self.assertEqual(settled, [1, 2, 3])
         self.assertEqual(run.calls, 9)
+        self.assertEqual(run.settled_tools, {"read", "other", "write", "send"})
         self.assertEqual([e.kind for e in run.events].count("reused"), 1)
+
+    async def test_settlement_needs_successful_replay_and_commit(self):
+        async def commit():
+            self.assertFalse(run.settled_tools)
+            raise OSError
+
+        run = AgentRun(
+            RunPlan(
+                complete=AsyncMock(return_value=batch("read")),
+                preflight=lambda _: True,
+                execute=AsyncMock(return_value=ToolOutput("ok")),
+                replay=lambda *_: None,
+                after_batch=commit,
+            )
+        )
+        with self.assertRaises(OSError):
+            await run.run()
+        self.assertFalse(run.settled_tools)
 
     async def test_closing_tools_replays_only_the_completed_prefix_then_wraps_up(self):
         calls = Reply(

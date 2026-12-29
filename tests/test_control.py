@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import unittest
+import weakref
 from unittest.mock import AsyncMock
 
 from yawn_agent import Agent, Budget, Reply, ToolCall, ToolContext, tool
@@ -104,3 +106,53 @@ class Control(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.text for e in events if e.kind == "text"], ["updated"])
         self.assertFalse(writes)
         self.assertEqual(await receipts[0].wait(), "processed")
+
+    async def test_clear_while_verifying_delivery_expires_ack(self):
+        async def current():
+            if run.result:
+                session.clear()
+            return True
+
+        receipts = []
+
+        async def complete(request):
+            if not receipts:
+                receipts.append(run.steer("more"))
+            return Reply("ok")
+
+        model = AsyncMock()
+        model.complete.side_effect = complete
+        session = Agent(model).session(current=current)
+        run = session.turn()
+        result = await run.run("go")
+        with self.assertRaises(ValueError):
+            await run.mark_delivered(result)
+        self.assertFalse(receipts[0].delivered)
+
+    async def test_cached_request_and_tool_context_do_not_own_the_run(self):
+        contexts = []
+
+        def read(ctx: ToolContext):
+            contexts.append(ctx)
+            return "ok"
+
+        def observe(event):
+            pass
+
+        ref = weakref.ref(observe)
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("x", "read", "{}"),)),
+            Reply("ok"),
+        ]
+        run = Agent(model, [tool(read)]).session(on_event=observe).turn()
+        async with run.stream("go") as events:
+            async for _ in events:
+                pass
+        request = model.complete.await_args.args[0]
+        await request.on_text("late")
+        self.assertFalse(await contexts[0].current())
+        del run, events, observe
+        await asyncio.sleep(0)
+        gc.collect()
+        self.assertIsNone(ref())

@@ -21,12 +21,16 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from .model import Reply, ToolCall
+    from .tools import Tool
 
 Batch = list[tuple[Invocation, ToolOutput | None]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ToolPlan:
+class RunPlan:
+    """Host-owned model context. Replay receives only settled calls."""
+
+    complete: Callable[[AgentRound], Awaitable[Reply | None]]
     budget: Budget = field(default_factory=Budget)
     execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
     replay: Callable[[Reply, tuple[str, ...]], None] | None = None
@@ -49,28 +53,19 @@ class ToolPlan:
             raise ValueError("Bind a preflight validator for executable tools")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RunPlan(ToolPlan):
-    """A prepared model context, e.g. a host-owned multimodal transcript.
-
-    The model callback supplies one reply. The runtime owns validation, dispatch,
-    authorization, budgets and correlation. Replay receives only settled calls.
-    """
-
-    complete: Callable[[AgentRound], Awaitable[Reply | None]]
-
-
 def prepare(
-    plan: ToolPlan,
+    plan: RunPlan | None,
     reply: Reply,
     step: AgentRound,
     seen: set[str],
     *,
     allowed: AbstractSet[str] | None,
+    tools: dict[str, Tool],
     limits: ToolLimits,
     offset: int,
     preview: bool,
 ) -> tuple[tuple[CallCheck, ...], Batch, str]:
+    controls = plan.control_tools if plan else frozenset()
     calls = reply.tool_calls
     checks = [
         CallCheck(
@@ -107,7 +102,7 @@ def prepare(
     if (
         step.remaining_calls is not None
         and len(calls) > step.remaining_calls
-        and not plan.control_tools
+        and not controls
     ):
         checks = [replace(c, reason="budget") for c in checks]
         return reject("budget")
@@ -125,7 +120,7 @@ def prepare(
             checks[i] = replace(
                 check, reason="invalid_args" if i == exc.index else "batch_rejected"
             )
-        if preview or plan.repair is None:
+        if preview or plan is None or plan.repair is None:
             return reject()
         for i, check in enumerate(checks):
             item = Invocation(check.call, {}, step, i, offset + i + 1)
@@ -143,7 +138,10 @@ def prepare(
     for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
         call = check.call
         item = Invocation(call, values, step, i, offset + i + 1, reply.content, values)
-        decision = plan.preflight(item) if plan.preflight else None
+        if plan is None:
+            decision = tools[call.name].normalize(values)
+        else:
+            decision = plan.preflight(item) if plan.preflight else None
         if isinstance(decision, dict):
             item = replace(item, arguments=decision)
             decision = True
@@ -169,13 +167,13 @@ def prepare(
         if (
             step.remaining_calls is not None
             and i >= step.remaining_calls
-            and call.name not in plan.control_tools
+            and call.name not in controls
         ):
             checks[i] = replace(checks[i], reason="budget")
-            if not plan.control_tools or preview:
+            if not controls or preview:
                 over = True
             elif rejection is None:
-                assert plan.repair
+                assert plan and plan.repair
                 rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
         batch.append((item, rejection))
     if over or invalid:

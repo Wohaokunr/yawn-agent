@@ -224,7 +224,6 @@ class AgentSession(Generic[T]):
             run._contract = output
         if budget is not None:
             run._budget = budget.tightened(run._budget)
-            run._round_limit = run._budget.rounds
         if allowed_tools is not None:
             names = frozenset(allowed_tools)
             run.allowed_tools = (

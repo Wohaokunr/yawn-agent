@@ -13,7 +13,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
 
-from .batch import Batch, RunPlan, ToolPlan, prepare
+from .batch import Batch, RunPlan, prepare
 from .budget import Exhausted, SharedBudget, accumulate
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt, paired_history
 from .context import ContextOverflow, _chars, _History
@@ -103,9 +103,7 @@ class AgentRun(Generic[T]):
     _elapsed: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     _step: int = field(default=0, init=False)
     _owner: asyncio.Task | None = field(default=None, init=False, repr=False)
-    _closed: bool = field(default=False, init=False)
     events: list[Event] = field(default_factory=list, init=False)
-    _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
     _selected: frozenset[str] = field(default_factory=frozenset, init=False)
     _offered: dict[str, Tool] = field(default_factory=dict, init=False, repr=False)
@@ -125,8 +123,7 @@ class AgentRun(Generic[T]):
     _feedback: Message | None = field(default=None, init=False, repr=False)
     _contract: Structured[T] | None = field(default=None, init=False, repr=False)
     _budget: Budget = field(init=False, repr=False)
-    _round_limit: int = field(init=False, repr=False)
-    _plan: ToolPlan = field(init=False, repr=False, compare=False)
+    settled_tools: frozenset[str] = field(default=frozenset(), init=False)
 
     def __post_init__(self) -> None:
         self._epoch = self.session._epoch
@@ -153,7 +150,6 @@ class AgentRun(Generic[T]):
         if (self.review or self.persist) and not isinstance(self.agent, Agent):
             raise ValueError("Prepared plans own their confirmation transactions")
         self._budget = self.agent.budget
-        self._round_limit = self._budget.rounds
         if isinstance(self.agent, Agent):
             self._contract = self.agent.output
             self._tools = {}
@@ -343,7 +339,7 @@ class AgentRun(Generic[T]):
         inference_only: bool = False,
     ) -> AsyncIterator[AsyncIterator[Event]]:
         """Own one run. Closing the context early cancels and joins the producer."""
-        if self._used or self._stream is not None:
+        if self._started or self._stream is not None:
             raise RuntimeError("Run consumed")
         resume = answers is not None or inference_only
         if resume and message is not None:
@@ -388,7 +384,7 @@ class AgentRun(Generic[T]):
         return receipt
 
     def _check_steer(self, text: str, kind: InputKind, scope: str) -> None:
-        if not self._used or self._closed or scope != self.scope or self.dry_run:
+        if self.session._running is not self or scope != self.scope or self.dry_run:
             raise ValueError("No matching active run")
         if kind not in {"note", "member", "correct", "pause", "cancel", "revoke"}:
             raise ValueError("Invalid steering kind")
@@ -440,8 +436,8 @@ class AgentRun(Generic[T]):
             not self._closed
             or result is not self.result
             or result.reason != "stop"
-            or self.session._epoch != self._epoch
             or (self.current and await self.current() is not True)
+            or self.session._epoch != self._epoch
         ):
             raise ValueError("No matching completed delivery")
         for receipt in self._processed:
@@ -454,7 +450,8 @@ class AgentRun(Generic[T]):
             raise ValueError("Invalid round limit")
         if isinstance(self.agent, Agent) and limit > self._budget.rounds:
             raise ValueError("Cannot expand an agent budget")
-        self._round_limit = max(limit, self._round_limit)
+        if limit > self._budget.rounds:
+            self._budget = replace(self._budget, rounds=limit)
 
     def forget_reads(self, call_ids: set[str]) -> None:
         """Allow a fresh read when the original tool output left the context."""
@@ -463,6 +460,10 @@ class AgentRun(Generic[T]):
             for key, source in self._reads.items()
             if source[0] not in call_ids
         }
+
+    @property
+    def _closed(self) -> bool:
+        return bool(self._started) and self.session._running is not self
 
     def _live(self) -> bool:
         return (
@@ -663,7 +664,7 @@ class AgentRun(Generic[T]):
             or state.parent_id != (self._parent.run_id if self._parent else "")
             or state.guards != self._guards()
             or state.contract != self._contract_key()
-            or self._used
+            or self._started
             or self.session._running
         ):
             raise ValueError("Missing or mismatched checkpoint")
@@ -715,7 +716,7 @@ class AgentRun(Generic[T]):
                 0,
                 raw_arguments=raw,
             )
-            normalized = self._accepts(item)
+            normalized = self._offered[call.name].normalize(raw)
             if normalized is False:
                 raise _Revoked
             if isinstance(normalized, dict):
@@ -753,7 +754,7 @@ class AgentRun(Generic[T]):
         owner: AgentRun | None = None
         if isinstance(agent, Agent):
             model_step = step
-            if step.current is not None:
+            if step.current is not None or step.on_text is not None:
                 owner = self
 
                 async def current() -> bool:
@@ -766,7 +767,15 @@ class AgentRun(Generic[T]):
                         and owner._live()
                     )
 
-                model_step = replace(step, current=current)
+                async def publish(text: str) -> None:
+                    if owner is not None:
+                        await owner._publish(text)
+
+                model_step = replace(
+                    step,
+                    current=current if step.current else None,
+                    on_text=publish if step.on_text else None,
+                )
             call = partial(
                 agent.model.complete, self._model_request(agent, model_step, messages)
             )
@@ -807,7 +816,7 @@ class AgentRun(Generic[T]):
 
     async def _run(self) -> AgentResult[T]:
         self._owner = asyncio.current_task()
-        budget = self._plan.budget
+        budget = self._budget
         state = self._resume
         if self._writes:
             self._offered = self._tools
@@ -848,7 +857,7 @@ class AgentRun(Generic[T]):
         if remaining is not None and remaining <= 0:
             return end("budget")
         if state and state.operations and not self._inference_only:
-            if self._rounds >= self._round_limit:
+            if self._rounds >= self._budget.rounds:
                 return end("budget")
             await self._authorize()
             self._offered = self._tools
@@ -870,7 +879,7 @@ class AgentRun(Generic[T]):
             if outcome := await dispatch(reply, step, batch):
                 return outcome
 
-        while self._rounds < self._round_limit:
+        while self._rounds < self._budget.rounds:
             rounds = self._rounds
             await self._authorize()
             self._step = rounds
@@ -887,7 +896,7 @@ class AgentRun(Generic[T]):
                 rounds,
                 stopped
                 or finishing
-                or (not self.dry_run and rounds + 1 == self._round_limit),
+                or (not self.dry_run and rounds + 1 == self._budget.rounds),
                 stopped,
                 remaining,
                 max(0, budget.tool_calls - self.calls)
@@ -956,7 +965,8 @@ class AgentRun(Generic[T]):
                     await self._emit("proposed", step.index, call)
                 if step.final and (
                     step.stopped_early
-                    or any(call.name not in self._plan.final_tools for call in calls)
+                    or isinstance(self.agent, Agent)
+                    or any(call.name not in self.agent.final_tools for call in calls)
                 ):
                     return end("budget")
                 if self._tools_closed():
@@ -995,7 +1005,7 @@ class AgentRun(Generic[T]):
                 except ArgumentError as error:
                     if (
                         self._repairs >= output.repairs
-                        or self._rounds >= self._round_limit
+                        or self._rounds >= self._budget.rounds
                         or remaining == 0
                     ):
                         return end("invalid_output")
@@ -1091,50 +1101,49 @@ class AgentRun(Generic[T]):
             )
         return request
 
-    def _accepts(self, item: Invocation) -> bool | dict[str, object]:
-        tool = self._offered.get(item.call.name)
-        return tool.normalize(item.arguments) if tool else False
-
     async def _handle(self, item: Invocation) -> ToolOutput:
         assert isinstance(self.agent, Agent)
         tool = self._offered[item.call.name]
         args = item.arguments
         if tool.context:
             reports = 0
-            active = True
+            binding: tuple[AgentRun, Invocation, Tool] | None = (self, item, tool)
 
             async def report(done: int, total: int, stage: str) -> None:
                 nonlocal reports
-                if not active or reports >= 32 or self._redirect():
+                if binding is None or reports >= 32:
                     return
-                await self._authorize()
-                if active and not self._redirect():
+                run, invocation, definition = binding
+                await run._authorize()
+                if binding is not None and not run._redirect():
                     reports += 1
-                    await self._record(
+                    await run._record(
                         "progress",
-                        item.step.index,
-                        item.call.id,
-                        item.call.name,
+                        invocation.step.index,
+                        invocation.call.id,
+                        invocation.call.name,
                         status=stage,
                         completed=done,
                         total=total,
-                        cancellable=tool._slots is None,
+                        cancellable=definition._slots is None,
                         retain=False,
                     )
 
             async def current() -> bool:
                 # A transport may have waited for a slot after entering the tool.
-                if not active or (
-                    self.permit and await self.permit(item.call) is not True
-                ):
+                if binding is None:
                     return False
+                run, invocation, definition = binding
+                call = invocation.call
                 return (
-                    (self.current is None or await self.current() is True)
-                    and active
-                    and self._live()
-                    and not self._redirect()
-                    and not self._tools_closed()
-                    and self._tools.get(item.call.name) is tool
+                    (run.permit is None or await run.permit(call) is True)
+                    and binding is not None
+                    and (run.current is None or await run.current() is True)
+                    and binding is not None
+                    and run._live()
+                    and not run._redirect()
+                    and not run._tools_closed()
+                    and run._tools.get(call.name) is definition
                 )
 
             context = ToolContext(
@@ -1144,7 +1153,7 @@ class AgentRun(Generic[T]):
             try:
                 value = await tool.execute(args)
             finally:
-                active = False
+                binding = None
         else:
             value = await tool.execute(args)
         return value if isinstance(value, ToolOutput) else ToolOutput(value)
@@ -1162,7 +1171,6 @@ class AgentRun(Generic[T]):
         )
 
     async def _replay(self, reply: Reply, outputs: list[str]) -> None:
-        assert self._plan.replay is not None
         if not outputs:
             return
         if len(outputs) < len(reply.tool_calls):
@@ -1171,10 +1179,14 @@ class AgentRun(Generic[T]):
                 reply, tool_calls=reply.tool_calls[: len(outputs)], continuation=None
             )
         self._stage("replay")
-        self._plan.replay(reply, tuple(outputs))
-        if self._plan.after_batch is not None:
-            await self._plan.after_batch()
-            await self._authorize()
+        if isinstance(self.agent, Agent):
+            self._append(reply, tuple(outputs))
+        else:
+            assert self.agent.replay is not None
+            self.agent.replay(reply, tuple(outputs))
+            if self.agent.after_batch is not None:
+                await self.agent.after_batch()
+                await self._authorize()
 
     async def _invoke(
         self, item: Invocation, write_key: str = "", review: Wait | None = None
@@ -1237,7 +1249,6 @@ class AgentRun(Generic[T]):
             raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
-        assert self._plan.execute is not None
         self.calls = max(self.calls, item.number)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
@@ -1261,7 +1272,11 @@ class AgentRun(Generic[T]):
         try:
             self._stage("execute")
             self._dispatched += 1
-            result = await self._plan.execute(item)
+            if isinstance(self.agent, Agent):
+                result = await self._handle(item)
+            else:
+                assert self.agent.execute is not None
+                result = await self.agent.execute(item)
         except OutputError:
             if write_key:
                 self._settle_write(item, write_key, "success")
@@ -1355,8 +1370,8 @@ class AgentRun(Generic[T]):
     ) -> tuple[tuple[CallCheck, ...], Batch, str]:
         """A single pure binding/validation pass shared by previews and dispatch."""
         self._stage("preflight")
-        plan = self._plan
-        limits = plan.budget.batch
+        plan = self.agent if isinstance(self.agent, RunPlan) else None
+        limits = self._budget.batch
         if self.shared:
             shared_limits = self.shared.limit.batch
             limits = ToolLimits(
@@ -1383,6 +1398,7 @@ class AgentRun(Generic[T]):
             step,
             seen,
             allowed=allowed,
+            tools=self._offered,
             limits=limits,
             offset=self.calls,
             preview=self.dry_run,
@@ -1498,7 +1514,7 @@ class AgentRun(Generic[T]):
         step: AgentRound,
         batch: Batch,
     ) -> str:
-        if self._plan.execute is None:
+        if isinstance(self.agent, RunPlan) and self.agent.execute is None:
             return "invalid_calls"
         parallel = (
             isinstance(self.agent, Agent)
@@ -1510,9 +1526,10 @@ class AgentRun(Generic[T]):
             and not self._answers
             and self.agent.project is None
         )
-        width = self._plan.budget.batch.parallel
+        width = self._budget.batch.parallel
         if self.shared:
             width = min(width, self.shared.limit.batch.parallel)
+        successes: set[str] = set()
         outputs: list[str] = []
         terminal = ""
         while len(outputs) < len(batch):
@@ -1575,6 +1592,8 @@ class AgentRun(Generic[T]):
             self.calls = item.number
             if rejection is None:
                 await self._authorize()
+                if isinstance(self.agent, RunPlan) and result.status == "success":
+                    successes.add(call.name)
             if self._repeats == 2 and isinstance(self.agent, Agent):
                 result = replace(
                     result,
@@ -1593,6 +1612,8 @@ class AgentRun(Generic[T]):
         if terminal != "unknown":
             self._suffix = ()
         await self._replay(reply, outputs)
+        if successes:
+            self.settled_tools |= successes
         return terminal
 
     def _result(self, result: AgentResult) -> AgentResult[T]:
@@ -1613,7 +1634,7 @@ class AgentRun(Generic[T]):
         )
 
     async def run(self, message: Message | str | None = None) -> AgentResult[T]:
-        if self._used or self.session._running:
+        if self._started or self.session._running:
             raise RuntimeError("Run consumed or session busy")
         if isinstance(self.agent, RunPlan) and (
             message is not None or self.session.messages
@@ -1629,19 +1650,7 @@ class AgentRun(Generic[T]):
             raise ValueError("Session scope changed")
         if not self.dry_run:
             self.session._scope = self.scope
-        # Bound callbacks keep the entire session alive. Own them only while running.
-        self._plan = (
-            self.agent
-            if isinstance(self.agent, RunPlan)
-            else ToolPlan(
-                execute=self._handle,
-                preflight=self._accepts,
-                replay=self._append,
-                budget=self._budget,
-            )
-        )
         self.session._running = self
-        self._used = True
         self._started = monotonic()
         self._stage("prepare")
         state = self._resume
@@ -1711,8 +1720,6 @@ class AgentRun(Generic[T]):
                 )
             ):
                 self.session.checkpoint = self._snapshot(self._suffix)
-            self._closed = True
-            del self._plan
             self._owner = None
             for item in self._inputs:
                 item.receipt._settle(
