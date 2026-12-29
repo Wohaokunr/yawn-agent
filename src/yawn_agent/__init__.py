@@ -16,6 +16,7 @@ from .model import (
 from .schema import ArgumentError, normalize_arguments
 from .team import WorkerPool, ready_tasks, run_team
 from .tools import (
+    CallCheck,
     InvalidToolCall,
     Invocation,
     ReadCache,
@@ -28,6 +29,7 @@ from .tools import (
     decode_arguments,
     parse_arguments,
     parse_batch,
+    tool,
     unique_json_fields,
 )
 
@@ -39,6 +41,7 @@ __all__ = [
     "AgentSession",
     "ArgumentError",
     "Budget",
+    "CallCheck",
     "Event",
     "InvalidToolCall",
     "Invocation",
@@ -69,5 +72,6 @@ __all__ = [
     "parse_batch",
     "ready_tasks",
     "run_team",
+    "tool",
     "unique_json_fields",
 ]

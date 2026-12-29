@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from .model import ToolCall
+    from .tools import CallCheck
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +28,7 @@ class AgentRound:
     current: Callable[[], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +39,7 @@ class AgentResult:
     rounds: int = 0
     tokens: int | None = None
     planned: tuple[ToolCall, ...] = field(default=(), repr=False)
+    checks: tuple[CallCheck, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,8 @@ class Budget:
     tokens: int | None = None
     batch: ToolLimits = field(default_factory=ToolLimits)
     tool_calls: int | None = None
+    max_output_tokens: int | None = None
+    model_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.rounds) is not int or self.rounds < 1:
@@ -58,9 +63,14 @@ class Budget:
             type(self.tool_calls) is not int or self.tool_calls < 0
         ):
             raise ValueError("tool_calls must be a nonnegative integer")
-        if self.seconds is not None and (
-            type(self.seconds) not in (int, float)
-            or not math.isfinite(self.seconds)
-            or self.seconds <= 0
+        if self.max_output_tokens is not None and (
+            type(self.max_output_tokens) is not int or self.max_output_tokens < 1
         ):
-            raise ValueError("seconds must be finite and positive")
+            raise ValueError("max_output_tokens must be a positive integer")
+        for limit in (self.seconds, self.model_seconds):
+            if limit is not None and (
+                type(limit) not in (int, float)
+                or not math.isfinite(limit)
+                or limit <= 0
+            ):
+                raise ValueError("Time limits must be finite and positive")

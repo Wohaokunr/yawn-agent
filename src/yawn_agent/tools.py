@@ -6,29 +6,119 @@ import json
 import math
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field, replace
+from inspect import Parameter, getdoc, isawaitable, signature
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin, get_type_hints
 
+from .model import ToolSpec
 from .schema import Check, compile_schema
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from .engine import AgentRound
-    from .model import ToolCall, ToolSpec
+    from .model import ToolCall
 
 
 @dataclass(frozen=True, slots=True)
 class Tool:
     spec: ToolSpec
-    execute: Callable[[dict[str, object]], Awaitable[str]]
+    execute: Callable[[dict[str, object]], Awaitable[str | ToolOutput]]
     parallel_safe: bool = field(default=False, kw_only=True)
+    group: str = field(default="", kw_only=True)
+    discoverable: bool = field(default=True, kw_only=True)
+    writes: bool = field(default=False, kw_only=True)
     accepts: Check = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.parallel_safe and self.writes:
+            raise ValueError("Writes must be serial")
         object.__setattr__(
             self, "accepts", compile_schema(self.spec.parameters, root=True)
         )
+
+    def restrict(self, **choices: list[object]) -> Tool:
+        """Narrow scalar arguments for both display and dispatch."""
+        schema = self.spec.parameters
+        for name, values in choices.items():
+            prop = schema["properties"][name]
+            if not all(compile_schema(prop)(value) for value in values):
+                raise ValueError(f"Cannot widen {name}")
+            if "default" in prop and prop["default"] not in values:
+                raise ValueError(f"Default outside allowed values for {name}")
+            prop["enum"] = values
+        return replace(
+            self, spec=ToolSpec(self.spec.name, self.spec.description, schema)
+        )
+
+
+def _parameter(annotation: Any) -> dict[str, Any]:
+    kinds = {str: "string", int: "integer", float: "number", bool: "boolean"}
+    if annotation in kinds:
+        return {"type": kinds[annotation]}
+    args = get_args(annotation)
+    if get_origin(annotation) is list and args:
+        return {"type": "array", "items": _parameter(args[0])}
+    if (
+        get_origin(annotation) is Literal
+        and args
+        and all(type(value) is type(args[0]) for value in args)
+    ):
+        return {**_parameter(type(args[0])), "enum": list(args)}
+    raise TypeError("Use an explicit ToolSpec for unsupported annotations")
+
+
+def tool(
+    function: Callable[..., Any],
+    *,
+    group: str = "",
+    writes: bool = False,
+    parallel_safe: bool = False,
+    discoverable: bool = True,
+) -> Tool:
+    """Bind a trusted Python function. Use a closure for non-model arguments."""
+    props = {}
+    required = []
+    annotations = get_type_hints(function)
+    for name, param in signature(function).parameters.items():
+        if param.kind not in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+            raise TypeError("Tool parameters must accept named arguments")
+        prop = props[name] = _parameter(annotations.get(name))
+        if param.default is Parameter.empty:
+            required.append(name)
+        else:
+            if not compile_schema(prop)(param.default) or isinstance(
+                param.default, list
+            ):
+                raise ValueError(f"Invalid or mutable default for {name}")
+            prop["default"] = param.default
+    spec = ToolSpec(
+        function.__name__,
+        getdoc(function) or "",
+        {
+            "type": "object",
+            "properties": props,
+            "required": required,
+            "additionalProperties": False,
+        },
+    )
+
+    async def execute(values: dict[str, object]) -> str | ToolOutput:
+        result = function(**values)
+        if isawaitable(result):
+            result = await result
+        if isinstance(result, (str, ToolOutput)):
+            return result
+        return json.dumps(result, ensure_ascii=False, allow_nan=False)
+
+    return Tool(
+        spec,
+        execute,
+        group=group,
+        writes=writes,
+        parallel_safe=parallel_safe,
+        discoverable=discoverable,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +220,22 @@ class Invocation:
     index: int
     number: int
     preamble: str = field(default="", repr=False)
+    raw_arguments: dict[str, object] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CallCheck:
+    call: ToolCall
+    arguments: dict[str, object] | None = field(default=None, repr=False)
+    visible: bool | None = None
+    schema: str = "unchecked"
+    permission: str = "unchecked"
+    reason: str = "unchecked"
+
+    @property
+    def ready(self) -> bool:
+        """Only static readiness. The live permission check still has to pass."""
+        return self.reason == "ready"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,10 +243,19 @@ class ToolOutput:
     content: str = field(repr=False)
     stop: bool = False
     cacheable: bool = True
+    status: Literal[
+        "success", "failed", "invalid", "denied", "cancelled", "interrupted", "unknown"
+    ] = "success"
+    retryable: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str):
             raise TypeError("Tool output must be text")
+        if self.status != "success":
+            object.__setattr__(self, "cacheable", False)
+        if self.status in {"unknown", "cancelled", "interrupted"}:
+            object.__setattr__(self, "retryable", False)
+            object.__setattr__(self, "stop", True)
 
 
 def call_key(name: str, arguments: dict[str, object]) -> str:

@@ -65,6 +65,7 @@ class ModelRequest:
     current: Callable[[], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +75,8 @@ class Reply:
     finish: str = "stop"
     tokens: int | None = None
     continuation: object = field(default=None, repr=False, compare=False)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class Model(Protocol):

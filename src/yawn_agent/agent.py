@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from .engine import AgentResult, AgentRound, Budget
 from .model import Message, ModelError, ModelRequest, Reply
 from .tools import (
+    CallCheck,
     InvalidToolCall,
     Invocation,
     ReadCache,
@@ -21,7 +22,7 @@ from .tools import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from .model import Model, ToolCall
+    from .model import Model, ToolCall, ToolSpec
     from .tools import Tool
 
 
@@ -30,6 +31,10 @@ class Agent:
     model: Model
     tools: tuple[Tool, ...] = ()
     budget: Budget = field(default_factory=Budget)
+
+    instructions: str = ""
+    context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
+    project: Callable[[Invocation, ToolOutput], str] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tools", tuple(self.tools))
@@ -49,7 +54,9 @@ class RunPlan:
     budget: Budget = field(default_factory=Budget)
     execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
     replay: Callable[[Reply, tuple[str, ...]], None] | None = None
-    preflight: Callable[[Invocation], bool | ToolOutput] | None = None
+    preflight: Callable[[Invocation], bool | ToolOutput | dict[str, object]] | None = (
+        None
+    )
     repair: Callable[[ToolCall, str], str] | None = None
     after_batch: Callable[[], Awaitable[None]] | None = None
     final_tools: frozenset[str] = frozenset()
@@ -97,10 +104,12 @@ class AgentRun:
     regenerate: Callable[[str], bool] | None = None
     reads: ReadCache | None = None
     on_event: Callable[[Event], None] | None = None
+    active_groups: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     dry_run: bool = field(default=False, kw_only=True)
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
+    _offered: dict[str, Tool] = field(default_factory=dict, init=False, repr=False)
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
     calls: int = field(init=False, default=0)
@@ -114,11 +123,8 @@ class AgentRun:
         budget = self.agent.budget
         self._round_limit = budget.rounds
         if isinstance(self.agent, Agent):
-            self._tools = {
-                t.spec.name: t
-                for t in self.agent.tools
-                if self.allowed_tools is None or t.spec.name in self.allowed_tools
-            }
+            self._tools = {}
+            self.activate(*self.active_groups)
             self._plan = RunPlan(
                 complete=self._complete,
                 execute=self._handle,
@@ -128,6 +134,30 @@ class AgentRun:
             )
         else:
             self._plan = self.agent
+
+    def discover(self, group: str | None = None) -> tuple[ToolSpec, ...]:
+        """Return discoverable metadata without changing dispatch authority."""
+        if not isinstance(self.agent, Agent):
+            return ()
+        return tuple(
+            t.spec
+            for t in self.agent.tools
+            if t.discoverable
+            and (group is None or t.group == group)
+            and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
+        )
+
+    def activate(self, *groups: str) -> None:
+        """Select optional groups for the next request in registration order."""
+        if not isinstance(self.agent, Agent):
+            raise ValueError("A prepared plan owns its tool directory")
+        self.active_groups = frozenset(groups)
+        self._tools = {
+            t.spec.name: t
+            for t in self.agent.tools
+            if (not t.group or t.group in self.active_groups)
+            and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
+        }
 
     def _record(self, event: Event) -> None:
         self.events.append(event)
@@ -186,10 +216,16 @@ class AgentRun:
                 if self.on_text is not None and not self.dry_run
                 else None,
                 self.current,
+                min(
+                    (v for v in (remaining, budget.max_output_tokens) if v is not None),
+                    default=None,
+                ),
             )
             self._record(Event("model", rounds))
             try:
-                message = await self._plan.complete(step)
+                message = await asyncio.wait_for(
+                    self._plan.complete(step), budget.model_seconds
+                )
             except ModelError as exc:
                 if str(exc) != "revoked":
                     raise
@@ -222,30 +258,23 @@ class AgentRun:
                     if self.dry_run:
                         return end("budget")
                     continue
-                if not accept_calls(calls, seen, budget.batch):
-                    return end("invalid_calls")
-                if (
-                    step.remaining_calls is not None
-                    and len(calls) > step.remaining_calls
-                    and not self._plan.control_tools
-                ):
-                    return end("budget")
-                if self.allowed_tools is not None:
-                    for call in calls:
-                        if call.name not in self.allowed_tools:
-                            self._record(Event("denied", step.index, call.id))
-                            return end("invalid_calls")
+                checks, batch, reason = self._prepare(message, step, seen)
                 if self.dry_run:
                     for call in calls:
                         self._record(Event("planned", step.index, call.id, call.name))
                     return AgentResult(
-                        message.content, False, "planned", rounds, tokens, planned=calls
+                        message.content,
+                        reason == "budget",
+                        reason or "planned",
+                        rounds,
+                        tokens,
+                        calls,
+                        checks,
                     )
-                try:
-                    if not await self._execute(message, step):
-                        return end("stopped")
-                except InvalidToolCall:
-                    return end("invalid_calls")
+                if reason:
+                    return end(reason)
+                if not await self._execute(message, step, batch):
+                    return end("stopped")
                 continue
             if message.finish != "stop":
                 return end("invalid_calls")
@@ -265,29 +294,43 @@ class AgentRun:
 
     async def _complete(self, step: AgentRound) -> Reply:
         assert isinstance(self.agent, Agent)
-        tools = (
-            ()
+        context = await self.agent.context(step) if self.agent.context else ()
+        self._offered = (
+            {}
             if step.final
             or step.remaining_calls == 0
             or self.agent.budget.batch.calls == 0
-            else tuple(t.spec for t in self._tools.values())
+            else self._tools
         )
+        prefix = (
+            (Message("system", self.agent.instructions),)
+            if self.agent.instructions
+            else ()
+        )
+        await self._authorize()
         return await self.agent.model.complete(
             ModelRequest(
-                tuple(self._pending),
-                tools,
+                (*prefix, *self._pending, *context),
+                tuple(t.spec for t in self._offered.values()),
                 step.remaining_tokens,
                 step.on_text,
                 step.current,
+                step.max_output_tokens,
             )
         )
 
     def _accepts(self, item: Invocation) -> bool:
-        tool = self._tools.get(item.call.name)
+        tool = self._offered.get(item.call.name)
         return tool is not None and tool.accepts(item.arguments)
 
     async def _handle(self, item: Invocation) -> ToolOutput:
-        return ToolOutput(await self._tools[item.call.name].execute(item.arguments))
+        assert isinstance(self.agent, Agent)
+        tool = self._offered[item.call.name]
+        value = await tool.execute(item.arguments)
+        output = value if isinstance(value, ToolOutput) else ToolOutput(value)
+        if self.agent.project:
+            output = replace(output, content=self.agent.project(item, output))
+        return output
 
     def _append(self, reply: Reply, outputs: tuple[str, ...]) -> None:
         calls = reply.tool_calls
@@ -331,53 +374,132 @@ class AgentRun:
             self._reads[key] = (item.call.id, item.step.index + 1)
         return result
 
-    async def _execute(self, reply: Reply, step: AgentRound) -> bool:
-        plan = self._plan
-        if plan.execute is None or plan.preflight is None:
-            raise InvalidToolCall(0)
-        try:
-            arguments = parse_batch(reply.tool_calls)
-        except InvalidToolCall as exc:
-            self._record(Event("invalid", step.index, reply.tool_calls[exc.index].id))
-            if plan.repair is None:
-                raise
-            self.calls += len(reply.tool_calls)
-            await self._replay(
-                reply,
-                [
-                    plan.repair(
-                        call, "invalid_args" if i == exc.index else "batch_rejected"
-                    )
-                    for i, call in enumerate(reply.tool_calls)
-                ],
+    def _prepare(self, reply: Reply, step: AgentRound, seen: set[str]):
+        """A single pure binding/validation pass shared by previews and dispatch."""
+        plan, calls = self._plan, reply.tool_calls
+        allowed = (
+            self._offered.keys()
+            if isinstance(self.agent, Agent)
+            else self.allowed_tools
+        )
+        checks = [
+            CallCheck(
+                c,
+                visible=isinstance(c.name, str) and c.name in allowed
+                if allowed is not None
+                else None,
             )
-            return True
-
+            for c in calls
+        ]
         batch: list[tuple[Invocation, ToolOutput | None]] = []
-        for index, (call, values) in enumerate(
-            zip(reply.tool_calls, arguments, strict=True)
-        ):
-            item = Invocation(
-                call, values, step, index, self.calls + index + 1, reply.content
+
+        def reject(reason: str = "invalid_calls"):
+            return (
+                tuple(
+                    replace(c, reason="batch_rejected") if c.ready else c
+                    for c in checks
+                ),
+                batch,
+                reason,
             )
-            decision = plan.preflight(item)
+
+        if not accept_calls(calls, seen, plan.budget.batch):
+            issue = (
+                "budget" if len(calls) > plan.budget.batch.calls else "invalid_calls"
+            )
+            checks = [replace(c, reason=issue) for c in checks]
+            return reject(issue)
+        if (
+            step.remaining_calls is not None
+            and len(calls) > step.remaining_calls
+            and not plan.control_tools
+        ):
+            checks = [replace(c, reason="budget") for c in checks]
+            return reject("budget")
+        if any(c.visible is False for c in checks):
+            for i, check in enumerate(checks):
+                if check.visible is False:
+                    self._record(Event("denied", step.index, check.call.id))
+                    checks[i] = replace(check, reason="unavailable")
+                else:
+                    checks[i] = replace(check, reason="batch_rejected")
+            return reject()
+        try:
+            arguments = parse_batch(calls)
+        except InvalidToolCall as exc:
+            self._record(Event("invalid", step.index, calls[exc.index].id))
+            for i, check in enumerate(checks):
+                checks[i] = replace(
+                    check, reason="invalid_args" if i == exc.index else "batch_rejected"
+                )
+            if self.dry_run or plan.repair is None:
+                return reject()
+            for i, check in enumerate(checks):
+                item = Invocation(check.call, {}, step, i, self.calls + i + 1)
+                batch.append(
+                    (
+                        item,
+                        ToolOutput(
+                            plan.repair(check.call, check.reason), status="invalid"
+                        ),
+                    )
+                )
+            return tuple(checks), batch, ""
+
+        invalid = False
+        over = False
+        for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
+            call = check.call
+            item = Invocation(
+                call, values, step, i, self.calls + i + 1, reply.content, values
+            )
+            decision = plan.preflight(item) if plan.preflight else None
+            if isinstance(decision, dict):
+                item = replace(item, arguments=decision)
+                decision = True
+            rejection = None
+            if decision is True:
+                checks[i] = replace(
+                    check, arguments=item.arguments, schema="valid", reason="ready"
+                )
+            elif isinstance(decision, ToolOutput):
+                rejection = decision
+                denied = decision.status != "invalid"
+                checks[i] = replace(
+                    check,
+                    permission="denied" if denied else "unchecked",
+                    schema="unchecked" if denied else "invalid",
+                    reason="denied" if denied else "invalid_args",
+                )
+                invalid |= self.dry_run
+            elif decision is not None or not self.dry_run:
+                checks[i] = replace(check, reason="invalid_args", schema="invalid")
+                self._record(Event("invalid", step.index, call.id))
+                invalid = True
             if (
-                decision is True
-                and step.remaining_calls is not None
-                and index >= step.remaining_calls
+                step.remaining_calls is not None
+                and i >= step.remaining_calls
                 and call.name not in plan.control_tools
             ):
-                # Plans with control tools can still report progress or finish.
-                assert plan.repair is not None
-                decision = ToolOutput(plan.repair(call, "budget"))
-            if decision is True:
-                batch.append((item, None))
-            elif isinstance(decision, ToolOutput):
-                batch.append((item, decision))
-            else:
-                self._record(Event("invalid", step.index, call.id))
-                raise InvalidToolCall(index)
+                checks[i] = replace(checks[i], reason="budget")
+                if not plan.control_tools or self.dry_run:
+                    over = True
+                elif rejection is None:
+                    assert plan.repair
+                    rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
+            batch.append((item, rejection))
+        if over or invalid:
+            return reject("budget" if over else "invalid_calls")
+        return tuple(checks), batch, ""
 
+    async def _execute(
+        self,
+        reply: Reply,
+        step: AgentRound,
+        batch: list[tuple[Invocation, ToolOutput | None]],
+    ) -> bool:
+        if self._plan.execute is None:
+            return False
         # Only explicitly independent tools can overlap. Prepared plans may share
         # mutable state or stop on a side effect, so preserve their serial contract.
         if (
@@ -387,7 +509,7 @@ class AgentRun:
             and self.current is None
             and self.stop_tools is None
             and self.reads is None
-            and all(self._tools[item.call.name].parallel_safe for item, _ in batch)
+            and all(self._offered[item.call.name].parallel_safe for item, _ in batch)
         ):
             tasks = [asyncio.create_task(self._invoke(item)) for item, _ in batch]
             try:
