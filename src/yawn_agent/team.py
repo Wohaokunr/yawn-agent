@@ -290,13 +290,17 @@ class Team(Generic[K]):
             and not session._revoked
         )
 
-    async def _current(self, name: K, member: tuple[AgentSession, int]) -> bool:
+    async def _current(
+        self, name: K, member: tuple[AgentSession, int], timeout: float | None = None
+    ) -> bool:
         if not self._owns(name, member):
             return False
         factory = member[0]._factory
         assert factory is not None
         check = factory.keywords["current"]
-        return check is None or (await check() is True and self._owns(name, member))
+        return check is None or (
+            await bounded(check(), timeout) is True and self._owns(name, member)
+        )
 
     async def tell(
         self, text: str, *, to: Iterable[K] | None = None
@@ -335,8 +339,9 @@ class Team(Generic[K]):
     ) -> dict[K, AgentResult[T]]:
         """Collect independent decisions, rejecting overlapping work for one seat.
 
-        Timeout includes admission. on_result is a synchronous host commit point.
-        Return True only after actual delivery to acknowledge steering receipts.
+        Timeout covers admission, inference and authorization before on_result.
+        The final access check for the aggregate has one more shared timeout.
+        Return True from synchronous on_result only after actual delivery.
         """
         prompts = dict(prompts)
         members = {k: self._member(k) for k in prompts}
@@ -348,10 +353,12 @@ class Team(Generic[K]):
         width = (
             min(len(members), self._pool._capacity()[0]) if self._pool else len(members)
         )
-        queue = iter(members)
         results: dict[K, AgentResult[T]] = {}
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else deadline - loop.time()
 
         async def admitted(name: K) -> AgentRun[T] | None:
             async with self._pool.slot(name) if self._pool else nullcontext():
@@ -368,23 +375,20 @@ class Team(Generic[K]):
                     return None
                 run = member[0].turn(output=contract, context=extra)
                 await run.run(prompts[name])
-                return run
+            return run if await self._current(name, member) else None
 
         async def work(name: K) -> None:
             member = members[name]
             run = None
             try:
-                left = None if deadline is None else deadline - loop.time()
-                run = await bounded(admitted(name), left)
+                run = await bounded(admitted(name), remaining())
                 result = run.result if run else AgentResult(reason="revoked")
                 assert result is not None
             except asyncio.TimeoutError:
                 result = AgentResult(reason="timeout")
             except ModelError:
                 result = AgentResult(reason="unavailable")
-            if not self._owns(name, member) or (
-                run is not None and not await self._current(name, member)
-            ):
+            if not self._owns(name, member):
                 result = AgentResult(reason="revoked")
             if self._busy.get(name) is member:
                 del self._busy[name]
@@ -393,28 +397,44 @@ class Team(Generic[K]):
                 if iscoroutine(ack):
                     ack.close()
                     raise TypeError("on_result must commit synchronously")
-                if ack is True and result.reason == "stop" and run is not None:
-                    await run.mark_delivered(result)
+                if (
+                    ack is True
+                    and result.reason == "stop"
+                    and run is not None
+                    and self._owns(name, member)
+                ):
+                    run._delivered()
             results[name] = result
 
-        async def drain() -> None:
-            for name in queue:
-                await work(name)
+        async def recheck(name: K) -> None:
+            if results[name].reason in {"revoked", "unavailable", "timeout"}:
+                return
+            try:
+                if not await self._current(name, members[name], remaining()):
+                    results[name] = AgentResult(reason="revoked")
+            except asyncio.TimeoutError:
+                results[name] = AgentResult(reason="timeout")
+            except ModelError:
+                results[name] = AgentResult(reason="unavailable")
+
+        async def visit(each: Callable[[K], Awaitable[None]]) -> None:
+            queue = iter(members)
+
+            async def drain() -> None:
+                for name in queue:
+                    await each(name)
+
+            await run_concurrent(drain() for _ in range(width))
 
         self._busy.update(members)
         try:
-            await run_concurrent(drain() for _ in range(width))
+            await visit(work)
         finally:
             for key, member in members.items():
                 if self._busy.get(key) is member:
                     del self._busy[key]
-        for key, member in members.items():
-            if results[key].reason not in {
-                "revoked",
-                "unavailable",
-                "timeout",
-            } and not await self._current(key, member):
-                results[key] = AgentResult(reason="revoked")
+        deadline = None if timeout is None else loop.time() + timeout
+        await visit(recheck)
         return {
             k: results[k] if self._owns(k, member) else AgentResult(reason="revoked")
             for k, member in members.items()

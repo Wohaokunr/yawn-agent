@@ -508,3 +508,68 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([r.reason for r in results.values()], ["stop", "budget"])
         self.assertEqual(restored.rounds, 2)
         self.assertNotIn("private", str(fresh.snapshot(only=["B"])))
+
+    async def test_post_run_authorization_is_bounded_and_late_leave_is_local(self):
+        done = False
+
+        def observe(event):
+            nonlocal done
+            if event.kind == "end":
+                done = True
+
+        async def current():
+            if done:
+                await asyncio.Event().wait()
+            return True
+
+        agent = Agent(ReadModel())
+        team = Team(
+            {
+                "slow": agent.session(current=current, on_event=observe),
+                "left": agent.session(),
+                "ok": agent.session(),
+            }
+        )
+        seen = {}
+
+        def delivered(name, result):
+            seen[name] = result.text
+            if name == "left":
+                team.leave(name)
+            return True
+
+        results = await asyncio.wait_for(
+            team.collect(
+                {"slow": "private", "left": "done", "ok": "accepted"},
+                timeout=0.1,
+                on_result=delivered,
+            ),
+            1,
+        )
+        self.assertEqual(seen, {"slow": "", "left": "done", "ok": "accepted"})
+        self.assertEqual(
+            [r.reason for r in results.values()], ["timeout", "revoked", "stop"]
+        )
+
+    async def test_aggregate_recheck_has_a_shared_deadline(self):
+        committed = []
+
+        async def current():
+            if len(committed) == 2:
+                await asyncio.Event().wait()
+            return True
+
+        agent = Agent(ReadModel())
+        team = Team({"slow": agent.session(current=current), "ok": agent.session()})
+        results = await asyncio.wait_for(
+            team.collect(
+                {"slow": "private", "ok": "public"},
+                timeout=0.1,
+                on_result=lambda name, result: committed.append(name),
+            ),
+            1,
+        )
+        self.assertCountEqual(committed, ["slow", "ok"])
+        self.assertEqual(results["slow"].reason, "timeout")
+        self.assertFalse(results["slow"].text)
+        self.assertEqual(results["ok"].text, "public")
