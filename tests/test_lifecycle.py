@@ -481,3 +481,92 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await note.wait(), "unconsumed")
         self.assertEqual(await revoke.wait(), "processed")
         self.assertFalse(run.session.messages)
+
+    async def test_pending_external_work_cannot_bypass_later_permit(self):
+        from yawn_agent import Wait
+
+        @tool
+        def local():
+            return "ok"
+
+        @tool
+        def remote():
+            raise AssertionError
+
+        agent = Agent(
+            Model(
+                Reply(
+                    tool_calls=(
+                        ToolCall("a", "local", "{}"),
+                        ToolCall("b", "remote", "{}"),
+                    )
+                )
+            ),
+            (local, remote),
+        )
+
+        async def permit(call):
+            return call.id == "a"
+
+        def review(item):
+            return Wait(
+                "confirm" if item.call.id == "a" else "external", "pending", "v1"
+            )
+
+        run = AgentRun(agent, scope="account", permit=permit, review=review)
+        result = await run.run()
+        self.assertEqual([p.call.name for p in result.waiting], ["local"])
+        second = AgentRun(
+            agent, run.session, scope="account", permit=permit, review=review
+        )
+        self.assertEqual(
+            (await second.resume({result.waiting[0].id: True})).reason, "stopped"
+        )
+
+    async def test_clear_cancels_queued_request_before_send(self):
+        import asyncio
+
+        from yawn_agent import AgentSession
+
+        queued, release = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        class Queued:
+            async def complete(self, request):
+                queued.set()
+                await release.wait()
+                if await request.current():
+                    sent.append(True)
+                return Reply("ok")
+
+        session = AgentSession()
+        run = AgentRun(Agent(Queued()), session, current=AsyncMock(return_value=True))
+        task = asyncio.create_task(run.run("private"))
+        await queued.wait()
+        session.clear()
+        release.set()
+        self.assertEqual((await task).reason, "revoked")
+        self.assertEqual(sent, [])
+
+    async def test_external_work_charged_once_before_handoff(self):
+        from yawn_agent import SharedBudget, Wait
+
+        @tool
+        def remote():
+            raise AssertionError
+
+        meter = SharedBudget(Budget(tool_calls=1))
+        agent = Agent(
+            Model(Reply(tool_calls=(ToolCall("x", "remote", "{}"),)), Reply("done")),
+            (remote,),
+        )
+
+        def review(item):
+            return Wait("external", "please run", "v1")
+
+        run = AgentRun(agent, shared=meter, review=review)
+        pending = (await run.run()).waiting[0]
+        self.assertEqual(meter.calls, 1)
+        resumed = AgentRun(agent, run.session, shared=meter, review=review)
+        self.assertEqual((await resumed.resume({pending.id: "ok"})).text, "done")
+        self.assertEqual(meter.calls, 1)

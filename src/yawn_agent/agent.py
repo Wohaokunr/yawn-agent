@@ -16,7 +16,7 @@ from .context import ContextOverflow, ContextWindow
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
-from .team import cancel_and_join
+from .team import cancel_and_join, run_concurrent
 from .tools import (
     CallCheck,
     Invocation,
@@ -57,7 +57,7 @@ class AgentSession:
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
     uncertain: ToolCall | None = field(init=False, default=None, repr=False)
-    _running: bool = field(init=False, default=False, repr=False)
+    _running: AgentRun | None = field(init=False, default=None, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
 
     def reconcile(self, call_id: str) -> None:
@@ -68,6 +68,8 @@ class AgentSession:
 
     def clear(self) -> None:
         self._epoch += 1
+        if self._running:
+            self._running._interrupt()
         self.messages.clear()
         self.uncertain = None
         self.checkpoint = None
@@ -226,7 +228,7 @@ class AgentRun:
         if self._stream is not None:
             self._stream.put_nowait(event)
         if self.on_event is not None:
-            with suppress(Exception):
+            with suppress(Exception, asyncio.CancelledError):
                 self.on_event(event)
 
     def _emit(
@@ -291,13 +293,13 @@ class AgentRun:
             raise ValueError("Use the plan owner's native transcript")
         receipt = Receipt(self.run_id)
         self._inputs.append(Input(kind, text, receipt))
-        if (
-            kind in {"cancel", "revoke"}
-            and self._owner
-            and self._owner is not asyncio.current_task()
-        ):
-            self._owner.cancel()
+        if kind in {"cancel", "revoke"}:
+            self._interrupt()
         return receipt
+
+    def _interrupt(self) -> None:
+        if self._owner and self._owner is not asyncio.current_task():
+            self._owner.cancel()
 
     def _control(self) -> str:
         for kind in ("revoke", "cancel", "pause"):
@@ -849,12 +851,15 @@ class AgentRun:
                 min(limits.calls, shared_limits.calls),
                 min(limits.arguments, shared_limits.arguments),
             )
-            step = replace(
-                step,
-                remaining_calls=minimum(
-                    step.remaining_calls, self.shared.remaining_calls
-                ),
-            )
+            # A pending external request already consumed its slot at handoff.
+            # Verify the saved suffix against its own limit and claim new work live.
+            if not self._answers:
+                step = replace(
+                    step,
+                    remaining_calls=minimum(
+                        step.remaining_calls, self.shared.remaining_calls
+                    ),
+                )
         allowed = (
             self._offered.keys()
             if isinstance(self.agent, Agent)
@@ -881,6 +886,45 @@ class AgentRun:
                 )
             self._emit("validated", step.index, check.call, check.schema)
         return checks, batch, reason
+
+    async def _reviewed_call(self, item: Invocation, batch: Batch) -> ToolOutput | None:
+        """A missing result parks the suffix. Re-evaluate before using any answer."""
+        call, step, start = item.call, item.step, item.index
+        pending = {p.call.id: p for p in self._answers}
+        request = self.review(item) if self.review else None
+        approval = pending.pop(call.id, None)
+        if approval is not None and (approval.call != call or request != approval.wait):
+            raise _Revoked
+        if request is not None and (approval is None or approval.answer is None):
+            if self.shared and not approval and request.kind == "external":
+                self.shared.claim(1)
+            requests = [approval or Pending(call, request)]
+            assert self.review
+            # Never expose a later request before its own permission and
+            # budget check. Static local reviews can be answered together.
+            if self.permit or self.shared or self.current or self.stop_tools:
+                self._answers = tuple(requests)
+                return None
+            for later, _ in batch[start + 1 :]:
+                if previous := pending.get(later.call.id):
+                    requests.append(previous)
+                elif needed := self.review(later):
+                    requests.append(Pending(later.call, needed))
+            self._answers = tuple(requests)
+            return None
+        self._answers = tuple(pending.values())
+        if approval and approval.answer is False:
+            result = ToolOutput("Request declined.", status="denied")
+            self._emit("denied", step.index, call)
+        elif approval and approval.wait.kind != "confirm":
+            assert isinstance(approval.answer, str)
+            result = ToolOutput(approval.answer)
+            self._emit("tool_done", step.index, call, approval.wait.kind)
+        else:
+            if self.shared:
+                self.shared.claim(1)
+            return await self._invoke(item)
+        return result
 
     async def _execute(
         self,
@@ -920,22 +964,9 @@ class AgentRun:
             if end > start + 1:
                 if self.shared:
                     self.shared.claim(end - start)
-                tasks = [
-                    asyncio.create_task(self._invoke(entry))
-                    for entry, _ in batch[start:end]
-                ]
-                try:
-                    pending = set(tasks)
-                    while pending:
-                        done, pending = await asyncio.wait(
-                            pending, return_when=asyncio.FIRST_COMPLETED
-                        )
-                        for task in done:
-                            task.result()
-                    results = [task.result() for task in tasks]
-                except BaseException:
-                    await cancel_and_join(tasks)
-                    raise
+                results = await run_concurrent(
+                    self._invoke(entry) for entry, _ in batch[start:end]
+                )
                 outputs.extend(output.content for output in results)
                 self.calls += len(results)
                 if any(output.stop for output in results):
@@ -964,37 +995,9 @@ class AgentRun:
                     or (isinstance(self.agent, Agent) and call.name not in self._tools)
                 ):
                     break
-                pending = {p.call.id: p for p in self._answers}
-                request = self.review(item) if self.review else None
-                approval = pending.pop(call.id, None)
-                if approval is not None and (
-                    approval.call != call or request != approval.wait
-                ):
-                    raise _Revoked
-                if request is not None and (
-                    approval is None or approval.answer is None
-                ):
-                    requests = [approval or Pending(call, request)]
-                    assert self.review
-                    for later, _ in batch[start + 1 :]:
-                        if previous := pending.get(later.call.id):
-                            requests.append(previous)
-                        elif needed := self.review(later):
-                            requests.append(Pending(later.call, needed))
-                    self._answers = tuple(requests)
+                result = await self._reviewed_call(item, batch)
+                if result is None:
                     break
-                self._answers = tuple(pending.values())
-                if approval and approval.answer is False:
-                    result = ToolOutput("Request declined.", status="denied")
-                    self._emit("denied", step.index, call)
-                elif approval and approval.wait.kind != "confirm":
-                    assert isinstance(approval.answer, str)
-                    result = ToolOutput(approval.answer)
-                    self._emit("tool_done", step.index, call, approval.wait.kind)
-                else:
-                    if self.shared:
-                        self.shared.claim(1)
-                    result = await self._invoke(item)
             self.calls = item.number
             if rejection is None:
                 await self._authorize()
@@ -1027,7 +1030,8 @@ class AgentRun:
         if self.session.checkpoint is not self._resume:
             raise RuntimeError("Resume or clear the pending session first")
         self._epoch = self.session._epoch
-        self.session._running = self._used = True
+        self.session._running = self
+        self._used = True
         self._started = monotonic()
         state = self._resume
         if state:
@@ -1068,7 +1072,11 @@ class AgentRun:
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:
             self.session.checkpoint = None
-            revoked = isinstance(exc, _Revoked) or self._control() == "revoke"
+            revoked = (
+                isinstance(exc, _Revoked)
+                or self._control() == "revoke"
+                or self._epoch != self.session._epoch
+            )
             why = "revoked" if revoked else "cancelled"
             self._emit(why, self._step)
             if not revoked and self._control() != "cancel":
@@ -1080,10 +1088,7 @@ class AgentRun:
             )
             return self.result
         except BaseException:
-            self._emit(
-                "failed",
-                self._step,
-            )
+            self._emit("failed", self._step)
             raise
         finally:
             self._closed = True
@@ -1107,7 +1112,7 @@ class AgentRun:
                 self._step,
                 status=self.result.reason if self.result else "interrupted",
             )
-            self.session._running = False
+            self.session._running = None
             self._resume = None
             self._answers = ()
             self._pending.clear()

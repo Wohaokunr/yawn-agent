@@ -108,6 +108,23 @@ async def cancel_and_join(tasks: Iterable[asyncio.Task[Any]]) -> None:
         raise asyncio.CancelledError
 
 
+async def run_concurrent(calls: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    """Execute one independent interval, draining every sibling on first failure."""
+    tasks = [asyncio.create_task(call) for call in calls]
+    try:
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        return [task.result() for task in tasks]
+    except BaseException:
+        await cancel_and_join(tasks)
+        raise
+
+
 async def run_team(
     claim: Callable[[], tuple[list[str], bool]],
     work: Callable[[str], Coroutine[Any, Any, T]],
