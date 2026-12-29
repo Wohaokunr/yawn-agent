@@ -90,6 +90,9 @@ class AgentRun:
     _dispatched: int = field(default=0, init=False)
     _reused: int = field(default=0, init=False)
     _output: int | None = field(default=0, init=False)
+    _phase: str = field(default="", init=False)
+    _since: float = field(default=0, init=False)
+    _elapsed: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     _step: int = field(default=0, init=False)
     _owner: asyncio.Task | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False)
@@ -231,10 +234,26 @@ class AgentRun:
             and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
         }
 
+    def _stage(self, phase: str) -> None:
+        if self.on_event is None and self._stream is None:
+            return
+        now = monotonic()
+        if self._phase:
+            self._elapsed[self._phase] = (
+                self._elapsed.get(self._phase, 0.0) + now - self._since
+            )
+        self._phase, self._since = phase, now
+
     async def _record(self, event: Event, *, retain: bool = True) -> None:
         event = replace(
             event,
             run_id=self.run_id,
+            phase=self._phase,
+            timings=tuple(self._elapsed.items()) if event.kind == "end" else (),
+            attempts=self._attempts,
+            proposals=self._proposals,
+            dispatched=self._dispatched,
+            reused=self._reused,
             calls=self.calls,
             task_id=self.task_id,
             parent_id=self._parent.run_id if self._parent else "",
@@ -258,6 +277,8 @@ class AgentRun:
         status: str = "",
         tokens: int | None = None,
     ) -> None:
+        if self.on_event is None and self._stream is None:
+            return
         await self._record(
             Event(
                 kind,
@@ -337,6 +358,8 @@ class AgentRun:
             self._owner.cancel()
 
     def _control(self) -> str:
+        if not self._inputs:
+            return ""
         for kind in ("revoke", "cancel", "pause"):
             if any(item.kind == kind for item in self._inputs):
                 return kind
@@ -413,7 +436,7 @@ class AgentRun:
 
     async def _publish(self, text: str) -> None:
         await self._authorize()
-        if any(
+        if self._inputs and any(
             i.kind in {"pause", "correct", "cancel", "revoke"}
             and i.receipt.status == "pending"
             for i in self._inputs
@@ -504,6 +527,7 @@ class AgentRun:
 
     async def _park(self, operations: tuple[ToolCall, ...] = ()) -> AgentResult:
         await self._authorize()
+        self._stage("waiting")
         state = self._snapshot(operations)
         if self.persist:
             self.persist(state)
@@ -590,6 +614,7 @@ class AgentRun:
         if shared:
             await self._authorize()
             step = shared.offer(step, preview=self.dry_run)
+        self._stage("prepare")
         agent = self.agent
         messages = ()
         if isinstance(agent, Agent):
@@ -610,6 +635,7 @@ class AgentRun:
         if shared:
             shared.begin()
         self._rounds += 1
+        self._stage("inference")
         try:
             duration = minimum(
                 agent.budget.model_seconds,
@@ -709,6 +735,7 @@ class AgentRun:
                 if control == "pause":
                     return await self._park()
                 return end("cancelled")
+            self._stage("prepare")
             injected = self._inject()
             await self._emit("context", rounds)
             stopped = self._tools_closed()
@@ -732,6 +759,7 @@ class AgentRun:
             )
             try:
                 if self.shared and self.shared.limit.tokens is not None:
+                    self._stage("queue")
                     async with self.shared._meter:
                         step, message = await self._request(step)
                 else:
@@ -750,6 +778,7 @@ class AgentRun:
                 status=message.finish if message else "unavailable",
             )
             rounds += 1
+            self._stage("authorization")
             await self._authorize()
             if message is None:
                 return end("unavailable")
@@ -967,6 +996,7 @@ class AgentRun:
             reply = replace(
                 reply, tool_calls=reply.tool_calls[: len(outputs)], continuation=None
             )
+        self._stage("replay")
         self._plan.replay(reply, tuple(outputs))
         if self._plan.after_batch is not None:
             await self._plan.after_batch()
@@ -1042,6 +1072,7 @@ class AgentRun:
                 ):
                     raise _Revoked
         try:
+            self._stage("execute")
             self._dispatched += 1
             result = await self._plan.execute(item)
         except OutputError:
@@ -1131,6 +1162,7 @@ class AgentRun:
         self, reply: Reply, step: AgentRound, seen: set[str]
     ) -> tuple[tuple[CallCheck, ...], Batch, str]:
         """A single pure binding/validation pass shared by previews and dispatch."""
+        self._stage("preflight")
         plan = self._plan
         limits = plan.budget.batch
         if self.shared:
@@ -1316,6 +1348,7 @@ class AgentRun:
                     rejection.status if rejection.status != "success" else "denied",
                 )
             else:
+                self._stage("authorization")
                 await self._emit("permission", step.index, call)
                 if self.permit is not None and await self.permit(call) is not True:
                     await self._record(Event("denied", step.index, call.id))
@@ -1393,6 +1426,7 @@ class AgentRun:
         self.session._running = self
         self._used = True
         self._started = monotonic()
+        self._stage("prepare")
         state = self._resume
         if state:
             self._repairs = state.repairs
@@ -1422,9 +1456,7 @@ class AgentRun:
             if timeout is not None and state:
                 timeout -= state.elapsed
             with self.shared.active() if self.shared else nullcontext(None) as left:
-                result = await bounded(
-                    self._run(), timeout=minimum(timeout, left)
-                )
+                result = await bounded(self._run(), timeout=minimum(timeout, left))
             if self._stream is not None and result.reason != "stop":
                 await self._authorize()
             if not self._live():
@@ -1491,6 +1523,7 @@ class AgentRun:
                 and not self.session.uncertain
             ):
                 self.persist(self.session.checkpoint)
+            self._stage(self._phase)
             await self._emit(
                 "end",
                 self._step,

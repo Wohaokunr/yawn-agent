@@ -25,6 +25,12 @@ class Event:
     completed: int | None = None
     total: int | None = None
     cancellable: bool | None = None
+    phase: str = ""
+    timings: tuple[tuple[str, float], ...] = ()
+    attempts: int | None = None
+    proposals: int = 0
+    dispatched: int = 0
+    reused: int = 0
 
 
 async def receive(
