@@ -146,8 +146,9 @@ def compact_tools(
     budget: int,
     keep_recent: int,
     shorten: Callable[[str], str],
+    on_compact: Callable[[set[str]], None] | None = None,
 ) -> int:
-    """Shrink older tool results towards half the budget in a single pass."""
+    """Replace shortened rows and report affected call IDs to the read cache."""
     if budget < 0 or keep_recent < 0:
         raise ValueError("Negative context budget")
     # Large tool arguments (code, documents) also consume the context window.
@@ -162,16 +163,22 @@ def compact_tools(
     if size <= budget:
         return 0
     changed = 0
-    for item in history[: max(0, len(history) - keep_recent)]:
+    compacted: set[str] = set()
+    for index in range(len(history) - keep_recent):
+        item = history[index]
         if item.get("role") != "tool":
             continue
         content = str(item.get("content") or "")
         short = shorten(content)
         if len(short) >= len(content):
             continue
-        item["content"] = short
+        history[index] = {**item, "content": short}
+        if isinstance(call_id := item.get("tool_call_id"), str):
+            compacted.add(call_id)
         size -= len(content) - len(short)
         changed += 1
         if size <= budget // 2:
             break
+    if compacted and on_compact is not None:
+        on_compact(compacted)
     return changed

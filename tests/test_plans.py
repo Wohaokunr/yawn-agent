@@ -247,9 +247,16 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         old = [
             {"role": "tool", "content": "abc", "tool_call_id": str(i)} for i in range(3)
         ]
+        snapshot = old.copy()
+        notify = Mock()
         self.assertEqual(
-            compact_tools(old, budget=7, keep_recent=1, shorten=lambda _: "x"), 2
+            compact_tools(
+                old, budget=7, keep_recent=1, shorten=lambda _: "x", on_compact=notify
+            ),
+            2,
         )
+        notify.assert_called_once_with({"0", "1"})
+        self.assertEqual([row["content"] for row in snapshot], ["abc"] * 3)
         self.assertEqual(old[-1]["content"], "abc")
 
     def test_compaction_counts_arguments_without_mutating_the_call(self):

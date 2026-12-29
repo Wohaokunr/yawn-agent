@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4 — local candidate
+
+Honor tool closure during a batch and settle only the replayed prefix. Keep shared history intact during compaction and allow fresh reads for shortened results.
+
 ## 0.4.3 — local candidate
 
 Count tool arguments in context compaction while preserving original calls and recent outputs.

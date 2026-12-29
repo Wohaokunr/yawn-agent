@@ -99,7 +99,9 @@ class AgentRun:
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
     calls: int = field(init=False, default=0)
-    _reads: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _reads: dict[str, tuple[str, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _round_limit: int = field(init=False, repr=False)
     _plan: RunPlan = field(init=False, repr=False)
 
@@ -133,6 +135,14 @@ class AgentRun:
         if type(limit) is not int or limit < 1:
             raise ValueError("Invalid round limit")
         self._round_limit = max(limit, self._round_limit)
+
+    def forget_reads(self, call_ids: set[str]) -> None:
+        """Allow a fresh read when the original tool output left the context."""
+        self._reads = {
+            key: source
+            for key, source in self._reads.items()
+            if source[0] not in call_ids
+        }
 
     async def _authorize(self) -> None:
         if self.current is not None and await self.current() is not True:
@@ -287,15 +297,15 @@ class AgentRun:
         key = self.reads.key(name, item.arguments) if self.reads else None
         if key is None:
             self._reads.clear()
-        elif key in self._reads:
+        elif source := self._reads.get(key):
             assert self.reads is not None
             self._record(Event("reused", item.step.index, item.call.id, name))
-            return ToolOutput(self.reads.duplicate(self._reads[key]))
+            return ToolOutput(self.reads.duplicate(source[1]))
         self._record(Event("tool", item.step.index, item.call.id, name))
         assert self._plan.execute is not None
         result = await self._plan.execute(item)
         if key is not None and result.cacheable:
-            self._reads[key] = item.step.index + 1
+            self._reads[key] = (item.call.id, item.step.index + 1)
         return result
 
     async def _execute(self, reply: Reply, step: AgentRound) -> bool:
