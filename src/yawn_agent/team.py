@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from graphlib import TopologicalSorter
 from inspect import iscoroutine
 from itertools import chain
+from time import monotonic
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from .context import _History
@@ -153,8 +154,7 @@ async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
     """Drain on timeout, even if a late guard absorbs cancellation."""
     if deadline is None:
         return await work
-    loop = asyncio.get_running_loop()
-    timeout = deadline - loop.time()
+    timeout = deadline - monotonic()
     if timeout <= 0 and iscoroutine(work):
         work.close()
         raise asyncio.TimeoutError
@@ -164,7 +164,7 @@ async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
     except asyncio.CancelledError:
         await cancel_and_join((task,))
         raise
-    if not done or loop.time() >= deadline:
+    if not done or monotonic() >= deadline:
         await cancel_and_join((task,))
         raise asyncio.TimeoutError
     return task.result()
@@ -452,8 +452,7 @@ class Team(Generic[K]):
             min(len(members), self._pool._capacity()[0]) if self._pool else len(members)
         )
         results: dict[K, AgentResult[T]] = {}
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + timeout
+        deadline = None if timeout is None else monotonic() + timeout
 
         async def work(name: K) -> None:
             member = members[name]
@@ -476,7 +475,12 @@ class Team(Generic[K]):
                     if not self._owns(name, member):
                         return "revoked"
                     run = session.turn(output=contract, context=extra)
-                    await run._start(prompts[name], False, staged=True)
+                    await run._start(
+                        prompts[name],
+                        False,
+                        staged=True,
+                        team_deadline=deadline,
+                    )
                 if on_result is not None and not await self._current(name, member):
                     return "revoked"
                 return ""
@@ -574,7 +578,7 @@ class Team(Generic[K]):
             # Without async guards the ownership pass below is the entire
             # publication check. No second wave of tasks is necessary.
             if any(seat.current is not None for seat in members.values()):
-                deadline = None if timeout is None else loop.time() + timeout
+                deadline = None if timeout is None else monotonic() + timeout
                 await visit(recheck)
             ordered = {}
             for key, member in members.items():

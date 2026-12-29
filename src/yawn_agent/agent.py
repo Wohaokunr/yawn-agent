@@ -82,6 +82,7 @@ class AgentRun(Generic[T]):
     _resume: Checkpoint | None = field(default=None, init=False, repr=False)
     _epoch: int = field(default=0, init=False)
     _started: float = field(default=0, init=False)
+    _deadline: float | None = field(default=None, init=False, repr=False)
     scope: str = field(default="", kw_only=True, repr=False)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
     result: AgentResult[T] | None = field(default=None, init=False)
@@ -452,11 +453,11 @@ class AgentRun(Generic[T]):
             raise _Revoked
         self._check_time()
 
-    def _check_time(self) -> None:
-        if (
-            self._budget.seconds is not None
-            and monotonic() - self._started >= self._budget.seconds
-        ):
+    def _check_time(self, model_deadline: float | None = None) -> None:
+        deadline = self._deadline
+        if model_deadline is not None:
+            deadline = minimum(deadline, model_deadline)
+        if deadline is not None and monotonic() >= deadline:
             raise asyncio.TimeoutError
 
     def _tools_closed(self) -> bool:
@@ -592,6 +593,7 @@ class AgentRun(Generic[T]):
             await self._replay(batch.reply, batch.outputs)
             self._batch = None
             waiting = ()
+        self._check_time()
         if self.shared and waiting:
             self.shared.check(needs_round=True)
             for p in waiting:
@@ -755,13 +757,18 @@ class AgentRun(Generic[T]):
                 )
                 if duration is None:
                     return await self._infer(step, messages)
-                deadline = asyncio.get_running_loop().time() + duration
-                return await _by_deadline(self._infer(step, messages), deadline)
+                deadline = monotonic() + duration
+                return await _by_deadline(
+                    self._infer(step, messages, deadline), deadline
+                )
         finally:
             owner = None
 
     async def _infer(
-        self, step: AgentRound, messages: tuple[Message, ...]
+        self,
+        step: AgentRound,
+        messages: tuple[Message, ...],
+        model_deadline: float | None = None,
     ) -> tuple[AgentRound, Reply | None]:
         # Recheck after preparation, queuing and any timed task handoff.
         await self._authorize()
@@ -773,7 +780,7 @@ class AgentRun(Generic[T]):
             if isinstance(self.agent, Agent)
             else None
         )
-        self._check_time()
+        self._check_time(model_deadline)
         if shared:
             shared.begin()
         self._usage.rounds += 1
@@ -1581,6 +1588,7 @@ class AgentRun(Generic[T]):
         inference_only: bool,
         *,
         staged: bool = False,
+        team_deadline: float | None = None,
         approved: tuple[Pending, ...] = (),
     ) -> AgentResult[T]:
         if isinstance(self.agent, RunPlan) and (
@@ -1589,6 +1597,9 @@ class AgentRun(Generic[T]):
             raise ValueError("A prepared plan owns its input transcript")
         self.session._claim(self)
         self._started = monotonic()
+        self._deadline = team_deadline
+        if self._parent:
+            self._deadline = minimum(self._deadline, self._parent._deadline)
         self._stage("prepare")
         state = self._resume
         if state:
@@ -1606,16 +1617,15 @@ class AgentRun(Generic[T]):
                 message = Message("user", message)
             if message is not None:
                 self._pending.append(message)
-            timeout = self._budget.seconds
-            if timeout is not None:
-                timeout -= monotonic() - self._started
-            with self.shared.active() if self.shared else nullcontext(None) as left:
-                timeout = minimum(timeout, left)
-                deadline = (
-                    asyncio.get_running_loop().time() + timeout
-                    if timeout is not None
-                    else None
+            if self._budget.seconds is not None:
+                self._deadline = minimum(
+                    self._deadline, self._started + self._budget.seconds
                 )
+            with self.shared.active() if self.shared else nullcontext(None) as left:
+                if left is not None:
+                    self._deadline = minimum(self._deadline, monotonic() + left)
+                # Team already owns a timer for its entire admission window.
+                deadline = None if self._deadline == team_deadline else self._deadline
                 responses: tuple[Pending, ...] | None = approved
                 while True:
                     try:

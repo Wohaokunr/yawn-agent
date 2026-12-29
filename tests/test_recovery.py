@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from time import monotonic
 from unittest.mock import AsyncMock, Mock
 
 from yawn_agent import (
@@ -533,13 +534,13 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
         def persist(state):
             stored.append(state)
-            clock.return_value = 12
+            clock.return_value += 2
 
         session = Agent(
             Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
         ).session(review=lambda _: Wait("confirm", "ok?", "v1"), persist=persist)
         with (
-            patch("yawn_agent.agent.monotonic", return_value=10) as clock,
+            patch("yawn_agent.agent.monotonic", return_value=monotonic()) as clock,
             self.assertRaises(asyncio.TimeoutError),
         ):
             await session.run("go")
@@ -559,13 +560,13 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
         def review(_):
             if late:
-                clock.return_value = 12
+                clock.return_value += 2
             return Wait("confirm", "ok?", "v1")
 
         session = Agent(
             Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
         ).session(review=review)
-        with patch("yawn_agent.agent.monotonic", return_value=10) as clock:
+        with patch("yawn_agent.agent.monotonic", return_value=monotonic()) as clock:
             late = False
             (request,) = (await session.run("go")).waiting
             late = True

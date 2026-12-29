@@ -339,6 +339,50 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(accepted))
         self.assertNotIn("obsolete", str(accepted))
 
+    async def test_collect_deadline_precedes_write_and_new_approval(self):
+        from time import sleep
+
+        effects = []
+
+        def save():
+            effects.append(1)
+            return "done"
+
+        for require_approval in (False, True):
+
+            def review(_, hold=require_approval):
+                sleep(0.06)
+                return Wait("confirm", "ok?", "v1") if hold else None
+
+            model = AsyncMock()
+            model.complete.side_effect = [
+                Reply(tool_calls=(ToolCall("w", "save", "{}"),), tokens=2),
+                Reply("done"),
+            ]
+            session = Agent(model, [tool(save, writes=True)]).session(review=review)
+            result = (await Team({"a": session}).collect({"a": "go"}, timeout=0.03))[
+                "a"
+            ]
+            self.assertEqual((result.reason, result.tokens), ("timeout", 2))
+            self.assertFalse(effects or result.dispatched or session.checkpoint)
+
+    async def test_timely_team_approval_resumes_under_original_limits(self):
+        def save():
+            return "ok"
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("w", "save", "{}"),)),
+            Reply("done"),
+        ]
+        session = Agent(model, [tool(save, writes=True)]).session(
+            review=lambda _: Wait("confirm", "ok?", "v1")
+        )
+        result = (await Team({"a": session}).collect({"a": "go"}, timeout=2))["a"]
+        (pending,) = result.waiting
+        answer = await session.resume({pending.id: True})
+        self.assertEqual((answer.text, answer.dispatched), ("done", 1))
+
     async def test_late_true_cannot_authorize_a_decision_after_cancellation(self):
         async def check(with_callback):
             ended = asyncio.Event()

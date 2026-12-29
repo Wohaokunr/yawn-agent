@@ -372,3 +372,18 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             (run.result.tokens, shared.tokens, run.result.attempts), (3, 3, 1)
         )
         self.assertFalse(run.result.text or run.session.messages)
+
+    async def test_model_deadline_also_covers_synchronous_input_estimation(self):
+        from time import sleep
+
+        def estimate(_):
+            sleep(0.06)
+            return 1
+
+        model = AsyncMock()
+        session = Agent(
+            model, budget=Budget(tokens=4, model_seconds=0.03), estimate_input=estimate
+        ).session()
+        with self.assertRaises(asyncio.TimeoutError):
+            await session.run("go")
+        model.complete.assert_not_awaited()
