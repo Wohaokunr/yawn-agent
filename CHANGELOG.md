@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0rc4 — local candidate
+
+- Recheck local and shared offers at model and tool admission. Settle known costs even on a late refusal. Time spent in validation and approval counts.
+- Give each tool batch its own settled prefix and unresolved suffix. Preserve only reconciliation data when write access is revoked. Session.uncertain now exposes the operation receipt.
+- Stage independent team decisions. A synchronous on_result can reject by returning False. WorkerPool supports a waiting limit. The referee persists changed seats in save format v3.
+- Select indexed mixed turns without scanning old tool exchanges. Keep full processing for summaries, incomplete histories and explicit edits.
+- Replace after_batch and extend_rounds with one replay transaction. Move read invalidation to the active round. See [API changes](docs/api-rc4.zh.md), [architecture](docs/architecture-0.7.0rc4.zh.md) and [measurements](docs/performance-rc4.zh.md).
+
 ## 0.7.0rc3 — local candidate
 
 - Append committed rows once, index cumulative sizes compactly and select ordinary text windows before building the request. Keep full validation for complex history.
