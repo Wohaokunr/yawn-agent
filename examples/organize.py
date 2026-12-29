@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from yawn_agent import (
     Agent,
+    AgentResult,
     AgentRun,
     Budget,
     Checkpoint,
@@ -58,13 +59,21 @@ class Job:
         self.owner, self.cursor = uuid4().hex, ""
         db.execute("""CREATE TABLE IF NOT EXISTS job(
             scope TEXT PRIMARY KEY, owner TEXT, expires REAL,
-            cursor TEXT, body TEXT, phase TEXT, reply TEXT)""")
+            cursor TEXT, body TEXT, phase TEXT, reply TEXT, scout TEXT)""")
 
-    def create(self) -> None:
+    def create(self, inventory: AgentResult) -> None:
+        usage = json.dumps(
+            {
+                "rounds": inventory.rounds,
+                "tokens": inventory.tokens,
+                "attempts": inventory.attempts,
+                "dispatched": inventory.dispatched,
+            }
+        )
         with self.db:
             self.db.execute(
-                "INSERT INTO job VALUES(?,?,?,'','','active','')",
-                (self.scope, self.owner, time() + 3600),
+                "INSERT INTO job VALUES(?,?,?,'','','active','',?)",
+                (self.scope, self.owner, time() + 3600, usage),
             )
 
     def claim(self, previous: str = "") -> tuple[str, str, Checkpoint | None]:
@@ -256,7 +265,7 @@ class Offline:
         return Reply("Archive checked", tokens=2)
 
 
-async def scan(folder: Path) -> str:
+async def scan(folder: Path) -> AgentResult:
     @tool
     def inventory() -> list[str]:
         """List only the fixture's plain files."""
@@ -269,7 +278,7 @@ async def scan(folder: Path) -> str:
     child = parent.child(reader, allowed_tools=frozenset({"inventory"}))
     result = await child.run("Scan")
     assert result.reason == "stop" and json.loads(result.text) == list(NAMES)
-    return result.text
+    return result
 
 
 async def organize(
@@ -285,8 +294,9 @@ async def organize(
         job = Job(db, notify)
         target = Archive(folder, notify)
         state = None
-        if start:
-            job.create()
+        inventory = await scan(folder) if start else None
+        if inventory:
+            job.create(inventory)
         else:
             phase, reply, state = job.claim(previous)
             if phase != "active":
@@ -306,7 +316,10 @@ async def organize(
             checkpoint=state,
             persist=job.save,
         )
-        if state:
+        if inventory:
+            result = await session.run(inventory.text)
+        else:
+            assert state
             if session.uncertain:
                 receipt = state.writes[-1]
                 outcome = target.verify(receipt)
@@ -325,8 +338,6 @@ async def organize(
             result = await session.resume(
                 inference_only=not state.operations and not model.retry
             )
-        else:
-            result = await session.run(await scan(folder))
         while result.reason == "waiting":
             answers = {}
             for pending in result.waiting:
@@ -358,6 +369,11 @@ async def organize(
                 "calls": result.calls,
                 "proposals": result.proposals,
                 "attempts": result.attempts,
+                "scout": json.loads(
+                    db.execute(
+                        "SELECT scout FROM job WHERE scope=?", (SCOPE,)
+                    ).fetchone()[0]
+                ),
             },
             sort_keys=True,
         )

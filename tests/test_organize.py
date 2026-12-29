@@ -29,6 +29,7 @@ from yawn_agent import (
 CHILD = """
 import asyncio, sys, threading
 from pathlib import Path
+sys.path.insert(0, sys.argv.pop())
 from examples.organize import organize
 import yawn_agent
 
@@ -55,14 +56,16 @@ def child(folder, point="", previous="", concurrent=None):
     with subprocess.Popen(
         [
             sys.executable,
+            *(["-I"] if sys.flags.isolated else []),
             "-c",
             CHILD,
             str(folder),
             point,
             previous,
             str(Path(yawn_agent.__file__).resolve()),
+            str(Path(__file__).resolve().parents[1]),
         ],
-        cwd=Path(__file__).resolve().parents[1],
+        cwd=folder if sys.flags.isolated else Path(__file__).resolve().parents[1],
         env={**os.environ, "PYTHONUTF8": "1"},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdout=subprocess.PIPE,
