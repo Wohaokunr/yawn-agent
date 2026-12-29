@@ -85,20 +85,19 @@ class Save:
     """裁判独占的本地私有存档。版本比较与整局替换在同一事务中完成。"""
 
     def __init__(self, path: Path, *, resume: bool = False):
-        if resume:
-            if not path.is_file():
-                raise ValueError("找不到存档")
-        else:
-            path.touch(exist_ok=False)
-        self.path = path
-        self.revision = 0
+        self.path, self.revision = path, 0
+        if resume and not path.is_file():
+            raise ValueError("找不到存档")
         if not resume:
+            path.touch(exist_ok=False)
             with closing(sqlite3.connect(path)) as db:
                 db.execute(
                     "CREATE TABLE game(revision INTEGER PRIMARY KEY, state TEXT, usage TEXT)"
                 )
 
     def load(self) -> tuple[dict, dict]:
+        if self.revision:
+            raise ValueError("不可刷新已绑定裁判的版本号")
         with closing(sqlite3.connect(self.path, timeout=0)) as db:
             row = db.execute("SELECT revision,state,usage FROM game").fetchone()
         if not row:
@@ -146,37 +145,40 @@ class Village:
         destination: str = "",
         timeout: float = 60,
     ):
-        self.model, self.emit, self.save, self.live = model, emit, save, live
-        self.destination = destination
+        if save and save.revision:
+            raise ValueError("接管时请使用独立的 Save 实例")
+        self.model, self.emit, self.save = model, emit, save
+        self.binding = {
+            "version": 2,
+            "seed": seed,
+            "live": live,
+            "destination": destination,
+        }
         state: dict = {}
         if resume:
             if save is None:
                 raise ValueError("缺少存档")
             state, usage = save.load()
-            if (
-                state["version"] != 1
-                or live != state["live"]
-                or seed != state["seed"]
-                or state["destination"] != destination
-            ):
-                raise ValueError("存档版本、种子或模型目标不匹配")
+            if not self.binding.items() <= state.items() or not state.get("seats"):
+                raise ValueError("存档版本、种子或模型目标不匹配，旧局请用原版本完成")
             self.budget = SharedBudget.restore(usage, limit=LIMIT)
+            roles = state["roles"]
         else:
             self.budget = SharedBudget(LIMIT)
-        self.seed = seed
-        self.roles = dict(enumerate(random.Random(seed).sample(ROLES, len(ROLES)), 1))
-        self.alive = set(state.get("alive", self.roles))
+            roles = random.Random(seed).sample(ROLES, len(ROLES))
+        self.roles = dict(enumerate(roles, 1))
+        saved = {int(i): row for i, row in state.get("seats", {}).items()}
         self.public: list[str] = state.get("public", [])
         self.checks = {int(k): v for k, v in state.get("checks", {}).items()}
         self.guard = state.get("guard", 0)
         self.suspects = {int(k): v for k, v in state.get("suspects", {}).items()}
         self.moves = {int(k): Move(**v) for k, v in state.get("moves", {}).items()}
         self.day, self.phase = state.get("day", 0), state.get("phase", "入夜")
-        self.saved = state.get("seats", {})
+        cap = Budget(rounds=2, model_seconds=timeout, max_output_tokens=384)
 
         async def current(seat: int) -> bool:
             return (
-                seat in self.alive
+                seat in self.team
                 and self.phase != "结束"
                 and (not live or save is None or save.current())
             )
@@ -186,41 +188,42 @@ class Village:
                 i: Agent(
                     self if save else model,
                     instructions=f"{RULES} 你的个人风格是{STYLES[i - 1]}。",
-                    budget=Budget(
-                        rounds=2, model_seconds=timeout, max_output_tokens=384
-                    ),
+                    budget=cap,
                 ).session(
                     scope=f"{self.budget.id}/seat/{i}",
                     shared=self.budget,
                     current=partial(current, i),
-                    snapshot=self.saved[str(i)] if resume else None,
+                    snapshot=saved.get(i),
                 )
-                for i in sorted(self.alive)
+                for i in sorted(saved if resume else self.roles)
             }
         )
         self.commit()  # 接管时推进版本，旧进程不能再提交。
+
+    @property
+    def alive(self) -> set[int]:
+        return set(self.team)
 
     async def complete(self, request: ModelRequest) -> Reply:
         assert self.save
         self.save.write(self.budget)
         return await self.model.complete(request)
 
-    def commit(self, seat: int | None = None) -> None:
+    def commit(self, *changed: int) -> None:
         if self.save is None:
             return
-        # 暗票独立提交。其他还在推理的成员保留上次提交的历史。
-        for i in self.alive if seat is None else (seat,):
-            self.saved[str(i)] = self.team[i].snapshot()
+        # 暗票只提交已复核成员。全员公报替换全部活跃席位，出局者不再存档。
+        if changed:
+            self.saved.update(self.team.snapshot(only=changed))
+        else:
+            self.saved = self.team.snapshot()
         self.save.write(
             self.budget,
             {
-                "version": 1,
-                "seed": self.seed,
-                "live": self.live,
-                "destination": self.destination,
+                **self.binding,
+                "roles": list(self.roles.values()),
                 "day": self.day,
                 "phase": self.phase,
-                "alive": sorted(self.alive),
                 "public": self.public,
                 "checks": self.checks,
                 "guard": self.guard,
@@ -230,11 +233,6 @@ class Village:
             },
         )
 
-    def eliminate(self, seat: int) -> None:
-        self.alive.remove(seat)
-        self.team.leave(seat)
-        self.saved.pop(str(seat), None)
-
     async def announce(self, *lines: str) -> None:
         await self.team.tell("\n".join(lines))
         self.public.extend(lines)
@@ -243,7 +241,7 @@ class Village:
             self.emit(line)
 
     def living(self, role: str) -> list[int]:
-        return [i for i in sorted(self.alive) if self.roles[i] == role]
+        return [i for i in sorted(self.team) if self.roles[i] == role]
 
     def winner(self) -> str:
         wolves = len(self.living("狼人"))
@@ -258,7 +256,7 @@ class Village:
             "身份": role,
             "第几天": self.day,
             "阶段": phase,
-            "存活": sorted(self.alive),
+            "存活": sorted(self.team),
             "候选": sorted(choices),
             "今日指认": self.suspects,
         }
@@ -266,11 +264,8 @@ class Village:
             data["狼队"] = self.living(role)
         if role == "预言家":
             data["查验"] = self.checks
-        return (
-            Message(
-                "user", json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-            ),
-        )
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return (Message("user", text),)
 
     async def ask(self, seat: int, phase: str, choices: set[int]) -> Move:
         reply = await self.team[seat].run(
@@ -292,16 +287,19 @@ class Village:
                 continue
             move = await self.ask(i, phase, choices)
             self.moves[i] = move
-            if phase == "袭击" and i != wolves[-1]:
-                await self.team.tell(
-                    f"狼队私信：{i} 号提议袭击 {move.target} 号，你来决定。",
-                    to=wolves[1:],
+            if phase == "袭击" and len(wolves) > 1:
+                first = i == wolves[0]
+                note = (
+                    f"提议袭击 {move.target} 号，你来决定"
+                    if first
+                    else f"最终选择 {move.target} 号"
                 )
-            elif phase == "袭击" and len(wolves) > 1:
                 await self.team.tell(
-                    f"狼队私信：{i} 号最终选择 {move.target} 号。", to=wolves[:1]
+                    f"狼队私信：{i} 号{note}。", to=wolves[1:] if first else wolves[:1]
                 )
-            self.commit()
+                self.commit(*wolves)
+            else:
+                self.commit(i)
         target = self.moves[wolves[-1]].target
         self.guard = next((self.moves[i].target for i in self.living("守卫")), 0)
         for i in self.living("预言家"):
@@ -313,11 +311,11 @@ class Village:
         if target == self.guard:
             await self.announce("天亮了，昨夜平安。")
         else:
-            self.eliminate(target)
+            self.team.leave(target)
             await self.announce(f"天亮了，{target} 号昨夜出局。")
 
     async def council(self) -> None:
-        seats = sorted(self.alive)
+        seats = sorted(self.team)
         for i in seats:
             if i not in self.suspects:
                 move = await self.ask(i, "发言", self.alive - {i})
@@ -345,7 +343,7 @@ class Village:
         leaders = [i for i, n in counts.items() if n == high]
         verdict = "最高票并列，无人被放逐。"
         if len(leaders) == 1:
-            self.eliminate(leaders[0])
+            self.team.leave(leaders[0])
             verdict = f"{leaders[0]} 号被放逐，共 {high} 票。"
         self.moves.clear()
         self.phase = "入夜"
@@ -388,42 +386,41 @@ class Offline:
 
     async def complete(self, request: ModelRequest) -> Reply:
         # 结构修正时末条可能是校验提示，找到最近的裁判数据。
-        view = next(
-            json.loads(m.text)
-            for m in reversed(request.messages)
-            if m.role == "user" and m.text.startswith("{")
-        )
+        notices = [m.text for m in request.messages if m.role == "user"]
+        view = next(json.loads(row) for row in reversed(notices) if row.startswith("{"))
         phase, me = view["阶段"], view["座位"]
         allies = view.get("狼队", [])
         checks = {int(i): team for i, team in view.get("查验", {}).items()}
         suspects = {int(i): j for i, j in view["今日指认"].items()}
         options = [
             i for i in view["候选"] if i not in allies and checks.get(i) != "好人"
-        ]
-        options = options or view["候选"]
+        ] or view["候选"]
         votes = Counter(suspects.values())
         rng = random.Random(f"{self.seed}/{me}/{view['第几天']}/{phase}")
         rng.shuffle(options)
-        history = "\n".join(m.text for m in request.messages if m.role == "user")
-        previous = {int(a): int(b) for a, b in re.findall(r"(\d+)→(\d+)", history)}
+        # 只相信裁判的票型行。“某人说自己是预言家”不算发言者跳身份。
+        ballots = [
+            (int(a), int(b))
+            for row in notices
+            if row.startswith("投票　")
+            for a, b in re.findall(r"(\d+)→(\d+)", row.splitlines()[0])
+        ]
+        previous, record = dict(ballots), Counter(ballots)
         claims = {
-            int(a): int(b)
-            for a, b in re.findall(
-                r"^(\d+) 号质疑 (\d+) 号　.*预言家", history, re.MULTILINE
-            )
+            int(m[1]): int(m[2])
+            for row in notices
+            if (m := re.match(r"(\d+) 号质疑 (\d+) 号　我(?:是|跳)预言家", row))
         }
         target = options[0]
         speech = ""
-        if phase == "袭击":
-            offers = re.findall(
-                r"^狼队私信：\d+ 号提议袭击 (\d+) 号", history, re.MULTILINE
-            )
-            if len(allies) > 1 and offers and int(offers[-1]) in options:
-                target = int(offers[-1])
-            elif exposed := [i for i in options if i in claims]:
-                target = exposed[0]
-        elif phase == "守护" and (claimants := [i for i in options if i in claims]):
-            target = claimants[0]
+        if phase in ("袭击", "守护"):
+            target = next((i for i in options if i in claims), target)
+        if phase == "袭击" and len(allies) > 1:
+            for row in reversed(notices):
+                if offer := re.match(r"狼队私信：\d+ 号提议袭击 (\d+) 号", row):
+                    if int(offer[1]) in options:
+                        target = int(offer[1])
+                    break
         if phase in ("发言", "投票"):
             # 跟票者也可能被怀疑。平分时沿用事先洗好的顺序。
             def score(i: int) -> int:
@@ -431,6 +428,8 @@ class Offline:
                 return (
                     20 * (checks.get(i) == "狼人")
                     + 2 * (previous.get(i) == me)
+                    + (record[i, me] >= 2)
+                    + 4 * (checks.get(claims.get(i, 0)) == "好人")
                     + (previous.get(me) == i)
                     + 3 * (claims.get(i) == me)
                     + 2 * (i in claims and len(claims) > 1)
@@ -445,6 +444,10 @@ class Offline:
         if phase == "发言":
             if checks.get(target) == "狼人":
                 speech = f"我是预言家，验到 {target} 号是狼，今天请跟我投。"
+            elif checks.get(claims.get(target, 0)) == "好人":
+                speech = f"{target} 号，你报的查杀和我的查验矛盾。请解释 {claims[target]} 号的身份。"
+            elif record[target, me] >= 2:
+                speech = f"{target} 号，你已经投过我 {record[target, me]} 次了，哪句发言让你坚持这个判断？"
             elif previous.get(target) == me:
                 speech = f"{target} 号上轮投我，今天有什么新的证据？"
             elif target in claims and len(claims) > 1:

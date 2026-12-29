@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from examples.werewolf import Offline, Save, Village
-from yawn_agent import ModelError, ModelRequest, Reply
+from yawn_agent import Message, ModelError, ModelRequest, Reply
 
 
 class Werewolf(unittest.IsolatedAsyncioTestCase):
@@ -43,10 +43,11 @@ class Werewolf(unittest.IsolatedAsyncioTestCase):
 
         for seed, expected in (
             (7, "狼人"),
-            (1, "狼人"),
+            (1, "好人"),
             (8, "狼人"),
             (4, "好人"),
-            (279, "平局"),
+            (279, "狼人"),
+            (470, "平局"),
         ):
             with self.subTest(seed=seed):
                 lines = []
@@ -180,6 +181,11 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                     destination="other",
                 )
             stale, game = restore(), restore()
+            assert stale.save
+            with self.assertRaisesRegex(ValueError, "不可刷新"):
+                stale.save.load()
+            with self.assertRaisesRegex(ValueError, "独立"):
+                Village(Offline(7), 7, save=stale.save)
             with self.assertRaisesRegex(ModelError, "其他裁判"):
                 stale.commit()
             reference = Village(Offline(7), 7, lambda _: None)
@@ -230,3 +236,115 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                 self.assertEqual(restored.moves, game.moves)
                 self.assertEqual(await restored.play(), "狼人")
                 self.assertEqual(restored.budget.rounds, 20)
+
+    async def test_strategy_uses_official_ballots_and_direct_claims_only(self):
+        player = Offline(7)
+        view = {
+            "阶段": "发言",
+            "座位": 1,
+            "第几天": 3,
+            "今日指认": {},
+            "候选": [2, 3],
+            "查验": {4: "好人"},
+        }
+
+        async def move(*notices):
+            rows = (*notices, json.dumps(view))
+            reply = await player.complete(
+                ModelRequest(tuple(Message("user", row) for row in rows))
+            )
+            return json.loads(reply.content)
+
+        questions = "3 号质疑 4 号　你说自己是预言家，解释一下。2→1 2→1"
+        self.assertEqual(await move(questions), await move())
+        claim = "3 号质疑 4 号　我跳预言家，昨晚查了 4 号，是狼。"
+        contradiction = await move(questions, claim)
+        self.assertEqual(contradiction["target"], 3)
+        self.assertIn("查验矛盾", contradiction["speech"])
+        repeated = await move("投票　2→1　3→2", "投票　2→1　3→2")
+        self.assertEqual(repeated["target"], 2)
+        self.assertIn("投过我 2 次", repeated["speech"])
+
+    async def test_resume_at_wolf_offer_statement_and_final_commit(self):
+        reference = Village(Offline(7), 7, lambda _: None)
+        await reference.play()
+        script = """
+import asyncio, os, sys
+from pathlib import Path
+from examples.werewolf import Save, Village, Offline
+class Interrupt(Save):
+    def write(self, account, state=None):
+        super().write(account, state)
+        if state and state["phase"] == sys.argv[2] and (
+            len(state["moves"]) == 1 or len(state["suspects"]) == 2 or state["phase"] == "结束"
+        ):
+            os._exit(31)
+asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
+"""
+        for phase in ("夜晚", "讨论", "结束"):
+            with self.subTest(phase=phase), TemporaryDirectory() as folder:
+                path = Path(folder) / "game.db"
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-c", script, str(path), phase],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 31, proc.stderr)
+                game = Village(
+                    Offline(7),
+                    7,
+                    lambda _: None,
+                    save=Save(path, resume=True),
+                    resume=True,
+                )
+                self.assertEqual(game.phase, phase)
+                await game.play()
+                self.assertEqual(game.public, reference.public)
+                self.assertEqual(game.budget.rounds, reference.budget.rounds)
+                self.assertEqual(game.alive, reference.alive)
+
+    async def test_takeover_during_inference_fences_previous_seat(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "game.db"
+
+            class Replace(Offline):
+                async def complete(self, request):
+                    Village(
+                        Offline(7),
+                        7,
+                        lambda _: None,
+                        save=Save(path, resume=True),
+                        resume=True,
+                        live=True,
+                    )
+                    assert request.current is not None
+                    assert not await request.current()
+                    return await super().complete(request)
+
+            old = Village(Replace(7), 7, lambda _: None, save=Save(path), live=True)
+            with self.assertRaisesRegex(ModelError, "revoked"):
+                await old.play()
+            saved, usage = Save(path, resume=True).load()
+            self.assertEqual((saved["moves"], usage["rounds"]), ({}, 1))
+            self.assertIsNone(usage["tokens"])
+            self.assertEqual(saved["public"], ["第 1 夜"])
+            self.assertFalse(old.moves)
+
+    def test_incompatible_or_cross_seat_record_cannot_take_over(self):
+        for mismatch in ("version", "owner"):
+            with self.subTest(mismatch=mismatch), TemporaryDirectory() as folder:
+                path = Path(folder) / "game.db"
+                store = Save(path)
+                game = Village(Offline(7), 7, lambda _: None, save=store)
+                state, _ = Save(path, resume=True).load()
+                if mismatch == "version":
+                    state["version"] = 1
+                else:
+                    seats = state["seats"]
+                    seats["1"], seats["2"] = seats["2"], seats["1"]
+                store.write(game.budget, state)
+                with self.assertRaises(ValueError):
+                    Village(Offline(7), 7, save=Save(path, resume=True), resume=True)
+                self.assertTrue(store.current())
