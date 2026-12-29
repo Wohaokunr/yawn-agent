@@ -1045,14 +1045,15 @@ class AgentRun(Generic[T]):
                 + (self._resume.protected_from if self._resume else len(history)),
             )
             if selected is not messages:
-                retained = {id(m) for m in selected}
-                self.forget_reads(
-                    {
-                        m.call_id
-                        for m in messages
-                        if m.role == "tool" and id(m) not in retained
-                    }
-                )
+                if self._reads:
+                    retained = {id(m) for m in selected if m.role == "tool"}
+                    self.forget_reads(
+                        {
+                            m.call_id
+                            for m in messages
+                            if m.role == "tool" and id(m) not in retained
+                        }
+                    )
                 await self._emit("compressed")
                 messages = selected
         return messages
@@ -1668,11 +1669,14 @@ class AgentRun(Generic[T]):
             if timeout is not None and state:
                 timeout -= state.elapsed
             with self.shared.active() if self.shared else nullcontext(None) as left:
-                result = await bounded(
-                    self._run(inference_only), timeout=minimum(timeout, left)
-                )
-            if self._stream is not None and result.reason != "stop":
-                await self._authorize()
+                timeout = minimum(timeout, left)
+                started = monotonic() if timeout is not None else 0
+                result = await bounded(self._run(inference_only), timeout)
+                # Timed tasks yield back to the loop. Validators can also revoke access.
+                if self.current and (result.reason == "stop" or self._stream):
+                    if timeout is not None:
+                        timeout -= monotonic() - started
+                    await bounded(self._authorize(), timeout)
             if not self._live():
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):

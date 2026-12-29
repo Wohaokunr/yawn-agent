@@ -345,6 +345,8 @@ class AgentSession(Generic[T]):
         self._revoked = bool(self.messages)
 
     def clear(self) -> None:
+        if self.uncertain:
+            raise RuntimeError("Reconcile the previous write before clearing")
         self._invalidate()
         if self._factory is None:
             self._scope = None

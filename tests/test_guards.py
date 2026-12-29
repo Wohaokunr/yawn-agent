@@ -171,6 +171,37 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         allowed = True
         self.assertFalse(await model.requests[0].current())
 
+    async def test_final_commit_rechecks_after_timed_join_or_validation(self):
+        from dataclasses import dataclass
+        from yawn_agent import Structured
+
+        @dataclass
+        class Vote:
+            vote: int
+
+        async def current():
+            return allowed
+
+        def revoke(*_):
+            nonlocal allowed
+            allowed = False
+            return True
+
+        class Answer:
+            async def complete(self, request):
+                if timed:
+                    asyncio.get_running_loop().call_soon(revoke)
+                return Reply('{"vote":5}')
+
+        for timed in (False, True):
+            allowed = True
+            agent = Agent(Answer(), budget=Budget(seconds=5 if timed else None))
+            session = agent.session(current=current)
+            output = Structured(Vote, None if timed else revoke)
+            result = await session.run("vote", output=output)
+            self.assertEqual(result.reason, "revoked")
+            self.assertEqual(session.messages, [])
+
     async def test_accounting_and_private_continuations(self):
         handler = AsyncMock(return_value="ok")
         private = object()

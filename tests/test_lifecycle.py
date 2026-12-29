@@ -459,6 +459,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         assert session.uncertain is not None
         self.assertEqual(session.uncertain.id, "op")
         with self.assertRaises(RuntimeError):
+            session.clear()
+        with self.assertRaises(RuntimeError):
             await AgentRun(agent, session).run("retry")
         with self.assertRaises(ValueError):
             session.reconcile("op", outcome="success")
