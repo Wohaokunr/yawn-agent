@@ -37,6 +37,9 @@ class MappingTests(unittest.TestCase):
             )
             self.assertEqual(translate(request).max_tokens, expected)
 
+        capped = translate(ModelRequest(messages, remaining_tokens=10, input_reserve=7))
+        self.assertEqual((capped.max_tokens, capped.input_reserve), (3, 7))
+
         usage = {"input_tokens": 4, "output_tokens": 0}
         for result in (
             provider_reply(SimpleNamespace(tool_calls=[None]), usage=usage),

@@ -987,7 +987,9 @@ class AgentRun(Generic[T]):
             if available <= 0:
                 raise Exhausted
             request = replace(
-                request, max_output_tokens=minimum(available, step.max_output_tokens)
+                request,
+                input_reserve=estimate,
+                max_output_tokens=minimum(available, step.max_output_tokens),
             )
         return request
 

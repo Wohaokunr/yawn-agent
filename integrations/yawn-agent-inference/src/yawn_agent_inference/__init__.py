@@ -129,6 +129,7 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
         ),
         current=request.current,
         token_budget=request.remaining_tokens,
+        input_reserve=request.input_reserve,
     )
 
 

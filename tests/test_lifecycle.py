@@ -403,6 +403,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         run = AgentRun(agent, reads=ReadCache(call_key, lambda _: "duplicate"))
         self.assertEqual((await run.run("input")).text, "ok")
         self.assertEqual(log, [1, 1])
+        self.assertEqual([r.input_reserve for r in model.requests], [3, 3, 3])
         self.assertEqual([r.max_output_tokens for r in model.requests], [9, 7, 4])
         self.assertEqual(len(model.requests[1].messages[-1].text), 3)
         self.assertEqual((await AgentRun(agent).run("x" * 101)).reason, "context_limit")

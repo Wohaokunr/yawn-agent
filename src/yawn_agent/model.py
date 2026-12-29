@@ -74,6 +74,7 @@ class ModelRequest:
         default=None, repr=False, compare=False
     )
     max_output_tokens: int | None = None
+    input_reserve: int = 0
 
 
 @dataclass(frozen=True, slots=True)
