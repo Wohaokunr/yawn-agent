@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from yawn_agent import (
     AgentRun,
@@ -68,6 +68,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
 
     async def test_repair_cache_write_and_terminal_prefix(self):
         replayed = []
+        settled = []
         effects = []
         replies = iter(
             [
@@ -99,6 +100,9 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         def observer(event):
             raise ValueError
 
+        async def settle():
+            settled.append(len(replayed))
+
         run = AgentRun(
             RunPlan(
                 budget=Budget(rounds=3),
@@ -109,6 +113,7 @@ class Plans(unittest.IsolatedAsyncioTestCase):
                 ),
                 repair=lambda call, reason: reason,
                 replay=lambda reply, values: replayed.append((reply, values)),
+                after_batch=settle,
             ),
             reads=ReadCache(
                 lambda name, args: call_key(name, args) if name == "read" else None,
@@ -124,8 +129,45 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replayed[2][1], ("ok", "seen 3", "ok", "ok", "ok"))
         self.assertEqual(len(replayed[2][0].tool_calls), 5)
         self.assertIsNone(replayed[2][0].continuation)
+        self.assertEqual(settled, [1, 2, 3])
         self.assertEqual(run.calls, 9)
         self.assertEqual([e.kind for e in run.events].count("reused"), 1)
+
+    async def test_closing_tools_replays_only_the_completed_prefix_then_wraps_up(self):
+        calls = Reply(
+            tool_calls=batch("preview", "write").tool_calls, continuation=object()
+        )
+        for close_at in ("model", "permit", "tool"):
+            complete = AsyncMock(side_effect=[calls, Reply("done")])
+            permit = AsyncMock(return_value=True)
+            execute = AsyncMock(return_value=ToolOutput("confirm"))
+            replay = Mock()
+            settle = AsyncMock()
+            gate = {"model": complete, "permit": permit, "tool": execute}[close_at]
+            run = AgentRun(
+                RunPlan(
+                    complete=complete,
+                    execute=execute,
+                    preflight=lambda _: True,
+                    replay=replay,
+                    after_batch=settle,
+                ),
+                permit=permit,
+                stop_tools=lambda gate=gate: gate.await_count > 0,
+            )
+            self.assertEqual((await run.run()).text, "done")
+            first, last = [call.args[0] for call in complete.await_args_list]
+            self.assertFalse(first.final)
+            self.assertTrue(last.final and last.stopped_early)
+            self.assertEqual(run.calls, 1 if close_at == "tool" else 0)
+            self.assertEqual(permit.await_count, 0 if close_at == "model" else 1)
+            self.assertEqual(execute.await_count, run.calls)
+            self.assertEqual(settle.await_count, run.calls)
+            if run.calls:
+                replay.assert_called_once_with(batch("preview"), ("confirm",))
+                self.assertIsNone(replay.call_args.args[0].continuation)
+            else:
+                replay.assert_not_called()
 
     async def test_revocation_discards_batch_and_blocks_next_call(self):
         current = True
@@ -146,8 +188,10 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             preflight=lambda *_: True,
             replay=lambda *_: self.fail(),
         )
-        result = await AgentRun(plan, current=check).run()
+        run = AgentRun(plan, current=check)
+        result = await run.run()
         self.assertEqual((writes, result.reason), (["first"], "revoked"))
+        self.assertEqual(run.calls, 1)
 
     async def test_hard_denial_rejects_prefix_and_never_retries(self):
         execute = AsyncMock()
@@ -161,6 +205,10 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await AgentRun(plan).run()).reason, "invalid_calls")
         complete.assert_awaited_once()
+        complete.return_value = Reply(tool_calls=(ToolCall("a", "hidden", "{"),))
+        restricted = AgentRun(plan, allowed_tools=frozenset({"first"}))
+        self.assertEqual((await restricted.run()).reason, "invalid_calls")
+        self.assertEqual(restricted.events[-1].kind, "denied")
         execute.assert_not_called()
 
     async def test_final_and_budget_guards(self):
@@ -176,6 +224,19 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue((await AgentRun(plan).run()).exhausted)
         execute.assert_not_awaited()
+        finish = RunPlan(
+            budget=Budget(rounds=1),
+            complete=AsyncMock(return_value=batch("finish")),
+            final_tools=frozenset({"finish"}),
+            preflight=lambda _: True,
+            execute=execute,
+            replay=lambda *_: None,
+        )
+        self.assertTrue(
+            (await AgentRun(finish, stop_tools=lambda: True).run()).exhausted
+        )
+        self.assertEqual((await AgentRun(finish).run()).reason, "stopped")
+        execute.assert_awaited_once()
 
     def test_anchor_and_compaction_preserve_recent_content(self):
         data = [{"role": "user", "content": str(i)} for i in range(6)]

@@ -138,6 +138,9 @@ class AgentRun:
         if self.current is not None and await self.current() is not True:
             raise _Revoked
 
+    def _tools_closed(self) -> bool:
+        return self.stop_tools is not None and self.stop_tools()
+
     async def _publish(self, text: str) -> None:
         await self._authorize()
         if self.on_text is not None:
@@ -155,7 +158,7 @@ class AgentRun:
 
         while rounds < self._round_limit:
             await self._authorize()
-            stopped = rounds > 0 and self.stop_tools is not None and self.stop_tools()
+            stopped = self._tools_closed()
             step = AgentRound(
                 rounds,
                 stopped or rounds + 1 == self._round_limit,
@@ -193,10 +196,13 @@ class AgentRun:
                 if remaining < 0 or (remaining == 0 and message.tool_calls):
                     return end("budget")
             if calls := message.tool_calls:
-                if step.final and any(
-                    call.name not in self._plan.final_tools for call in calls
+                if step.final and (
+                    step.stopped_early
+                    or any(call.name not in self._plan.final_tools for call in calls)
                 ):
                     return end("budget")
+                if self._tools_closed():
+                    continue
                 if not accept_calls(calls, seen, budget.batch):
                     return end("invalid_calls")
                 if (
@@ -262,14 +268,19 @@ class AgentRun:
             for call, text in zip(calls, outputs, strict=True)
         )
 
-    def _replay(self, reply: Reply, outputs: list[str]) -> None:
+    async def _replay(self, reply: Reply, outputs: list[str]) -> None:
         assert self._plan.replay is not None
+        if not outputs:
+            return
         if len(outputs) < len(reply.tool_calls):
             # A provider continuation may include additional, unexecuted calls.
             reply = replace(
                 reply, tool_calls=reply.tool_calls[: len(outputs)], continuation=None
             )
         self._plan.replay(reply, tuple(outputs))
+        if self._plan.after_batch is not None:
+            await self._plan.after_batch()
+            await self._authorize()
 
     async def _invoke(self, item: Invocation) -> ToolOutput:
         name = item.call.name
@@ -291,6 +302,11 @@ class AgentRun:
         plan = self._plan
         if plan.execute is None or plan.preflight is None:
             raise InvalidToolCall(0)
+        if self.allowed_tools is not None:
+            for index, call in enumerate(reply.tool_calls):
+                if call.name not in self.allowed_tools:
+                    self._record(Event("denied", step.index, call.id))
+                    raise InvalidToolCall(index)
         try:
             arguments = parse_batch(reply.tool_calls)
         except InvalidToolCall as exc:
@@ -298,7 +314,7 @@ class AgentRun:
             if plan.repair is None:
                 raise
             self.calls += len(reply.tool_calls)
-            self._replay(
+            await self._replay(
                 reply,
                 [
                     plan.repair(
@@ -316,9 +332,6 @@ class AgentRun:
             item = Invocation(
                 call, values, step, index, self.calls + index + 1, reply.content
             )
-            if self.allowed_tools is not None and call.name not in self.allowed_tools:
-                self._record(Event("denied", step.index, call.id))
-                raise InvalidToolCall(index)
             decision = plan.preflight(item)
             if decision is True:
                 batch.append((item, None))
@@ -335,6 +348,7 @@ class AgentRun:
             and isinstance(self.agent, Agent)
             and self.permit is None
             and self.current is None
+            and self.stop_tools is None
             and self.reads is None
             and all(self._tools[item.call.name].parallel_safe for item, _ in batch)
         ):
@@ -347,12 +361,14 @@ class AgentRun:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
             self.calls += len(batch)
-            self._replay(reply, [result.content for result in results])
+            await self._replay(reply, [result.content for result in results])
             return True
 
         outputs: list[str] = []
         stopped = False
         for item, rejection in batch:
+            if item.index and self._tools_closed():
+                break
             call = item.call
             if rejection is not None:
                 self._record(Event("denied", step.index, call.id))
@@ -362,17 +378,17 @@ class AgentRun:
                     self._record(Event("denied", step.index, call.id))
                     return False
                 await self._authorize()
+                if self._tools_closed():
+                    break
                 result = await self._invoke(item)
-                await self._authorize()
             self.calls = item.number
+            if rejection is None:
+                await self._authorize()
             outputs.append(result.content)
             if result.stop:
                 stopped = True
                 break
-        self._replay(reply, outputs)
-        if plan.after_batch is not None:
-            await plan.after_batch()
-            await self._authorize()
+        await self._replay(reply, outputs)
         return not stopped
 
     async def run(self, message: Message | str | None = None) -> AgentResult:
