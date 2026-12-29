@@ -7,6 +7,7 @@ from yawn_agent import (
     AgentRun,
     AgentSession,
     Budget,
+    Message,
     ModelError,
     Reply,
     SharedBudget,
@@ -284,6 +285,58 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Members(unittest.IsolatedAsyncioTestCase):
+    async def test_revalidate_versioned_views_and_restore_only_accepted_seats(self):
+        versions = {"A": 1, "B": 1, "C": 2}
+        seen, accepted = [], {}
+
+        class Reader:
+            async def complete(self, request):
+                rows = [m.text for m in request.messages]
+                seen.append(rows)
+                if rows[-1] == "A-private-v1":
+                    versions["A"] += 1
+                    return Reply("obsolete")
+                return Reply("ok")
+
+        agent = Agent(Reader())
+        team = Team({i: agent.session(scope=i) for i in "AB"})
+
+        async def decide():
+            supplied = versions.copy()
+
+            def accept(key, result):
+                if versions[key] != supplied[key]:
+                    return False
+                accepted.update(team.snapshot(only=[key]))
+
+            return await team.collect(
+                {i: "decide" for i in team if i not in accepted},
+                context=lambda i: (Message("user", f"{i}-private-v{supplied[i]}"),),
+                on_result=accept,
+            )
+
+        first = await decide()
+        self.assertEqual((first["A"].reason, first["B"].reason), ("rejected", "stop"))
+        self.assertEqual(set(accepted), {"B"})
+        team = Team({i: agent.session(scope=i, snapshot=accepted.get(i)) for i in "AB"})
+        team.join("C", agent.session(scope="C"))
+        self.assertEqual(set(await decide()), {"A", "C"})
+        self.assertCountEqual(
+            seen,
+            [
+                ["decide", view]
+                for view in (
+                    "A-private-v1",
+                    "B-private-v1",
+                    "A-private-v2",
+                    "C-private-v2",
+                )
+            ],
+        )
+        self.assertEqual(accepted, team.snapshot())
+        self.assertNotIn("private", str(accepted))
+        self.assertNotIn("obsolete", str(accepted))
+
     async def test_late_true_cannot_authorize_a_decision_after_cancellation(self):
         async def check(with_callback):
             ended = asyncio.Event()
