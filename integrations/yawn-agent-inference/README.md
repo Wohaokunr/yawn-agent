@@ -6,6 +6,8 @@ InferenceModel translates the public agent model port to the public inference cl
 
 The model forwards each run's access check to the transport. It stays local even when multiple agents share a single client. Revocation prevents a queued retry from sending the prompt again.
 
+`ModelRequest.max_output_tokens` limits one response. The adapter uses the lower of that limit and the remaining task allowance, including for callers that set only `remaining_tokens`. Without a reliable input estimate the request can still exceed a task budget. `Reply.tokens`, `input_tokens` and `output_tokens` report available counts independently. Missing counts remain `None`.
+
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
 ## Streaming

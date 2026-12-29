@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 — local candidate
+
+Forward the run's per-request output limit and expose reported input, output and total token counts separately. Use YawnInference's single completion contract for partial responses, refusals and replay state. Requires yawn-agent 0.5.0 and yawn-inference 0.1.9 or newer in their respective minor series.
+
 ## 0.4.4 — local candidate
 
 Map normalized completions directly. Retain usage on malformed provider replies and discard incomplete replay state. Reject ambiguous call IDs and non-text outputs before appending a batch. Requires yawn-agent 0.4.5 and yawn-inference 0.1.8 or newer in the same minor series.

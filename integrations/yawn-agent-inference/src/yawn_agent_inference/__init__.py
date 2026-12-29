@@ -108,6 +108,8 @@ def replay_batch(
 
 
 def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Request:
+    limits = (request.max_output_tokens, request.remaining_tokens)
+    limit = min((n for n in limits if n is not None), default=None)
     return Request(
         tuple(_message(item, include_reasoning) for item in request.messages),
         tuple(
@@ -121,7 +123,7 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
             }
             for tool in request.tools
         ),
-        request.remaining_tokens,
+        limit,
         frozenset(
             {"text", *(part.kind for msg in request.messages for part in msg.media)}
         ),
@@ -130,15 +132,14 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
 
 
 def reply(value: Completion) -> Reply:
-    tokens = value.usage.get("total_tokens")
-    if value.finish not in {"stop", "tool_calls"}:
-        return Reply(value.text, finish=value.finish, tokens=tokens)
     return Reply(
         value.text,
         tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls),
         value.finish,
-        tokens,
-        value.continuation,
+        tokens=value.usage.get("total_tokens"),
+        continuation=value.continuation,
+        input_tokens=value.usage.get("prompt_tokens"),
+        output_tokens=value.usage.get("completion_tokens"),
     )
 
 
@@ -154,7 +155,7 @@ def provider_reply(
     try:
         return reply(message_result(message, finish, counts))
     except InferenceError as error:
-        return Reply(finish=error.kind, tokens=counts.get("total_tokens"))
+        return reply(Completion(finish=error.kind, usage=counts))
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,12 +167,12 @@ class InferenceModel:
 
     async def complete(self, request: ModelRequest | Request) -> Reply:
         """Use native prompts directly, including private continuation objects."""
-        if isinstance(request, Request):
-            data, on_text = request, None
-        else:
-            data = translate(request, include_reasoning=self.include_reasoning)
-            on_text = request.on_text
         try:
+            if isinstance(request, Request):
+                data, on_text = request, None
+            else:
+                data = translate(request, include_reasoning=self.include_reasoning)
+                on_text = request.on_text
             if not self.streaming and on_text is None:
                 return reply(await self.client.complete(data, route=self.route))
             stream = self.client.stream(data, route=self.route)

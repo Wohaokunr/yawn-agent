@@ -22,6 +22,31 @@ from yawn_agent_inference import (
 
 
 class MappingTests(unittest.TestCase):
+    def test_output_limit_and_reported_token_categories_are_independent(self):
+        messages = (Message("user", "question"),)
+        for remaining, limit, expected in (
+            (40, 12, 12),
+            (8, 12, 8),
+            (None, 8, 8),
+            (9, None, 9),
+            (None, None, None),
+        ):
+            request = ModelRequest(
+                messages, remaining_tokens=remaining, max_output_tokens=limit
+            )
+            self.assertEqual(translate(request).max_tokens, expected)
+
+        usage = {"input_tokens": 4, "output_tokens": 0}
+        for result in (
+            provider_reply(SimpleNamespace(tool_calls=[None]), usage=usage),
+            provider_reply(SimpleNamespace(content="done"), usage=usage),
+            reply(Completion("ok", usage=usage)),
+        ):
+            self.assertEqual(
+                (result.tokens, result.input_tokens, result.output_tokens), (4, 4, 0)
+            )
+        self.assertIsNone(reply(Completion("missing")).input_tokens)
+
     def test_assistant_replay_protects_reasoning_and_preserves_ids(self):
         turn = Reply(
             tool_calls=(ToolCall("b", "read", "{}"), ToolCall("a", "list", "{}")),
