@@ -55,6 +55,7 @@ class WriteReceipt:
     key: str = field(repr=False)
     status: Literal["success", "unknown", "not_executed"]
     id: str = field(default_factory=lambda: uuid4().hex)
+    reference: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -84,6 +85,11 @@ class Checkpoint:
     id: str = field(default_factory=lambda: uuid4().hex)
     writes: tuple[WriteReceipt, ...] = ()
     task_id: str = field(default_factory=lambda: uuid4().hex)
+    attempts: int | None = 0
+    proposals: int = 0
+    dispatched: int = 0
+    reused: int = 0
+    repairs: int = 0
     _spent: bool = field(default=False, init=False, compare=False)
 
     def _consume(self) -> None:
@@ -122,17 +128,23 @@ class Checkpoint:
             raise ValueError("Snapshot rejected")
         data = asdict(self)
         del data["_spent"]
+        data["format"] = 1
         return json.dumps(data, default=sorted, allow_nan=False)
 
     @classmethod
     def load(cls, source: str, claim: Callable[[str, str], bool]) -> Checkpoint:
         """Load trusted host data. Atomically consume id within its original scope."""
         data = json.loads(source)
+        if (
+            not isinstance(data, dict)
+            or type(data.get("format")) is not int
+            or data.pop("format") != 1
+            or "task_id" not in data
+        ):
+            raise ValueError("Resolve incompatible checkpoints before upgrading")
         opts = data["budget"]
         opts["batch"] = ToolLimits(**opts["batch"])
         data["budget"] = Budget(**opts)
-        if "task_id" not in data:
-            raise ValueError("Resolve legacy checkpoints before upgrading")
         data["writes"] = tuple(
             WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
             for item in data["writes"]
