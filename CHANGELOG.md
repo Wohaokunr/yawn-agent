@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5 — local candidate
+
+Add read-only turn previews, explicit control tools at the call limit, a shared worker pool and argument normalization for prepared plans. Settle only completed calls on partial permission denial and discard the pending exchange if session access is revoked.
+
 ## 0.4.4 — local candidate
 
 Honor tool closure during a batch and settle only the replayed prefix. Keep shared history intact during compaction and allow fresh reads for shortened results.

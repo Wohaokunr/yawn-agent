@@ -42,7 +42,7 @@ class RunPlan:
     """A prepared model context, e.g. a host-owned multimodal transcript.
 
     The model callback supplies one reply. The runtime owns validation, dispatch,
-    authorization, budgets and correlation. Replay receives only complete batches.
+    authorization, budgets and correlation. Replay receives only settled calls.
     """
 
     complete: Callable[[AgentRound], Awaitable[Reply | None]]
