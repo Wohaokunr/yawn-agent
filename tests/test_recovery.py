@@ -457,3 +457,45 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         session.reconcile(state.writes[-1].id, outcome="success")
         result = await session.resume()
         self.assertEqual((result.text, result.calls, effects), ("done", 3, [1]))
+
+    async def test_final_review_timeout_never_replays_unaccepted_answer(self):
+        from dataclasses import dataclass
+        from yawn_agent import Structured
+
+        @dataclass
+        class Decision:
+            value: int
+
+        done = False
+        effects = []
+
+        def save():
+            effects.append(1)
+            return "confirmed"
+
+        async def current():
+            if done:
+                raise asyncio.TimeoutError
+            return True
+
+        def accept(value):
+            nonlocal done
+            done = True
+            return True
+
+        session = Agent(
+            Offline(write(), Reply('{"value":42}', tokens=1)),
+            [tool(save, writes=True)],
+            output=Structured(Decision, validate=accept),
+        ).session(current=current)
+        run = session.turn()
+        with self.assertRaises(asyncio.TimeoutError):
+            await run.run("go")
+        state = session.checkpoint
+        assert state and run.result
+        self.assertEqual(
+            (run.result.phase, run.result.rounds, run.result.tokens),
+            ("authorization", 2, 3),
+        )
+        self.assertEqual((effects, state.history[-1].text), ([1], "confirmed"))
+        self.assertFalse(session.messages or run.result.committed)

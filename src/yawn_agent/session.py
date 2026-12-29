@@ -297,26 +297,59 @@ class AgentSession(Generic[T]):
     ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
+    def _check_binding(self, run: AgentRun) -> None:
+        # A manually constructed run may add guards, never drop the session grant.
+        bound = self._factory
+        if bound is not None:
+            options = bound.keywords
+            if run.agent is not bound.args[0] or run.shared is not options["shared"]:
+                raise ValueError("Use the bound session's turn()")
+            for name in ("current", "permit", "review", "persist"):
+                if options[name] is not None and options[name] is not getattr(
+                    run, name
+                ):
+                    raise ValueError(f"Cannot replace session {name}")
+            ceiling = options["allowed_tools"]
+            if ceiling is not None and (
+                run.allowed_tools is None or not run.allowed_tools <= ceiling
+            ):
+                raise ValueError("Cannot expand session tools")
+
+    def _claim(self, run: AgentRun) -> None:
+        """Atomically bind a single turn after all caller configuration is final."""
+        if run._started or self._running or self._draft is not None:
+            raise RuntimeError("Run consumed or session busy")
+        self._check_binding(run)
+        if self.uncertain:
+            raise RuntimeError(
+                "Verify the previous write and reconcile its operation ID"
+            )
+        if self.checkpoint is not run._resume:
+            raise RuntimeError("Resume or clear the pending session first")
+        if run._epoch != self._epoch or self._revoked:
+            raise ValueError("Session cleared or revoked")
+        if self._scope is not None and run.scope != self._scope:
+            raise ValueError("Session scope changed")
+        if not run.dry_run:
+            self._scope = run.scope
+        self._running = run
+
     def _commit(self, pending: list[Message], *, reset: bool = False) -> None:
         """Append settled rows, or replace the transcript after checkpoint replay."""
-        try:
-            if isinstance(self.messages, _History):
-                self.messages.commit(
-                    pending,
-                    self.history_chars,
-                    reset,
-                    retain_continuations=self.retain_continuations,
-                )
-                return
-            rows = pending if self.retain_continuations else committed_rows(pending)
-            if self.history_chars:
-                combined = rows if reset else [*self.messages, *rows]
-                self.messages[:] = retain_history(combined, self.history_chars)
-            else:
-                self.messages[0 if reset else len(self.messages) :] = rows
-        except BaseException:
-            pending.pop()  # Never replay an uncommitted final reply.
-            raise
+        if isinstance(self.messages, _History):
+            self.messages.commit(
+                pending,
+                self.history_chars,
+                reset,
+                retain_continuations=self.retain_continuations,
+            )
+            return
+        rows = pending if self.retain_continuations else committed_rows(pending)
+        if self.history_chars:
+            combined = rows if reset else [*self.messages, *rows]
+            self.messages[:] = retain_history(combined, self.history_chars)
+        else:
+            self.messages[0 if reset else len(self.messages) :] = rows
 
     @property
     def uncertain(self) -> ToolCall | None:

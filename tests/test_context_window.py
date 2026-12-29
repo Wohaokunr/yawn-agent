@@ -62,6 +62,39 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
                 rows, window.fit((*before, *tail[:length]), protected_from=len(before))
             )
 
+    async def test_evicted_call_before_checkpoint_cannot_invalidate_new_read(self):
+        calls = []
+
+        @tool
+        def read():
+            calls.append(1)
+            return "result"
+
+        class Model:
+            step = 0
+
+            async def complete(self, request):
+                self.step += 1
+                if self.step == 1:
+                    first.steer(kind="pause")
+                    return Reply("pause")
+                if self.step < 4:
+                    return Reply(
+                        tool_calls=(ToolCall("ab"[self.step - 2], "read", "{}"),)
+                    )
+                return Reply("ok")
+
+        session = Agent(Model(), [read], window=ContextWindow(64)).session()
+        session.messages.extend(
+            [Message("user", "x" * 80), *batch("a"), Message("assistant", "old")]
+        )
+        first = session.turn()
+        self.assertEqual((await first.run("next")).reason, "paused")
+        turn = session.turn()
+        turn.reads = ReadCache(call_key, lambda _: "duplicate")
+        result = await turn.resume()
+        self.assertEqual((result.reason, result.reused, calls), ("stop", 1, [1]))
+
     async def test_indexed_clipping_keeps_the_same_turns_and_continuations_as_fit(self):
         session = Agent(OfflineStub(), window=ContextWindow(100)).session()
         session.retain_continuations = True

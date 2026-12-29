@@ -20,10 +20,38 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from collections.abc import Set as AbstractSet
 
+    from .checkpoint import Pending, WriteReceipt
     from .model import Reply, ToolCall
     from .tools import Tool
 
-Batch = list[tuple[Invocation, ToolOutput | None]]
+Entries = list[tuple[Invocation, ToolOutput | None]]
+
+
+@dataclass(slots=True)
+class Batch:
+    """One validated proposal. Outputs are the settled prefix in proposal order."""
+
+    reply: Reply
+    items: Entries
+    answers: dict[str, Pending]
+    outputs: list[str] = field(default_factory=list)
+
+    def remaining(self, writes: list[WriteReceipt]) -> tuple[ToolCall, ...]:
+        # A write claim is durable before a projected result exists. Its
+        # operation ID, not a guessed cursor, determines whether to skip it.
+        suffix = self.reply.tool_calls[len(self.outputs) :]
+        if suffix and writes and writes[-1].call.id == suffix[0].id:
+            return suffix[1:]
+        return suffix
+
+    def parallel_end(self, tools: dict[str, Tool], width: int) -> int:
+        start = end = len(self.outputs)
+        while end < min(start + width, len(self.items)):
+            entry, rejection = self.items[end]
+            if rejection or not tools[entry.call.name].parallel_safe:
+                break
+            end += 1
+        return end
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -65,7 +93,7 @@ def prepare(
     limits: ToolLimits,
     offset: int,
     preview: bool,
-) -> tuple[tuple[CallCheck, ...], Batch, str]:
+) -> tuple[tuple[CallCheck, ...], Entries, str]:
     controls = plan.control_tools if plan else frozenset()
     calls = reply.tool_calls
     checks = [
