@@ -1,6 +1,7 @@
 import asyncio
+import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from yawn_agent import (
     Agent,
@@ -35,6 +36,51 @@ class Offline:
 
 
 class Recovery(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_snapshot_never_consumes_the_host_claim(self):
+        def save():
+            return "ok"
+
+        def review(item):
+            if item.call.id != "0":
+                return Wait("confirm", "approve?", item.call.id)
+
+        calls = tuple(ToolCall(str(i), "save", "{}") for i in range(3))
+        agent = Agent(Offline(Reply(tool_calls=calls)), (tool(save, writes=True),))
+        session = agent.session(review=review)
+        first, second = (await session.run("save")).waiting
+        await session.turn().resume({second.id: False})
+        state = session.checkpoint
+        assert state
+        raw = state.dumps(lambda _: True)
+        claim = Mock(return_value=True)
+        for path, invalid in (
+            (("calls",), -1),
+            (("repairs",), -1),
+            (("tokens",), True),
+            (("attempts",), -1),
+            (("elapsed",), float("nan")),
+            (("elapsed",), float("inf")),
+            (("protected_from",), -1),
+            (("protected_from",), len(state.history) + 1),
+            (("writes", 0, "status"), "lost"),
+            (("writes", 0, "dispatched"), False),
+            (("writes", 0, "call", "id"), first.call.id),
+            (("seen",), []),
+            (("waiting", 0, "call", "arguments"), "{ }"),
+            (("waiting", 1, "id"), first.id),
+            (("waiting", 1, "answer"), "yes"),
+        ):
+            with self.subTest(path=path, invalid=invalid):
+                row = data = json.loads(raw)
+                for part in path[:-1]:
+                    row = row[part]
+                row[path[-1]] = invalid
+                with self.assertRaises(ValueError):
+                    Checkpoint.load(json.dumps(data), claim)
+                claim.assert_not_called()
+        self.assertEqual(Checkpoint.load(raw, claim), state)
+        claim.assert_called_once_with(state.scope, state.id)
+
     async def test_continue_original_task_or_intentionally_repeat(self):
         writes = []
 

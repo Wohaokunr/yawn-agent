@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -209,24 +210,62 @@ class Checkpoint:
             not isinstance(data, dict)
             or type(data.get("format")) is not int
             or data.pop("format") != 1
-            or "task_id" not in data
+            or any(
+                not isinstance(data.get(k), str) or not data[k]
+                for k in ("task_id", "id")
+            )
         ):
             raise ValueError("Resolve incompatible checkpoints before upgrading")
+        counts = ("rounds", "calls", "proposals", "dispatched", "reused", "repairs")
+        metered = ("tokens", "input_tokens", "output_tokens", "attempts")
+        if (
+            any(type(data.get(k)) is not int or data[k] < 0 for k in counts)
+            or any(
+                data[k] is not None and (type(data[k]) is not int or data[k] < 0)
+                for k in metered
+            )
+            or type(data["elapsed"]) not in (int, float)
+            or not math.isfinite(data["elapsed"])
+            or data["elapsed"] < 0
+            or type(data["protected_from"]) is not int
+            or not 0 <= data["protected_from"] <= len(data["history"])
+        ):
+            raise ValueError("Invalid checkpoint counters or history boundary")
+        ids = [p.get("id") for p in (*data["writes"], *data["waiting"])]
+        if any(type(i) is not str or not i for i in ids) or len(ids) != len(set(ids)):
+            raise ValueError("Invalid checkpoint operation ID")
         data["budget"] = Budget._load(data["budget"])
         data["writes"] = tuple(
             WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
             for item in data["writes"]
         )
+        for receipt in data["writes"]:
+            if (
+                type(receipt.step) is not int
+                or not 0 <= receipt.step < data["rounds"]
+                or receipt.status not in ("success", "unknown", "not_executed")
+                or (receipt.status == "unknown" and receipt is not data["writes"][-1])
+                or type(receipt.dispatched) is not bool
+                or (receipt.status == "success" and not receipt.dispatched)
+            ):
+                raise ValueError("Invalid checkpoint write receipt")
         for key in ("groups", "allowed", "seen", "selected"):
             if data[key] is not None:
                 data[key] = frozenset(data[key])
         data["binding"] = tuple(data["binding"])
         data["guards"] = tuple(data["guards"])
         data["operations"] = tuple(ToolCall(**c) for c in data["operations"])
-        data["waiting"] = tuple(
-            Pending(ToolCall(**p["call"]), Wait(**p["wait"]), p["id"], p["answer"])
-            for p in data["waiting"]
-        )
+        bound = [c.id for c in data["operations"]] + [w.call.id for w in data["writes"]]
+        if len(set(bound)) != len(bound) or not data["seen"].issuperset(bound):
+            raise ValueError("Invalid checkpoint call binding")
+        operations = {c.id: c for c in data["operations"]}
+        waiting = []
+        for p in data["waiting"]:
+            item = Pending(ToolCall(**p["call"]), Wait(**p["wait"]), p["id"])
+            if operations.pop(item.call.id, None) != item.call:
+                raise ValueError("Mismatched pending operation")
+            waiting.append(item if p["answer"] is None else item.respond(p["answer"]))
+        data["waiting"] = tuple(waiting)
         data["history"] = _messages(data["history"])
         state = cls(**data)
         if claim(state.scope, state.id) is not True:
