@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from .engine import AgentResult, AgentRound, Budget
+from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
 from .tools import (
     CallCheck,
@@ -16,11 +18,12 @@ from .tools import (
     ReadCache,
     ToolOutput,
     accept_calls,
+    call_key,
     parse_batch,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from .model import Model, ToolCall, ToolSpec
     from .tools import Tool
@@ -80,14 +83,6 @@ class AgentSession:
     _running: bool = field(init=False, default=False, repr=False)
 
 
-@dataclass(frozen=True, slots=True)
-class Event:
-    kind: str
-    step: int
-    call_id: str = ""
-    tool: str = ""
-
-
 class _Revoked(Exception):
     """Interrupt a live request before publishing more output."""
 
@@ -106,6 +101,17 @@ class AgentRun:
     on_event: Callable[[Event], None] | None = None
     active_groups: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     dry_run: bool = field(default=False, kw_only=True)
+    scope: str = field(default="", kw_only=True, repr=False)
+    run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
+    result: AgentResult | None = field(default=None, init=False)
+    _stream: asyncio.Queue[Event | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
+    _last_issue: str = field(default="", init=False, repr=False)
+    _repeats: int = field(default=0, init=False)
+    _step: int = field(default=0, init=False)
+    _closed: bool = field(default=False, init=False)
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
@@ -159,11 +165,108 @@ class AgentRun:
             and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
         }
 
-    def _record(self, event: Event) -> None:
-        self.events.append(event)
+    def _record(self, event: Event, *, retain: bool = True) -> None:
+        event = replace(event, run_id=self.run_id, calls=self.calls)
+        # The compact audit list keeps its original contract. Deltas are transient.
+        if retain:
+            self.events.append(event)
+        if self._stream is not None:
+            self._stream.put_nowait(event)
         if self.on_event is not None:
             with suppress(Exception):
                 self.on_event(event)
+
+    def _emit(
+        self,
+        kind: str,
+        step: int,
+        call: ToolCall | None = None,
+        status: str = "",
+        tokens: int | None = None,
+    ) -> None:
+        self._record(
+            Event(
+                kind,
+                step,
+                call.id if call else "",
+                call.name if call else "",
+                status=status,
+                tokens=tokens,
+            ),
+            retain=False,
+        )
+
+    @asynccontextmanager
+    async def stream(
+        self, message: Message | str | None = None
+    ) -> AsyncIterator[AsyncIterator[Event]]:
+        """Own one run. Closing the context early cancels and joins the producer."""
+        if self._used or self._stream is not None:
+            raise RuntimeError("Run consumed")
+        queue = self._stream = asyncio.Queue()
+
+        async def produce() -> AgentResult:
+            try:
+                return await self.run(message)
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(produce())
+
+        async def receive() -> AsyncIterator[Event]:
+            while (event := await queue.get()) is not None:
+                yield event
+            await task
+
+        try:
+            yield receive()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._stream = None
+
+    def steer(
+        self, text: str = "", *, kind: InputKind = "note", scope: str = ""
+    ) -> Receipt:
+        """The run object is the destination. Only its authenticated owner may steer."""
+        if not self._used or self._closed or scope != self.scope or self.dry_run:
+            raise ValueError("No matching active run")
+        if kind not in {"note", "member", "correct", "pause", "cancel", "revoke"}:
+            raise ValueError("Invalid steering kind")
+        if kind in {"note", "correct", "member"} and not text.strip():
+            raise ValueError("Empty input")
+        if isinstance(self.agent, RunPlan) and kind not in {"cancel", "revoke"}:
+            raise ValueError("Use the plan owner's native transcript")
+        receipt = Receipt(self.run_id)
+        self._inputs.append(Input(kind, text, receipt))
+        return receipt
+
+    def _control(self) -> str:
+        for kind in ("revoke", "cancel", "pause"):
+            if any(item.kind == kind for item in self._inputs):
+                return kind
+        return ""
+
+    def _redirect(self) -> bool:
+        return any(
+            item.kind in {"correct", "cancel", "revoke", "pause"}
+            for item in self._inputs
+        )
+
+    def _inject(self) -> int:
+        for item in self._inputs:
+            if item.kind == "member":
+                self._pending.append(Message("assistant", "[member data] " + item.text))
+            else:
+                self._pending.append(Message("user", item.text))
+            item.receipt.status = "in_context"
+        return len(self._inputs)
+
+    def _consume(self, count: int) -> None:
+        for item in self._inputs[:count]:
+            item.receipt._settle("processed")
+        del self._inputs[:count]
 
     def extend_rounds(self, limit: int) -> None:
         """Extend a live run after discovery without changing the reusable definition."""
@@ -180,7 +283,9 @@ class AgentRun:
         }
 
     async def _authorize(self) -> None:
-        if self.current is not None and await self.current() is not True:
+        if (
+            self.current is not None and await self.current() is not True
+        ) or self._control() == "revoke":
             raise _Revoked
 
     def _tools_closed(self) -> bool:
@@ -188,6 +293,12 @@ class AgentRun:
 
     async def _publish(self, text: str) -> None:
         await self._authorize()
+        if self._redirect():
+            return
+        if self._stream is not None:
+            self._stream.put_nowait(
+                Event("text", self._step, run_id=self.run_id, text=text)
+            )
         if self.on_text is not None:
             await self.on_text(text)
 
@@ -203,7 +314,12 @@ class AgentRun:
 
         while rounds < self._round_limit:
             await self._authorize()
-            stopped = self._tools_closed()
+            self._step = rounds
+            if control := self._control():
+                return end("cancelled" if control == "cancel" else "paused")
+            injected = self._inject()
+            self._emit("context", rounds)
+            stopped = self._tools_closed() or self._repeats >= 3
             step = AgentRound(
                 rounds,
                 stopped or (not self.dry_run and rounds + 1 == self._round_limit),
@@ -213,7 +329,8 @@ class AgentRun:
                 if budget.tool_calls is not None
                 else None,
                 self._publish
-                if self.on_text is not None and not self.dry_run
+                if (self.on_text is not None or self._stream is not None)
+                and not self.dry_run
                 else None,
                 self.current,
                 min(
@@ -230,6 +347,11 @@ class AgentRun:
                 if str(exc) != "revoked":
                     raise
                 raise _Revoked from exc
+            self._emit(
+                "model_done",
+                rounds,
+                status=message.finish if message else "unavailable",
+            )
             rounds += 1
             await self._authorize()
             if message is None:
@@ -240,6 +362,7 @@ class AgentRun:
                 tokens = None
             elif tokens is not None:
                 tokens += usage
+            self._emit("budget", step.index, tokens=tokens)
             if message.finish not in {"stop", "tool_calls", "function_call"}:
                 return end(message.finish)
             if budget.tokens is not None:
@@ -248,7 +371,14 @@ class AgentRun:
                 remaining = budget.tokens - tokens
                 if remaining < 0 or (remaining == 0 and message.tool_calls):
                     return end("budget")
+            self._consume(injected)
+            if self._control() == "cancel":
+                return end("cancelled")
+            if self._redirect() or (self._inputs and not message.tool_calls):
+                continue
             if calls := message.tool_calls:
+                for call in calls:
+                    self._emit("proposed", step.index, call)
                 if step.final and (
                     step.stopped_early
                     or any(call.name not in self._plan.final_tools for call in calls)
@@ -259,6 +389,8 @@ class AgentRun:
                         return end("budget")
                     continue
                 checks, batch, reason = self._prepare(message, step, seen)
+                for check in checks:
+                    self._emit("validated", step.index, check.call, check.schema)
                 if self.dry_run:
                     for call in calls:
                         self._record(Event("planned", step.index, call.id, call.name))
@@ -366,13 +498,50 @@ class AgentRun:
         elif source := self._reads.get(key):
             assert self.reads is not None
             self._record(Event("reused", item.step.index, item.call.id, name))
+            self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         self._record(Event("tool", item.step.index, item.call.id, name))
+        if self._redirect():
+            return ToolOutput("Superseded before dispatch.", status="denied")
         assert self._plan.execute is not None
-        result = await self._plan.execute(item)
+        definition = self._offered.get(name)
+        try:
+            result = await self._plan.execute(item)
+        except BaseException as exc:
+            status = (
+                "unknown"
+                if definition and definition.writes
+                else (
+                    "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                )
+            )
+            self._emit("tool_done", item.step.index, item.call, status)
+            if status == "unknown" and isinstance(
+                exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)
+            ):
+                return ToolOutput(
+                    "Verify the result before retrying.", status="unknown"
+                )
+            raise
+        self._emit("tool_done", item.step.index, item.call, result.status)
         if key is not None and result.cacheable:
             self._reads[key] = (item.call.id, item.step.index + 1)
+        self._progress(
+            item,
+            "" if result.retryable or result.status == "success" else result.status,
+        )
         return result
+
+    def _progress(self, item: Invocation, issue: str) -> None:
+        key = (
+            issue + call_key(item.call.name, item.arguments)
+            if issue and issue != "invalid"
+            else ""
+        )
+        self._repeats = (
+            (self._repeats + 1 if key == self._last_issue else 1) if key else 0
+        )
+        self._last_issue = key
 
     def _prepare(self, reply: Reply, step: AgentRound, seen: set[str]):
         """A single pure binding/validation pass shared by previews and dispatch."""
@@ -500,51 +669,81 @@ class AgentRun:
     ) -> bool:
         if self._plan.execute is None:
             return False
-        # Only explicitly independent tools can overlap. Prepared plans may share
-        # mutable state or stop on a side effect, so preserve their serial contract.
-        if (
-            len(batch) > 1
-            and isinstance(self.agent, Agent)
+        parallel = (
+            isinstance(self.agent, Agent)
             and self.permit is None
             and self.current is None
             and self.stop_tools is None
             and self.reads is None
-            and all(self._offered[item.call.name].parallel_safe for item, _ in batch)
-        ):
-            tasks = [asyncio.create_task(self._invoke(item)) for item, _ in batch]
-            try:
-                results = await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            self.calls += len(batch)
-            await self._replay(reply, [result.content for result in results])
-            return True
-
+            and self.agent.project is None
+        )
         outputs: list[str] = []
         stopped = False
-        for item, rejection in batch:
-            if item.index and self._tools_closed():
+        while len(outputs) < len(batch):
+            item, rejection = batch[len(outputs)]
+            if (
+                self._redirect()
+                or self._repeats >= 3
+                or (item.index and self._tools_closed())
+            ):
                 break
+            start = end = len(outputs)
+            if parallel:
+                while (
+                    end < len(batch)
+                    and self._offered[batch[end][0].call.name].parallel_safe
+                ):
+                    end += 1
+            if end > start + 1:
+                tasks = [
+                    asyncio.create_task(self._invoke(entry))
+                    for entry, _ in batch[start:end]
+                ]
+                try:
+                    results = await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                outputs.extend(output.content for output in results)
+                self.calls += len(results)
+                if any(output.stop for output in results):
+                    stopped = True
+                    break
+                continue
             call = item.call
             if rejection is not None:
                 self._record(Event("denied", step.index, call.id))
                 result = rejection
+                self._progress(
+                    item,
+                    rejection.status if rejection.status != "success" else "denied",
+                )
             else:
+                self._emit("permission", step.index, call)
                 if self.permit is not None and await self.permit(call) is not True:
                     self._record(Event("denied", step.index, call.id))
                     await self._authorize()
                     stopped = True
                     break
                 await self._authorize()
-                if self._tools_closed():
+                if (
+                    self._tools_closed()
+                    or self._redirect()
+                    or (isinstance(self.agent, Agent) and call.name not in self._tools)
+                ):
                     break
                 result = await self._invoke(item)
             self.calls = item.number
             if rejection is None:
                 await self._authorize()
+            if self._repeats == 2 and isinstance(self.agent, Agent):
+                result = replace(
+                    result,
+                    content=result.content
+                    + "\nSame outcome twice. Change the arguments or finish.",
+                )
             outputs.append(result.content)
             if result.stop:
                 stopped = True
@@ -560,6 +759,7 @@ class AgentRun:
         ):
             raise ValueError("A prepared plan owns its input transcript")
         self.session._running = self._used = True
+        self._emit("start", 0)
         try:
             if isinstance(message, str):
                 message = Message("user", message)
@@ -577,12 +777,35 @@ class AgentRun:
                     else item
                     for item in self._pending
                 ]
+            self.result = result
             return result
         except _Revoked:
-            return AgentResult(
+            self._emit("revoked", self._step)
+            self.result = AgentResult(
                 reason="revoked", rounds=sum(e.kind == "model" for e in self.events)
             )
+            return self.result
+        except BaseException as exc:
+            self._emit(
+                "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                self._step,
+            )
+            raise
         finally:
+            self._closed = True
+            for item in self._inputs:
+                item.receipt._settle(
+                    "processed"
+                    if item.kind == self._control() and self.result
+                    else "unconsumed"
+                )
+            self._inputs.clear()
+            self._last_issue = ""
+            self._emit(
+                "end",
+                self._step,
+                status=self.result.reason if self.result else "interrupted",
+            )
             self.session._running = False
             self._pending.clear()
             self._reads.clear()

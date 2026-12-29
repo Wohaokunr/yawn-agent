@@ -110,3 +110,119 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(last.tools[0].parameters["required"], ["path"])
         self.assertEqual(last.tools[0].description, "Read a workspace file.")
+
+    async def test_correction_during_permission_and_unconsumed_on_failure(self):
+        @tool
+        def write():
+            raise AssertionError
+
+        receipts = []
+
+        async def permit(call):
+            with self.assertRaises(ValueError):
+                run.steer("wrong", scope="other")
+            receipts.append(
+                run.steer("use another file", scope="owner", kind="correct")
+            )
+            return True
+
+        model = Model(Reply(tool_calls=(ToolCall("x", "write", "{}"),)), Reply("ok"))
+        run = AgentRun(Agent(model, (write,)), scope="owner", permit=permit)
+        self.assertEqual((await run.run()).text, "ok")
+        self.assertEqual(model.requests[1].messages[-1].text, "use another file")
+        self.assertEqual(await receipts[0].wait(), "processed")
+
+        class Broken:
+            async def complete(self, request):
+                receipts.append(run.steer("data", kind="member"))
+                raise OSError
+
+        run = AgentRun(Agent(Broken()))
+        with self.assertRaises(OSError):
+            await run.run()
+        self.assertEqual(await receipts[1].wait(), "unconsumed")
+
+    async def test_stream_closes_its_only_model_request(self):
+        import asyncio
+
+        released = asyncio.Event()
+
+        class ModelStream:
+            async def complete(self, request):
+                try:
+                    await request.on_text("private")
+                    await asyncio.Event().wait()
+                finally:
+                    released.set()
+
+        run = AgentRun(Agent(ModelStream()))
+        async with run.stream("private") as events:
+            async for event in events:
+                self.assertEqual(event.run_id, run.run_id)
+                if event.kind == "text":
+                    self.assertEqual(event.text, "private")
+                    break
+        self.assertTrue(released.is_set())
+        self.assertNotIn("private", repr(run.events))
+        self.assertFalse(run.session.messages)
+
+    async def test_serial_writes_split_parallel_reads_and_timeout_is_unknown(self):
+        import asyncio
+
+        log = []
+        barriers = [asyncio.Event(), asyncio.Event()]
+
+        async def read(n: int):
+            if n % 2:
+                barriers[n // 2].set()
+            else:
+                await barriers[n // 2].wait()
+            log.append(n)
+            return str(n)
+
+        def save():
+            log.append("write")
+            if log.count("write") == 2:
+                raise ConnectionResetError
+            return "ok"
+
+        calls = tuple(
+            ToolCall(
+                str(i),
+                "save" if n is None else "read",
+                "{}" if n is None else '{"n":%d}' % n,
+            )
+            for i, n in enumerate([0, 1, None, 2, 3, None, 4])
+        )
+        observed = []
+        run = AgentRun(
+            Agent(
+                Model(Reply(tool_calls=calls)),
+                (tool(read, parallel_safe=True), tool(save, writes=True)),
+                Budget(seconds=2),
+            ),
+            on_event=observed.append,
+        )
+        self.assertEqual((await run.run()).reason, "stopped")
+        self.assertEqual(log, [1, 0, "write", 3, 2, "write"])
+        self.assertIn("unknown", [e.status for e in observed if e.kind == "tool_done"])
+        self.assertEqual(run.calls, 6)
+
+    async def test_repeat_only_identical_failures(self):
+        from yawn_agent import ToolOutput
+
+        @tool
+        def read(page: int):
+            return ToolOutput("no", status="failed")
+
+        model = Model(
+            *(
+                Reply(tool_calls=(ToolCall(str(i), "read", '{"page":%d}' % page),))
+                for i, page in enumerate((1, 2, 2, 2))
+            ),
+            Reply("finish"),
+        )
+        run = AgentRun(Agent(model, (read,)))
+        self.assertEqual((await run.run()).text, "finish")
+        self.assertEqual(run.calls, 4)
+        self.assertFalse(model.requests[-1].tools)

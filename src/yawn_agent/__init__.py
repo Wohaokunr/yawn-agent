@@ -1,8 +1,9 @@
 """Public API for independent agent definitions, sessions and runs."""
 
-from .agent import Agent, AgentRun, AgentSession, Event, RunPlan
+from .agent import Agent, AgentRun, AgentSession, RunPlan
 from .context import Window, anchored_window, clip_message, compact_tools
 from .engine import AgentResult, AgentRound, Budget
+from .events import Event, Receipt
 from .model import (
     Media,
     Message,
@@ -51,6 +52,7 @@ __all__ = [
     "ModelError",
     "ModelRequest",
     "ReadCache",
+    "Receipt",
     "Reply",
     "RunPlan",
     "Tool",
