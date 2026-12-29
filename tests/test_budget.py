@@ -282,7 +282,11 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             )
             model.complete.assert_awaited_once()
 
-    async def test_queued_write_rechecks_shared_tokens_after_thread_admission(self):
+    async def test_queued_write_rechecks_balance_after_thread_admission(self):
+        for limit in (Budget(tokens=5), Budget(rounds=2)):
+            await self._queued_write(limit)
+
+    async def _queued_write(self, limit):
         def save():
             self.fail("Dispatched after another member spent the balance")
 
@@ -293,7 +297,7 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             return True
 
         definition = tool(save, writes=True, thread_limit=1)
-        account = SharedBudget(Budget(tokens=5))
+        account = SharedBudget(limit)
         model = AsyncMock()
         model.complete.side_effect = [
             Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),

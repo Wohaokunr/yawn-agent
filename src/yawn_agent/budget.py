@@ -180,11 +180,20 @@ class SharedBudget:
             return 0
         return max(self.limit.tokens - self.tokens, 0)
 
-    def check(self, *, more: bool = True) -> int | None:
-        return token_balance(self.limit.tokens, self.tokens, more=more)
+    def check(self, *, more: bool = True, needs_round: bool = False) -> int | None:
+        remaining = token_balance(self.limit.tokens, self.tokens, more=more)
+        if needs_round and self.rounds >= self.limit.rounds:
+            raise Exhausted
+        if (
+            self.limit.seconds is not None
+            and self._active
+            and self.elapsed + (monotonic() - self._started) >= self.limit.seconds
+        ):
+            raise asyncio.TimeoutError
+        return remaining
 
-    def claim(self, count: int) -> None:
-        self.check()
+    def claim(self, count: int, *, final: bool = False) -> None:
+        self.check(needs_round=not final)
         left = self.remaining_calls
         if type(count) is not int or count < 1:
             raise ValueError("Expected a positive call count")
@@ -193,8 +202,8 @@ class SharedBudget:
         self.calls += count
 
     def offer(self, step: AgentRound, *, preview: bool) -> AgentRound:
-        remaining = minimum(step.remaining_tokens, self.check())
-        if self.rounds >= self.limit.rounds or remaining == 0:
+        remaining = minimum(step.remaining_tokens, self.check(needs_round=True))
+        if remaining == 0:
             raise Exhausted
         return replace(
             step,
@@ -202,14 +211,12 @@ class SharedBudget:
             remaining_tokens=remaining,
             remaining_calls=minimum(step.remaining_calls, self.remaining_calls),
             max_output_tokens=minimum(
-                step.max_output_tokens, remaining, self.limit.max_output_tokens
+                minimum(step.max_output_tokens, remaining), self.limit.max_output_tokens
             ),
         )
 
     def begin(self) -> None:
-        self.check()
-        if self.rounds >= self.limit.rounds:
-            raise Exhausted
+        self.check(needs_round=True)
         self.rounds += 1
         self._inflight += 1
 

@@ -450,6 +450,11 @@ class AgentRun(Generic[T]):
             self.current is not None and await self.current() is not True
         ) or not self._live():
             raise _Revoked
+        if (
+            self._budget.seconds is not None
+            and monotonic() - self._started >= self._budget.seconds
+        ):
+            raise asyncio.TimeoutError
 
     def _tools_closed(self) -> bool:
         return self.stop_tools is not None and self.stop_tools()
@@ -1146,7 +1151,10 @@ class AgentRun(Generic[T]):
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
         if self.shared:
-            self.shared.claim(1)
+            terminal = (
+                isinstance(self.agent, RunPlan) and name in self.agent.final_tools
+            )
+            self.shared.claim(1, final=terminal)
         self._usage.calls = max(self.calls, item.number)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
@@ -1164,7 +1172,7 @@ class AgentRun(Generic[T]):
                 try:
                     await self._recheck(item, review, write_key)
                     if self.shared:
-                        self.shared.check()
+                        self.shared.check(needs_round=True)
                 except BaseException:
                     self._settle_write(
                         item, write_key, "not_executed", dispatched=False
@@ -1476,7 +1484,13 @@ class AgentRun(Generic[T]):
                 ):
                     break
                 dispatched = self._usage.dispatched
-                result = await self._reviewed_call(item, batch)
+                try:
+                    result = await self._reviewed_call(item, batch)
+                except Exhausted as exc:
+                    # A competing member may have consumed the remaining offer.
+                    # Settle the completed prefix before reporting the refusal.
+                    terminal = exc.reason
+                    break
                 if result is None:
                     break
                 self._usage.calls = item.number

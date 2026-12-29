@@ -434,3 +434,25 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (result.dispatched, result.reused, execute.await_count), (2, 1, 2)
         )
+
+    async def test_budget_lost_during_batch_replays_the_completed_prefix(self):
+        from yawn_agent import SharedBudget
+
+        shared = SharedBudget(Budget(tool_calls=2))
+        outputs = []
+
+        async def execute(item):
+            shared.claim(1)  # another member claims the last slot
+            return ToolOutput("done")
+
+        plan = RunPlan(
+            complete=AsyncMock(return_value=batch("first", "second")),
+            preflight=lambda _: True,
+            execute=execute,
+            replay=lambda reply, values: outputs.append((reply.tool_calls, values)),
+        )
+        run = AgentRun(plan, shared=shared)
+        result = await run.run()
+        self.assertEqual((result.reason, result.dispatched), ("budget", 1))
+        self.assertEqual(outputs, [(batch("first").tool_calls, ("done",))])
+        self.assertEqual(run.settled_tools, {"first"})

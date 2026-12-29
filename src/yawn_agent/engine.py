@@ -21,8 +21,10 @@ T = TypeVar("T")
 N = TypeVar("N", int, float)
 
 
-def minimum(*limits: N | None) -> N | None:
-    return min((v for v in limits if v is not None), default=None)
+def minimum(first: N | None, second: N | None) -> N | None:
+    if first is None:
+        return second
+    return first if second is None or first <= second else second
 
 
 @dataclass(frozen=True, slots=True)
