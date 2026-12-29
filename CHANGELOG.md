@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0rc2 — local candidate
+
+- Add typed per-turn outputs, request-only context, narrower limits and approved field-specific repairs. Suppress unvalidated streaming drafts.
+- Collect independent private decisions with Team. Keep the existing session, pool, cancellation and run mechanisms. Restore scoped histories and shared consumption from one host transaction.
+- Drop repeated history normalization, schema construction and JSON round trips. Check constructed types, expire retry access, keep token metering outside context preparation and join blocking work on cancellation.
+- The referee example now checkpoints partial secret ballots and debits before inference. The adapter and inference protocol are unchanged. Old checkpoints with structured contracts need to finish under the original runtime. Bound sessions reject reconfiguration through a separate AgentRun. Use turn() for advanced controls.
+
 ## 0.7.0rc1 — local candidate
 
 - Prepare context before charging an inference round. Separate transport attempts, proposals, dispatches, replay hits and usage. Drain children before releasing timed runs.

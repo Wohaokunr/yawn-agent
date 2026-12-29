@@ -4,6 +4,51 @@ Asynchronous agent runs, tool orchestration and model ports.
 
 Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. Bind one conversation with `session = agent.session()` and use `await session.run("Hello")` for each new task. `session.turn()` creates an addressable single-use `AgentRun` for streaming, steering and delegation. Explicit `AgentRun(agent, session)` remains supported. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
 
+## Typed turns and independent members · 0.7.0rc2
+
+Run this offline after installing the core wheel.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from yawn_agent import Agent, Budget, Message, Reply, SharedBudget, Structured, Team
+
+@dataclass
+class Choice:
+    target: int
+
+class Local:
+    async def complete(self, request):
+        return Reply('{"target":2}')
+
+async def main():
+    account = SharedBudget(Budget(rounds=5))
+    agent = Agent(Local())
+    team = Team({k: agent.session(scope=k, shared=account) for k in ("a", "b")})
+    vote = Structured(Choice, validate=lambda c: c.target in {1, 2} or "eligible",
+                      rules={"eligible": ("$.target", "Choose an eligible number.")})
+    await team.tell("Round one")
+    await team.tell("Private note", to=["a"])
+    replies = await team.collect({"a": "Choose", "b": "Choose"}, output=vote)
+    print([r.require().target for r in replies.values()])
+    answer = await team["a"].run("Reconsider", output=vote, budget=Budget(rounds=1),
+                                 context=(Message("user", "Candidates 1, 2"),))
+    print(answer.require().target)
+
+asyncio.run(main())
+```
+
+- `session.run` and `session.turn` accept the same per-turn `output`, `context`, `budget` and `allowed_tools`. Extra context follows the definition's context on each request. It never enters the committed transcript or checkpoint. A model can still repeat it in its reply. Use only data this owner may see. Tool grants and all budget dimensions intersect the bound limits. A supplied output contract replaces the default for this turn. Keep authorization in live host checks.
+- `Structured(T)` yields `AgentResult[T]`. Read `value` as `T | None` or call `require()` for `T` with a `ModelError` on missing output. Validators may return True, False or an approved rule key. Each key maps to a static (field path, safe hint) pair supplied by the host. Unrecognized codes and rejected values stay out of prompts. Repairs carry only the latest diagnostic, disable tools and share the original limits. Structured turns suppress provisional text deltas.
+- Call a member directly for ordered speech. `team.tell(text, to=[...])` appends an approved user message to idle recipients. Omitting recipients broadcasts to current members. `team.collect` takes one private prompt per named member. Its output can be a single contract or a function of the name. Supply per-member temporary messages with `context=name_to_messages`. Use `timeout` for the queue plus execution and a shared WorkerPool to control concurrency. A synchronous `on_result(name, result)` can commit each finished decision. Results return in input order. Model failures and timeouts are classified per member. Parent cancellation or an unexpected exception drains the group. `team.leave(name)` revokes active work and excludes queued work. The host decides what to disclose, rechecks authority before publishing and owns settlement. Keep event sinks and tool caches private to the corresponding owners.
+- `run_blocking(fn, *args)` runs synchronous work in a thread and waits for cleanup even when cancelled. Limit blocking I/O at its source. `cancel_and_join(tasks)` drains asynchronous child tasks while preserving parent cancellation.
+
+### Recover a group
+
+Use `session.snapshot()` on idle sessions with distinct nonempty scopes and `account.snapshot()` on their shared meter. These are detached, private JSON-compatible records. Save them atomically with the host phase, membership, public log and completed decisions. If a session is parked, also save `session.checkpoint.dumps(accept)` and restore it through `Checkpoint.load(source, claim)`. A pending ID must match. Claims, access control, integrity, expiry, storage encryption and preventing rollback belong to the host.
+
+After an exclusive claim, call `SharedBudget.restore(data, limit=todays_limit)` once. Pass this same instance to each `agent.session(scope=scope, shared=meter, snapshot=record, current=check)`, rebinding the original guard kinds and current tool versions. Rebind the output and context with `session.turn(...).resume(...)` for configured tasks. Shape and guard checks cannot verify the meaning of a callback. Use live, versioned authority. An unsettled request leaves token usage unknown and blocks further token-capped inference. Time-capped accounts require all active runs to settle before snapshotting. An in-process child still needs its original parent. External writes need independent target evidence.
+
 ## Small applications
 
 ```python
@@ -23,7 +68,14 @@ async def answer(model):
 
 Run [the complete file organizer](examples/organize.py) with `python -I examples/organize.py` after installing the wheel. The example uses a temporary directory, an offline model, a read-only delegate, an atomic host claim, a simulated approval and a disconnect after the file move. [Roundtable](examples/roundtable.py) runs a multi-turn discussion. Pass `--research` to share only an authorized research result with a writer. [The calculator](examples/calculator.py) shows the explicit schema API. An optional adapter, [InferenceModel](integrations/yawn-agent-inference/README.md), connects real providers.
 
-[Seven-seat Werewolf](examples/werewolf.py) demonstrates private sessions, changing legal targets, hidden votes and a shared game budget. Run `python -I -X utf8 examples/werewolf.py --seed 7` for a deterministic offline match. Try seeds 1 and 8 for other endings. For model play, install the inference adapter, set `YAWN_DEMO_MODEL`, `YAWN_DEMO_URL` and `YAWN_DEMO_KEY`, then add `--live`. One match allows up to 120 model calls including repairs. The configured provider receives the private requests for every seat. Only public statements, ballots, eliminations and the final reveal go to the spectator console.
+[Seven-seat Werewolf](examples/werewolf.py) demonstrates private sessions, changing legal targets, hidden votes and a shared game budget. Run `python -I -X utf8 examples/werewolf.py --seed 7` for a deterministic offline match. Try seeds 4 and 279 for a village win and a draw. For model play, install the inference adapter, set `YAWN_DEMO_MODEL`, `YAWN_DEMO_URL` and `YAWN_DEMO_KEY`, then add `--live`. One match allows up to 120 model calls including repairs. The configured provider receives the private requests for every seat. Only public statements, complete ballots, eliminations and the final reveal go to the spectator console. For a private SQLite save, run the two commands below from the repository root. Pick an unused path, store it in a private directory and never distribute the database. It contains the referee's secrets in plaintext. Resume with the same seed, model mode and destination. A timeout, cancellation or interrupted process leaves uncommitted decisions pending. Every dispatched inference is charged before the provider receives it.
+
+```powershell
+python -I -X utf8 examples/werewolf.py --seed 7 --save match.db --pause-after 1
+python -I -X utf8 examples/werewolf.py --seed 7 --resume match.db
+```
+
+See the [research notes](docs/framework-research.zh.md) and [reproducible measurements](docs/performance.zh.md).
 
 - `tool(fn)` accepts synchronous or asynchronous trusted functions with named scalar, homogeneous Literal or list arguments. Synchronous code runs on the event loop by default. Bind private resources with a closure. `Annotated[int, "Page number"]` supplies a description. The same static pass fills immutable function defaults before review and dispatch, retaining the original call. An optional parameter annotated `ToolContext` receives task, run and operation IDs at dispatch and is excluded from the schema. For writes, forward `ctx.operation_id` as an idempotency key where the destination supports it. Return a JSON-compatible value, text or a `ToolOutput`. For richer schemas use ToolSpec. `tool(fn, group="files").restrict(path=["notes.txt"])` narrows both the visible schema and actual validator.
 - `run.discover()` returns metadata. `run.activate("files")` changes optional groups in registration order for the next request. `allowed_tools` is the outer ceiling. The async `permit(call)` checks individual dispatches. The async `current()` checks live session access. Models should check `request.current` again after queueing and on every retry. Pass the actual permission source, never model-generated summaries.
@@ -82,7 +134,7 @@ For prepared tools, `normalize_arguments(name, properties, required, args, conve
 
 For an idempotent write, keep one `WriteLedger` per turn. Compute `key = call_key(name, normalized_arguments)` after authorization. `claim(key)` returns a detached previous result or reserves the operation and returns None. An active claim raises `WriteInProgress`. Only the claimant may `record(key, outcome)` and must `release(key)` in a finally block. Store uncertain outcomes when repeating the action would be unsafe. This is in-memory coordination within one event loop.
 
-## New in 0.7.0rc1
+## Structured tools and approvals
 
 Use ordinary sessions for conversations. Reuse the definition across independent owners, creating a fresh SharedBudget for each logical job. Once the job and its children are complete, drop the account. Reusing it across new jobs carries the old consumption forward. AgentRun owns one execution. A RunPlan owns native prompt assembly, replay and host policies. Both paths use AgentRun._run.
 
@@ -120,9 +172,9 @@ async def approve(model, save, scope, target_revision, ask):
 
 ## Upgrade and recovery contract
 
-Install the matching 0.7.0rc1 adapter and inference 0.1.11. [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Snapshot format 1 requires the new loader. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
+Core 0.7.0rc2 works with the existing 0.7.0rc1 adapter and inference 0.1.11. [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Snapshot format 1 requires the new loader. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
 
-Bind `persist=job.save` to the session for durable writes. This synchronous transaction must check the current owner and cursor, atomically replace the record and return None, raising on failure. It saves the approved intent before dispatch, then updates each outcome. After a crash a pre-dispatch record is uncertain until verified by the target. Persist the reconciled state before proceeding. Use explicit tool versions across processes, rotating the version on any implementation, authority or binding change. Never transfer a live parent or shared account via a snapshot. After verification, inference-only recovery may also discard a pending local suffix. Resolve external handoffs separately. A host must seal success, manage expiry and revocation, and record delivery independently. See [organize](examples/organize.py) for SQLite claims and independent target evidence.
+Bind `persist=job.save` to the session for durable writes. This synchronous transaction must check the current owner and cursor, atomically replace the record and return None, raising on failure. It saves the approved intent before dispatch, then updates each outcome. After a crash a pre-dispatch record is uncertain until verified by the target. Persist the reconciled state before proceeding. Use explicit tool versions across processes, rotating the version on any implementation, authority or binding change. Never transfer a live parent or allow two owners to spend the same shared account. After verification, inference-only recovery may also discard a pending local suffix. Resolve external handoffs separately. A host must seal success, manage expiry and revocation, and record delivery independently. See [organize](examples/organize.py) for SQLite claims and independent target evidence.
 
 Run `python -I examples/evaluate.py` from a checkout with the package installed. Use `--case B`, `--output new.json`, or `--failed previous.json`. [Replay](examples/replay.py) compares synthetic permits, denials and missing tools with no real effects. [Team review](examples/team_review.py) handles partial evidence and two bounded revisions.
 

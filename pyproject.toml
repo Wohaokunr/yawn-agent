@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-agent"
-version = "0.7.0rc1"
+version = "0.7.0rc2"
 description = "Asynchronous agent runs, tool orchestration and model ports"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,4 +13,4 @@ requires-python = ">=3.10,<4"
 dependencies = []
 
 [tool.uv.build-backend]
-source-include = ["CHANGELOG.md", "examples/*.py", "tests/*.py", "ORIGIN.md"]
+source-include = ["CHANGELOG.md", "examples/*.py", "tests/*.py", "docs/*.md", "docs/*.json", "ORIGIN.md"]
