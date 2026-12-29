@@ -432,3 +432,32 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await AgentRun(plan).run()).reason, "stopped")
         self.assertEqual(calls, ["read", "read", "read", "finish"])
+
+    async def test_cancel_after_write_dispatch_requires_reconciliation(self):
+        import asyncio
+
+        from yawn_agent import AgentSession
+
+        entered = asyncio.Event()
+
+        async def write():
+            entered.set()
+            await asyncio.Event().wait()
+
+        model = Model(
+            Reply(tool_calls=(ToolCall("op", "write", "{}"),)), Reply("verified")
+        )
+        agent = Agent(model, (tool(write, writes=True),))
+        session = AgentSession()
+        task = asyncio.create_task(AgentRun(agent, session).run("write"))
+        await entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(session.uncertain.id, "op")
+        with self.assertRaises(RuntimeError):
+            await AgentRun(agent, session).run("retry")
+        with self.assertRaises(ValueError):
+            session.reconcile("wrong")
+        session.reconcile("op")
+        self.assertEqual((await AgentRun(agent, session).run("check")).text, "verified")

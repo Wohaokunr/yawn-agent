@@ -15,11 +15,13 @@ from .context import ContextOverflow, ContextWindow
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
+from .team import cancel_and_join
 from .tools import (
     CallCheck,
     InvalidToolCall,
     Invocation,
     ReadCache,
+    ToolLimits,
     ToolOutput,
     accept_calls,
     call_key,
@@ -87,12 +89,20 @@ class AgentSession:
     messages: list[Message] = field(default_factory=list, repr=False)
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
+    uncertain: ToolCall | None = field(init=False, default=None, repr=False)
     _running: bool = field(init=False, default=False, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
+
+    def reconcile(self, call_id: str) -> None:
+        """Release a blocked session after the host verified the external outcome."""
+        if self._running or not self.uncertain or self.uncertain.id != call_id:
+            raise ValueError("No matching uncertain operation")
+        self.uncertain = None
 
     def clear(self) -> None:
         self._epoch += 1
         self.messages.clear()
+        self.uncertain = None
         self.checkpoint = None
 
 
@@ -296,9 +306,7 @@ class AgentRun:
         try:
             yield receive()
         finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await cancel_and_join([task])
             self._stream = None
 
     def steer(
@@ -580,6 +588,12 @@ class AgentRun:
                     default=None,
                 ),
             )
+            if (
+                self.shared
+                and self.shared.rounds + 1 >= self.shared.limit.rounds
+                and not self.dry_run
+            ):
+                step = replace(step, final=True)
             try:
                 if self.shared and self.shared.limit.tokens is not None:
                     async with self.shared._meter:
@@ -772,7 +786,12 @@ class AgentRun:
 
     async def _invoke(self, item: Invocation) -> ToolOutput:
         name = item.call.name
-        key = self.reads.key(name, item.arguments) if self.reads else None
+        definition = self._offered.get(name)
+        key = (
+            self.reads.key(name, item.arguments)
+            if self.reads and not (definition and definition.writes)
+            else None
+        )
         if key is None:
             self._reads.clear()
         elif source := self._reads.get(key):
@@ -786,7 +805,6 @@ class AgentRun:
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
         assert self._plan.execute is not None
-        definition = self._offered.get(name)
         try:
             result = await self._plan.execute(item)
         except BaseException as exc:
@@ -797,6 +815,8 @@ class AgentRun:
                     "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
                 )
             )
+            if status == "unknown" and self._epoch == self.session._epoch:
+                self.session.uncertain = item.call
             self._emit("tool_done", item.step.index, item.call, status)
             if status == "unknown" and isinstance(
                 exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)
@@ -805,6 +825,12 @@ class AgentRun:
                     "Verify the result before retrying.", status="unknown"
                 )
             raise
+        if (
+            result.status == "unknown"
+            and definition
+            and self._epoch == self.session._epoch
+        ):
+            self.session.uncertain = item.call
         self._emit("tool_done", item.step.index, item.call, result.status)
         if key is not None and result.cacheable:
             self._reads[key] = (item.call.id, item.step.index + 1)
@@ -828,7 +854,13 @@ class AgentRun:
     def _prepare(self, reply: Reply, step: AgentRound, seen: set[str]):
         """A single pure binding/validation pass shared by previews and dispatch."""
         plan, calls = self._plan, reply.tool_calls
+        limits = plan.budget.batch
         if self.shared:
+            shared_limits = self.shared.limit.batch
+            limits = ToolLimits(
+                min(limits.calls, shared_limits.calls),
+                min(limits.arguments, shared_limits.arguments),
+            )
             step = replace(
                 step,
                 remaining_calls=minimum(
@@ -861,10 +893,8 @@ class AgentRun:
                 reason,
             )
 
-        if not accept_calls(calls, seen, plan.budget.batch):
-            issue = (
-                "budget" if len(calls) > plan.budget.batch.calls else "invalid_calls"
-            )
+        if not accept_calls(calls, seen, limits):
+            issue = "budget" if len(calls) > limits.calls else "invalid_calls"
             checks = [replace(c, reason=issue) for c in checks]
             return reject(issue)
         if (
@@ -999,11 +1029,16 @@ class AgentRun:
                     for entry, _ in batch[start:end]
                 ]
                 try:
-                    results = await asyncio.gather(*tasks)
+                    pending = set(tasks)
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            task.result()
+                    results = [task.result() for task in tasks]
                 except BaseException:
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await cancel_and_join(tasks)
                     raise
                 outputs.extend(output.content for output in results)
                 self.calls += len(results)
@@ -1091,6 +1126,8 @@ class AgentRun:
             message is not None or self.session.messages
         ):
             raise ValueError("A prepared plan owns its input transcript")
+        if self.session.uncertain:
+            raise RuntimeError("Verify the previous write and reconcile its call ID")
         if self.session.checkpoint is not self._resume:
             raise RuntimeError("Resume or clear the pending session first")
         self._epoch = self.session._epoch

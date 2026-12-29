@@ -90,6 +90,24 @@ def ready_tasks(
     ]
 
 
+async def cancel_and_join(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    """Do not propagate a second parent cancellation into child finalizers."""
+    children = tuple(tasks)
+    if not children:
+        return
+    for task in children:
+        task.cancel()
+    joined = asyncio.gather(*children, return_exceptions=True)
+    cancelled = False
+    while not joined.done():
+        try:
+            await asyncio.wait((joined,))
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def run_team(
     claim: Callable[[], tuple[list[str], bool]],
     work: Callable[[str], Coroutine[Any, Any, T]],
@@ -125,6 +143,4 @@ async def run_team(
                 break
         return False
     finally:
-        for task in active.values():
-            task.cancel()
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        await cancel_and_join(active.values())

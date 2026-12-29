@@ -49,3 +49,36 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
                 return True
 
         self.assertTrue(await asyncio.wait_for(next_job(), 1))
+
+    async def test_repeated_cancellation_during_member_cleanup(self):
+        from unittest.mock import AsyncMock
+
+        from yawn_agent import run_team
+
+        ready, closing, release, done = [asyncio.Event() for _ in range(4)]
+
+        async def work(name):
+            try:
+                ready.set()
+                await asyncio.Event().wait()
+            finally:
+                closing.set()
+                await release.wait()
+                done.set()
+
+        task = asyncio.create_task(
+            run_team(
+                lambda: (["job"], False),
+                work,
+                lambda _: True,
+                current=AsyncMock(return_value=True),
+            )
+        )
+        await ready.wait()
+        task.cancel()
+        await closing.wait()
+        task.cancel()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(done.is_set())
