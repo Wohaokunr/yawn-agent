@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
+from .checkpoint import _encode, _messages
 from .context import retain_history
-from .engine import Budget
+from .engine import Budget, minimum
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -59,20 +60,60 @@ class Agent(Generic[T]):
         on_event: Callable[[Event], None] | None = None,
         history_chars: int | None = None,
         checkpoint: Checkpoint | None = None,
+        snapshot: dict[str, Any] | None = None,
     ) -> AgentSession[T]:
         """Bind the reusable definition and host checks once for a conversation."""
         from .agent import AgentRun
 
+        agent = self
+        if snapshot is not None:
+            if (
+                snapshot.get("format") != 1
+                or not scope
+                or snapshot["scope"] != scope
+                or snapshot["shared"] != (shared.id if shared else "")
+                or snapshot["pending"] != (checkpoint.id if checkpoint else "")
+                or snapshot["guards"]
+                != [
+                    current is not None,
+                    permit is not None,
+                    review is not None,
+                    persist is not None,
+                ]
+            ):
+                raise ValueError("Session owner, guards or pending task changed")
+            grants = snapshot["tools"]
+            allowed_tools = (
+                frozenset(grants)
+                if allowed_tools is None
+                else allowed_tools.intersection(grants)
+            )
+            if any(
+                t.spec.name in allowed_tools and grants[t.spec.name] != t._binding
+                for t in self.tools
+            ):
+                raise ValueError("Session tool binding changed")
+            if snapshot["unrestricted"] and allowed_tools == {
+                t.spec.name for t in self.tools
+            }:
+                allowed_tools = None
+            active_groups = active_groups.intersection(snapshot["groups"])
+            history_chars = minimum(history_chars, snapshot["history_chars"])
+            agent = replace(
+                self, budget=self.budget.tightened(Budget._load(snapshot["budget"]))
+            )
         session: AgentSession[T] = AgentSession(
             history_chars=history_chars, checkpoint=checkpoint
         )
         session._scope = scope
         session._factory = partial(
             AgentRun,
-            self,
+            agent,
             scope=scope,
-            allowed_tools=allowed_tools,
-            active_groups=active_groups,
+            allowed_tools=frozenset(allowed_tools)
+            if allowed_tools is not None
+            else None,
+            active_groups=frozenset(active_groups),
             current=current,
             permit=permit,
             review=review,
@@ -80,6 +121,10 @@ class Agent(Generic[T]):
             persist=persist,
             on_event=on_event,
         )
+        if snapshot is not None:
+            session.messages.extend(_messages(snapshot["messages"]))
+            if history_chars:
+                session.messages[:] = retain_history(session.messages, history_chars)
         return session
 
 
@@ -94,15 +139,53 @@ class AgentSession(Generic[T]):
     _revoked: bool = field(init=False, default=False, repr=False)
 
     history_chars: int | None = field(default=None, kw_only=True)
-    _factory: Callable[[AgentSession], AgentRun] | None = field(
-        default=None, init=False, repr=False
-    )
+    _factory: partial[AgentRun] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.history_chars is not None and (
             type(self.history_chars) is not int or self.history_chars < 1
         ):
             raise ValueError("Expected a positive history limit")
+
+    def snapshot(self) -> dict[str, Any]:
+        """Export only this owner's committed data. Store a pending Checkpoint separately."""
+        if self._running or self._revoked:
+            raise RuntimeError("Cannot snapshot an active or revoked session")
+        run = self.turn()
+        if not run.scope or run.scope != self._scope:
+            raise ValueError("A recoverable conversation needs an owner scope")
+        assert isinstance(run.agent, Agent)
+        return {
+            "format": 1,
+            "scope": run.scope,
+            "shared": run.shared.id if run.shared else "",
+            "pending": self.checkpoint.id if self.checkpoint else "",
+            "budget": asdict(run.agent.budget),
+            "history_chars": self.history_chars,
+            "guards": [
+                run.current is not None,
+                run.permit is not None,
+                run.review is not None,
+                run.persist is not None,
+            ],
+            "groups": sorted(run.active_groups),
+            "unrestricted": run.allowed_tools is None,
+            "tools": {
+                t.spec.name: t._binding
+                for t in run.agent.tools
+                if run.allowed_tools is None or t.spec.name in run.allowed_tools
+            },
+            "messages": [
+                {
+                    "role": m.role,
+                    "text": m.text,
+                    "call_id": m.call_id,
+                    "media": [_encode(part) for part in m.media],
+                    "calls": [_encode(call) for call in m.calls],
+                }
+                for m in self.messages
+            ],
+        }
 
     @overload
     def turn(
@@ -246,7 +329,8 @@ class AgentSession(Generic[T]):
 
     def clear(self) -> None:
         self._invalidate()
-        self._scope = None
+        if self._factory is None:
+            self._scope = None
         self._revoked = False
         if self._running:
             self._running._interrupt()

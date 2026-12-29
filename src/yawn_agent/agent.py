@@ -132,6 +132,24 @@ class AgentRun(Generic[T]):
         self._epoch = self.session._epoch
         if self.allowed_tools is not None:
             self.allowed_tools = frozenset(self.allowed_tools)
+        # A manually constructed run may add guards, never drop the session grant.
+        bound = self.session._factory
+        if bound is not None:
+            options = bound.keywords
+            if (
+                self.agent is not bound.args[0]
+                or self.shared is not options["shared"]
+                or any(
+                    options[k] is not None and options[k] is not getattr(self, k)
+                    for k in ("current", "permit", "review", "persist")
+                )
+            ):
+                raise ValueError("Use the bound session's turn()")
+            ceiling = options["allowed_tools"]
+            if ceiling is not None and (
+                self.allowed_tools is None or not self.allowed_tools <= ceiling
+            ):
+                raise ValueError("Cannot expand session tools")
         if (self.review or self.persist) and not isinstance(self.agent, Agent):
             raise ValueError("Prepared plans own their confirmation transactions")
         self._budget = self.agent.budget

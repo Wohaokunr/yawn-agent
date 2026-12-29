@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field, fields, replace
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from .engine import Budget
 from .model import Media, Message, Reply, ToolCall
-from .tools import ToolLimits
+from .tools import unique_json_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+
+def _encode(value: Any) -> Any:
+    if isinstance(value, frozenset):
+        return sorted(value)
+    return {f.name: getattr(value, f.name) for f in fields(value) if f.init}
+
+
+def _messages(rows: list[dict[str, Any]]) -> tuple[Message, ...]:
+    return tuple(
+        Message(
+            item["role"],
+            item["text"],
+            media=tuple(Media(**m) for m in item["media"]),
+            calls=tuple(ToolCall(**c) for c in item["calls"]),
+            call_id=item["call_id"],
+        )
+        for item in rows
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,15 +194,17 @@ class Checkpoint:
         """Only store a snapshot if its content is safe for the target store."""
         if self._spent or accept(self) is not True:
             raise ValueError("Snapshot rejected")
-        data = asdict(self)
-        del data["_spent"]
-        data["format"] = 1
-        return json.dumps(data, default=sorted, allow_nan=False)
+        return json.dumps(
+            {"format": 1, **_encode(self)},
+            default=_encode,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
 
     @classmethod
     def load(cls, source: str, claim: Callable[[str, str], bool]) -> Checkpoint:
         """Load trusted host data. Atomically consume id within its original scope."""
-        data = json.loads(source)
+        data = json.loads(source, object_pairs_hook=unique_json_fields)
         if (
             not isinstance(data, dict)
             or type(data.get("format")) is not int
@@ -191,9 +212,7 @@ class Checkpoint:
             or "task_id" not in data
         ):
             raise ValueError("Resolve incompatible checkpoints before upgrading")
-        opts = data["budget"]
-        opts["batch"] = ToolLimits(**opts["batch"])
-        data["budget"] = Budget(**opts)
+        data["budget"] = Budget._load(data["budget"])
         data["writes"] = tuple(
             WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
             for item in data["writes"]
@@ -208,10 +227,7 @@ class Checkpoint:
             Pending(ToolCall(**p["call"]), Wait(**p["wait"]), p["id"], p["answer"])
             for p in data["waiting"]
         )
-        for item in data["history"]:
-            item["calls"] = tuple(ToolCall(**c) for c in item["calls"])
-            item["media"] = tuple(Media(**m) for m in item["media"])
-        data["history"] = tuple(Message(**m) for m in data["history"])
+        data["history"] = _messages(data["history"])
         state = cls(**data)
         if claim(state.scope, state.id) is not True:
             raise ValueError("Stale checkpoint")

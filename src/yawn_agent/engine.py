@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from .tools import ToolLimits
 
@@ -89,6 +89,10 @@ class Budget:
     tool_calls: int | None = None
     max_output_tokens: int | None = None
     model_seconds: float | None = None
+
+    @classmethod
+    def _load(cls, data: dict[str, Any]) -> Budget:
+        return cls(**{**data, "batch": ToolLimits(**data["batch"])})
 
     def tightened(self, original: Budget) -> Budget:
         """Intersect live limits with the original grant across every dimension."""
