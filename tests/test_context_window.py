@@ -77,7 +77,11 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         )
         session.clear()
         session.messages.extend(
-            [Message("developer", "fixed"), Message("user", "old" * 40)]
+            [
+                Message("developer", "fixed"),
+                Message("user", "old" * 40),
+                Message("assistant", "before"),
+            ]
         )
         await session.run("question")
         self.assertEqual(
