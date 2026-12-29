@@ -1,4 +1,22 @@
-# 五个 Python Agent 框架对 YawnAgent 的启发
+# rc4 对照研究
+
+2026-12-29 分别查询 PyPI 发布版本与官方仓库主线，按提交读取下面的实现和测试。文档和讨论解释设计动机，测试用于核实边界。没有在本机运行上游套件或拿框架间性能作比较。版本列指发布包，源码列指主线，两者可能不同。
+
+| 正式版与文档 | 本轮读取的主线实现、断言与讨论 | 对 rc4 的决定、成本和限制 |
+|---|---|---|
+| [OpenAI Agents SDK 0.30.0](https://pypi.org/project/openai-agents/0.30.0/) · [文档](https://openai.github.io/openai-agents-python/sessions/) | [实现 33b7879b](https://github.com/openai/openai-agents-python/blob/33b7879b7a724fa2a3d7e7196e519b3d62de728d/src/agents/run_internal/session_persistence.py#L724) · [测试](https://github.com/openai/openai-agents-python/blob/33b7879b7a724fa2a3d7e7196e519b3d62de728d/tests/memory/test_session.py#L803) · [讨论](https://github.com/openai/openai-agents-python/pull/4181) | 会话输入与本轮新增记录分开。历史重复注入的测试仍只存六条。保留临时 context 和本轮 pending，两者来源固定，省去按内容或对象身份重建来源的代价。代价是自由重排原生输入的宿主仍须自己回填。 |
+| [PydanticAI 2.85.0](https://pypi.org/project/pydantic-ai/2.85.0/) · [文档](https://pydantic.dev/docs/ai/api/pydantic-ai/usage/) | [实现 3ab4894b](https://github.com/pydantic/pydantic-ai/blob/3ab4894bcb9284157f2c81db196d73a69d3de374/pydantic_ai_slim/pydantic_ai/usage.py#L652) · [测试](https://github.com/pydantic/pydantic-ai/blob/3ab4894bcb9284157f2c81db196d73a69d3de374/tests/test_agent.py#L17590) · [讨论](https://github.com/pydantic/pydantic-ai/issues/4385) | 请求次数在发出前按已达上限判断，累计 token 有独立的超额判定。工具重试测试验证失败边界。我们让恰好用完的最后答复可以提交，所有新增工作都要有正余额。工具修正不独占一套请求账户。共享 token 额度串行计量会牺牲并行度。 |
+| [AgentScope 2.0.13](https://pypi.org/project/agentscope/2.0.13/) · [文档](https://docs.agentscope.io/en/versions/2.0.13/building-blocks/agent/interrupt-agent) | [实现 818e574b](https://github.com/agentscope-ai/agentscope/blob/818e574b50e29e6336da88c00e70a3e049cb0e19/src/agentscope/pipeline/_team_pipeline.py#L240) · [测试](https://github.com/agentscope-ai/agentscope/blob/818e574b50e29e6336da88c00e70a3e049cb0e19/tests/pipeline_team_test.py#L924) · [讨论](https://github.com/agentscope-ai/agentscope/pull/4697) | 旧中断不能误伤新任务。测试重发先前的中断，新的审批仍在。采用会话代次、席位对象和运行回执核对投递对象，不要求固定负责人。宿主承担收件人、资料版本和跨进程投递去重。 |
+| [LangGraph 1.3.6](https://pypi.org/project/langgraph/1.3.6/) · [文档](https://docs.langchain.com/oss/python/langgraph/persistence) | [实现 50690188](https://github.com/langchain-ai/langgraph/blob/5069018864d5f07dd862dce5deceed63de5523da/libs/langgraph/langgraph/pregel/_loop.py#L499) · [测试](https://github.com/langchain-ai/langgraph/blob/5069018864d5f07dd862dce5deceed63de5523da/libs/langgraph/tests/test_pregel.py#L936) · [讨论](https://github.com/langchain-ai/langgraph/pull/9314) | 保留部分成功写入，恢复时测试只重跑失败节点。这里只持有工具批次已回填前缀、已占用位置和未执行后缀，裁判按席位保存决定。省去图调度器及每步检查点，不能自动恢复任意 Python 协程或回滚外部动作。 |
+| [AutoGen AgentChat 0.7.5](https://pypi.org/project/autogen-agentchat/0.7.5/) · [文档](https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/state.html) | [实现 83909851](https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_base_group_chat.py#L775) · [测试](https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/python/packages/autogen-agentchat/tests/test_group_chat.py#L521) · [讨论](https://github.com/microsoft/autogen/pull/4436) | 按成员名导出团队状态，运行期间快照一致性受限。测试比较成员上下文、轮次与消息。这里在空闲或同步接受当前席位时允许快照，另核对 scope 与共享账号。宿主必须将席位、业务进度和账户放进同一事务。 |
+
+传输层还对照了 [OpenAI Python 的重试约定](https://github.com/openai/openai-python#retries)和本地安装版本。显式次数和框架轮次不同。令受限请求的 SDK 重试关闭，统一由能够重新鉴权和观察用量的 Client 重试。自定义传输仍须遵守同一约定。
+
+## 历史研究记录
+
+以下保留上一轮的版本和行号，方便追溯。当前实现以 [rc4 架构](architecture-0.7.0rc4.zh.md) 为准。
+
+## 五个 Python Agent 框架对 YawnAgent 的启发
 
 2026-12-29 重新查询了 PyPI 正式版、GitHub 发布标签和各仓库 `main`。下文的发布源码、主线及测试链接均固定到本次读取的提交。文档链接指向官方站点，可能随上游更新。核查方式是阅读实现、测试断言及讨论，没有运行上游套件，也没有跨框架跑分。YawnAgent 的本地行号统一以 `0.7.0rc2`（`d37267b`）为准，便于用 `git show d37267b:src/yawn_agent/agent.py` 等命令复核。
 
