@@ -9,7 +9,9 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from .budget import Exhausted, SharedBudget, accumulate, minimum
 from .checkpoint import Checkpoint, Pending, Wait
+from .context import ContextOverflow, ContextWindow
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
@@ -38,6 +40,8 @@ class Agent:
     budget: Budget = field(default_factory=Budget)
 
     instructions: str = ""
+    window: ContextWindow | None = None
+    estimate_input: Callable[[ModelRequest], int] | None = None
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
     project: Callable[[Invocation, ToolOutput], str] | None = None
 
@@ -110,6 +114,8 @@ class AgentRun:
     on_event: Callable[[Event], None] | None = None
     active_groups: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     dry_run: bool = field(default=False, kw_only=True)
+    shared: SharedBudget | None = field(default=None, kw_only=True)
+    _parent: AgentRun | None = field(default=None, init=False, repr=False)
     review: Callable[[Invocation], Wait | None] | None = field(
         default=None, kw_only=True
     )
@@ -127,6 +133,8 @@ class AgentRun:
     _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
     _last_issue: str = field(default="", init=False, repr=False)
     _repeats: int = field(default=0, init=False)
+    _input: int | None = field(default=0, init=False)
+    _output: int | None = field(default=0, init=False)
     _step: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
     events: list[Event] = field(default_factory=list, init=False)
@@ -162,6 +170,47 @@ class AgentRun:
         else:
             self._plan = self.agent
 
+    def child(
+        self, agent: Agent, *, allowed_tools: frozenset[str] = frozenset()
+    ) -> AgentRun:
+        """Delegate an explicit subset of the parent's bindings, with an empty session."""
+        if (
+            not self.shared
+            or self._closed
+            or self.dry_run
+            or not isinstance(self.agent, Agent)
+        ):
+            raise ValueError("Delegation requires a live shared account")
+        tools = {t.spec.name: t for t in agent.tools}
+        if any(
+            name not in self._tools or tools.get(name) is not self._tools[name]
+            for name in allowed_tools
+        ):
+            raise ValueError("Delegation cannot expand the tool set")
+
+        async def current() -> bool:
+            return (
+                not self._closed
+                and not self._redirect()
+                and self._epoch == self.session._epoch
+                and (self.current is None or await self.current() is True)
+            )
+
+        child = AgentRun(
+            agent,
+            shared=self.shared,
+            scope=self.scope,
+            allowed_tools=allowed_tools,
+            permit=self.permit,
+            current=current,
+            review=self.review,
+            stop_tools=self.stop_tools,
+            on_event=self.on_event,
+            active_groups=self.active_groups,
+        )
+        child._parent = self
+        return child
+
     def discover(self, group: str | None = None) -> tuple[ToolSpec, ...]:
         """Return discoverable metadata without changing dispatch authority."""
         if not isinstance(self.agent, Agent):
@@ -187,7 +236,12 @@ class AgentRun:
         }
 
     def _record(self, event: Event, *, retain: bool = True) -> None:
-        event = replace(event, run_id=self.run_id, calls=self.calls)
+        event = replace(
+            event,
+            run_id=self.run_id,
+            calls=self.calls,
+            parent_id=self._parent.run_id if self._parent else "",
+        )
         # The compact audit list keeps its original contract. Deltas are transient.
         if retain:
             self.events.append(event)
@@ -359,6 +413,8 @@ class AgentRun:
             rounds,
             self.calls,
             tokens,
+            self._input,
+            self._output,
             monotonic() - self._started,
             frozenset(seen),
             history,
@@ -369,6 +425,8 @@ class AgentRun:
             self.allowed_tools,
             self._binding(operations),
             self._guards(),
+            self.shared.id if self.shared else "",
+            self._parent.run_id if self._parent else "",
         )
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
@@ -391,6 +449,8 @@ class AgentRun:
             or state.scope != self.scope
             or state.budget != self.agent.budget
             or state.allowed != self.allowed_tools
+            or state.shared_id != (self.shared.id if self.shared else "")
+            or state.parent_id != (self._parent.run_id if self._parent else "")
             or any(
                 old and not live
                 for old, live in zip(state.guards, self._guards(), strict=True)
@@ -409,6 +469,36 @@ class AgentRun:
         self.run_id = state.run_id
         return await self.run()
 
+    async def _request(self, step: AgentRound) -> Reply | None:
+        shared = self.shared
+        if shared:
+            remaining = minimum(step.remaining_tokens, shared.remaining_tokens)
+            step = replace(
+                step,
+                remaining_tokens=remaining,
+                remaining_calls=minimum(step.remaining_calls, shared.remaining_calls),
+                max_output_tokens=minimum(
+                    step.max_output_tokens, remaining, shared.limit.max_output_tokens
+                ),
+            )
+            await self._authorize()
+            shared.begin()
+        self._record(Event("model", step.index))
+        try:
+            duration = self.agent.budget.model_seconds
+            if shared and (cap := shared.limit.model_seconds) is not None:
+                duration = min(duration, cap) if duration is not None else cap
+            message = await asyncio.wait_for(self._plan.complete(step), duration)
+        except (ContextOverflow, Exhausted):
+            raise
+        except BaseException:
+            if shared:
+                shared.settle(None)
+            raise
+        if shared:
+            shared.settle(message)
+        return message
+
     async def _run(self) -> AgentResult:
         budget = self._plan.budget
         state = self._resume
@@ -422,8 +512,11 @@ class AgentRun:
 
         async def dispatch(message: Reply, step: AgentRound, batch):
             before = self.calls
-            if not await self._execute(message, step, batch):
-                return end("stopped")
+            try:
+                if terminal := await self._execute(message, step, batch):
+                    return end(terminal)
+            except Exhausted:
+                return end("budget")
             if self._control() == "cancel":
                 return end("cancelled")
             if self._answers and not self._redirect():
@@ -465,10 +558,13 @@ class AgentRun:
                 return end("cancelled")
             injected = self._inject()
             self._emit("context", rounds)
-            stopped = self._tools_closed() or self._repeats >= 3
+            stopped = self._tools_closed()
+            finishing = self._repeats >= 3
             step = AgentRound(
                 rounds,
-                stopped or (not self.dry_run and rounds + 1 == self._round_limit),
+                stopped
+                or finishing
+                or (not self.dry_run and rounds + 1 == self._round_limit),
                 stopped,
                 remaining,
                 max(0, budget.tool_calls - self.calls)
@@ -484,11 +580,16 @@ class AgentRun:
                     default=None,
                 ),
             )
-            self._record(Event("model", rounds))
             try:
-                message = await asyncio.wait_for(
-                    self._plan.complete(step), budget.model_seconds
-                )
+                if self.shared and self.shared.limit.tokens is not None:
+                    async with self.shared._meter:
+                        message = await self._request(step)
+                else:
+                    message = await self._request(step)
+            except Exhausted:
+                return end("budget")
+            except ContextOverflow:
+                return end("context_limit")
             except ModelError as exc:
                 if str(exc) != "revoked":
                     raise
@@ -501,13 +602,12 @@ class AgentRun:
             rounds += 1
             await self._authorize()
             if message is None:
+                self._input = self._output = None
                 tokens = None
                 return end("unavailable")
-            usage = message.tokens
-            if type(usage) is not int or usage < 0:
-                tokens = None
-            elif tokens is not None:
-                tokens += usage
+            self._input = accumulate(self._input, message.input_tokens)
+            self._output = accumulate(self._output, message.output_tokens)
+            tokens = accumulate(tokens, message.tokens)
             self._emit("budget", step.index, tokens=tokens)
             if message.finish not in {"stop", "tool_calls", "function_call"}:
                 return end(message.finish)
@@ -516,6 +616,13 @@ class AgentRun:
                     return end("usage_missing")
                 remaining = budget.tokens - tokens
                 if remaining < 0 or (remaining == 0 and message.tool_calls):
+                    return end("budget")
+            if self.shared and self.shared.limit.tokens is not None:
+                if self.shared.tokens is None:
+                    return end("usage_missing")
+                if self.shared.tokens > self.shared.limit.tokens or (
+                    not self.shared.remaining_tokens and message.tool_calls
+                ):
                     return end("budget")
             self._consume(injected)
             if self._control() == "cancel":
@@ -587,17 +694,42 @@ class AgentRun:
             if self.agent.instructions
             else ()
         )
-        await self._authorize()
-        return await self.agent.model.complete(
-            ModelRequest(
-                (*prefix, *self._pending, *context),
-                tuple(t.spec for t in self._offered.values()),
-                step.remaining_tokens,
-                step.on_text,
-                step.current,
-                step.max_output_tokens,
+        messages = (*prefix, *self._pending, *context)
+        if self.agent.window:
+            selected = self.agent.window.fit(
+                messages, protected_from=len(prefix) + self._protected_from
             )
+            if selected is not messages:
+                retained = {id(m) for m in selected}
+                self.forget_reads(
+                    {
+                        m.call_id
+                        for m in messages
+                        if m.role == "tool" and id(m) not in retained
+                    }
+                )
+                self._emit("compressed", step.index)
+                messages = selected
+        request = ModelRequest(
+            messages,
+            tuple(t.spec for t in self._offered.values()),
+            step.remaining_tokens,
+            step.on_text,
+            step.current,
+            step.max_output_tokens,
         )
+        if self.agent.estimate_input and step.remaining_tokens is not None:
+            estimate = self.agent.estimate_input(request)
+            if type(estimate) is not int or estimate < 0:
+                raise ValueError("Invalid input estimate")
+            available = step.remaining_tokens - estimate
+            if available <= 0:
+                raise Exhausted
+            request = replace(
+                request, max_output_tokens=minimum(available, step.max_output_tokens)
+            )
+        await self._authorize()
+        return await self.agent.model.complete(request)
 
     def _accepts(self, item: Invocation) -> bool:
         tool = self._offered.get(item.call.name)
@@ -696,6 +828,13 @@ class AgentRun:
     def _prepare(self, reply: Reply, step: AgentRound, seen: set[str]):
         """A single pure binding/validation pass shared by previews and dispatch."""
         plan, calls = self._plan, reply.tool_calls
+        if self.shared:
+            step = replace(
+                step,
+                remaining_calls=minimum(
+                    step.remaining_calls, self.shared.remaining_calls
+                ),
+            )
         allowed = (
             self._offered.keys()
             if isinstance(self.agent, Agent)
@@ -822,9 +961,9 @@ class AgentRun:
         reply: Reply,
         step: AgentRound,
         batch: list[tuple[Invocation, ToolOutput | None]],
-    ) -> bool:
+    ) -> str:
         if self._plan.execute is None:
-            return False
+            return "invalid_calls"
         parallel = (
             isinstance(self.agent, Agent)
             and self.permit is None
@@ -836,12 +975,12 @@ class AgentRun:
             and self.agent.project is None
         )
         outputs: list[str] = []
-        stopped = False
+        terminal = ""
         while len(outputs) < len(batch):
             item, rejection = batch[len(outputs)]
             if (
                 self._redirect()
-                or self._repeats >= 3
+                or (self._repeats >= 3 and not step.final)
                 or (item.index and self._tools_closed())
             ):
                 break
@@ -853,6 +992,8 @@ class AgentRun:
                 ):
                     end += 1
             if end > start + 1:
+                if self.shared:
+                    self.shared.claim(end - start)
                 tasks = [
                     asyncio.create_task(self._invoke(entry))
                     for entry, _ in batch[start:end]
@@ -867,7 +1008,7 @@ class AgentRun:
                 outputs.extend(output.content for output in results)
                 self.calls += len(results)
                 if any(output.stop for output in results):
-                    stopped = True
+                    terminal = "stopped"
                     break
                 continue
             call = item.call
@@ -883,7 +1024,7 @@ class AgentRun:
                 if self.permit is not None and await self.permit(call) is not True:
                     self._record(Event("denied", step.index, call.id))
                     await self._authorize()
-                    stopped = True
+                    terminal = "stopped"
                     break
                 await self._authorize()
                 if (
@@ -920,6 +1061,8 @@ class AgentRun:
                     result = ToolOutput(approval.answer)
                     self._emit("tool_done", step.index, call, approval.wait.kind)
                 else:
+                    if self.shared:
+                        self.shared.claim(1)
                     result = await self._invoke(item)
             self.calls = item.number
             if rejection is None:
@@ -932,10 +1075,14 @@ class AgentRun:
                 )
             outputs.append(result.content)
             if result.stop:
-                stopped = True
+                terminal = (
+                    result.status
+                    if result.status in {"unknown", "cancelled", "interrupted"}
+                    else "stopped"
+                )
                 break
         await self._replay(reply, outputs)
-        return not stopped
+        return terminal
 
     async def run(self, message: Message | str | None = None) -> AgentResult:
         if self._used or self.session._running:
@@ -952,6 +1099,7 @@ class AgentRun:
         state = self._resume
         if state:
             self.calls = state.calls
+            self._input, self._output = state.input_tokens, state.output_tokens
             self._started -= state.elapsed
             self.session.checkpoint = None
         self._emit("resumed" if state else "start", state.rounds if state else 0)
@@ -964,12 +1112,13 @@ class AgentRun:
             self._protected_from = state.protected_from if state else len(self._pending)
             if message is not None:
                 self._pending.append(message)
-            result = await asyncio.wait_for(
-                self._run(),
-                timeout=(self.agent.budget.seconds - (state.elapsed if state else 0))
-                if self.agent.budget.seconds is not None
-                else None,
-            )
+            timeout = self.agent.budget.seconds
+            if timeout is not None and state:
+                timeout -= state.elapsed
+            if self.shared and self.shared.limit.seconds is not None:
+                left = self.shared.limit.seconds - (monotonic() - self.shared.started)
+                timeout = min(timeout, left) if timeout is not None else left
+            result = await asyncio.wait_for(self._run(), timeout=timeout)
             if self._epoch != self.session._epoch:
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
@@ -980,8 +1129,10 @@ class AgentRun:
                     else item
                     for item in self._pending
                 ]
-            self.result = result
-            return result
+            self.result = replace(
+                result, input_tokens=self._input, output_tokens=self._output
+            )
+            return self.result
         except _Revoked:
             self.session.checkpoint = None
             self._emit("revoked", self._step)

@@ -1,8 +1,16 @@
 """Public API for independent agent definitions, sessions and runs."""
 
 from .agent import Agent, AgentRun, AgentSession, RunPlan
+from .budget import SharedBudget
 from .checkpoint import Checkpoint, Pending, Wait
-from .context import Window, anchored_window, clip_message, compact_tools
+from .context import (
+    ContextOverflow,
+    ContextWindow,
+    Window,
+    anchored_window,
+    clip_message,
+    compact_tools,
+)
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Receipt
 from .model import (
@@ -45,6 +53,9 @@ __all__ = [
     "Budget",
     "CallCheck",
     "Checkpoint",
+    "ContextWindow",
+    "ContextOverflow",
+    "SharedBudget",
     "Pending",
     "Wait",
     "Event",

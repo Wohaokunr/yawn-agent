@@ -56,6 +56,8 @@ class Checkpoint:
     rounds: int
     calls: int
     tokens: int | None
+    input_tokens: int | None
+    output_tokens: int | None
     elapsed: float
     seen: frozenset[str]
     history: tuple[Message, ...]
@@ -66,6 +68,8 @@ class Checkpoint:
     allowed: frozenset[str] | None
     binding: tuple[str, ...]
     guards: tuple[bool, ...]
+    shared_id: str
+    parent_id: str
     id: str = field(default_factory=lambda: uuid4().hex)
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:

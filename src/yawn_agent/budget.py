@@ -1,0 +1,68 @@
+"""Optional task-wide accounting for related runs on the same event loop."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from time import monotonic
+from uuid import uuid4
+
+from .engine import Budget
+from .model import Reply
+
+
+class Exhausted(Exception):
+    """No further business operation may be started."""
+
+
+def minimum(*limits: int | None) -> int | None:
+    return min((v for v in limits if v is not None), default=None)
+
+
+def accumulate(total: int | None, amount: int | None) -> int | None:
+    if total is None or type(amount) is not int or amount < 0:
+        return None
+    return total + amount
+
+
+@dataclass(slots=True)
+class SharedBudget:
+    """One live task account. A token cap serializes metering, never tool execution."""
+
+    limit: Budget
+    id: str = field(default_factory=lambda: uuid4().hex, init=False)
+    rounds: int = field(default=0, init=False)
+    calls: int = field(default=0, init=False)
+    tokens: int | None = field(default=0, init=False)
+    started: float = field(default_factory=monotonic, init=False)
+    _meter: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    @property
+    def remaining_calls(self) -> int | None:
+        return (
+            None
+            if self.limit.tool_calls is None
+            else self.limit.tool_calls - self.calls
+        )
+
+    @property
+    def remaining_tokens(self) -> int | None:
+        if self.limit.tokens is None:
+            return None
+        if self.tokens is None:
+            return 0
+        return max(self.limit.tokens - self.tokens, 0)
+
+    def claim(self, count: int) -> None:
+        left = self.remaining_calls
+        if self.remaining_tokens == 0 or (left is not None and count > left):
+            raise Exhausted
+        self.calls += count
+
+    def begin(self) -> None:
+        if self.rounds >= self.limit.rounds or self.remaining_tokens == 0:
+            raise Exhausted
+        self.rounds += 1
+
+    def settle(self, message: Reply | None) -> None:
+        self.tokens = accumulate(self.tokens, message.tokens if message else None)

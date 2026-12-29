@@ -42,6 +42,14 @@ class AgentResult:
     planned: tuple[ToolCall, ...] = field(default=(), repr=False)
     checks: tuple[CallCheck, ...] = field(default=(), repr=False)
     waiting: tuple[Pending, ...] = field(default=(), repr=False)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def cost(self, input_rate: float, output_rate: float) -> float | None:
+        """Prices per reported token. No guess when either counter is missing."""
+        if self.input_tokens is None or self.output_tokens is None:
+            return None
+        return self.input_tokens * input_rate + self.output_tokens * output_rate
 
 
 @dataclass(frozen=True, slots=True)

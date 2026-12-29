@@ -203,7 +203,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             ),
             on_event=observed.append,
         )
-        self.assertEqual((await run.run()).reason, "stopped")
+        self.assertEqual((await run.run()).reason, "unknown")
         self.assertEqual(log, [1, 0, "write", 3, 2, "write"])
         self.assertIn("unknown", [e.status for e in observed if e.kind == "tool_done"])
         self.assertEqual(run.calls, 6)
@@ -346,3 +346,89 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await AgentRun(agent, session, permit=permit).resume()).tokens, 5
         )
+
+    async def test_child_isolation_and_aggregate_meter(self):
+        import asyncio
+
+        from yawn_agent import SharedBudget
+
+        meter = SharedBudget(Budget(rounds=3, tokens=6, tool_calls=1))
+        observed = []
+
+        @tool
+        def read():
+            return "ok"
+
+        agent = Agent(Model(), (read,))
+        parent = AgentRun(agent, shared=meter, on_event=observed.append)
+        parent.session.messages.append(Message("user", "private"))
+        with self.assertRaises(ValueError):
+            parent.child(agent, allowed_tools=frozenset({"write"}))
+        reply = Reply("finished", tokens=3, input_tokens=2, output_tokens=1)
+        models = [Model(reply) for _ in range(3)]
+        children = [parent.child(Agent(m, (read,))) for m in models]
+        results = await asyncio.gather(*(child.run("work") for child in children))
+        self.assertEqual([r.reason for r in results], ["stop", "stop", "budget"])
+        self.assertEqual(results[0].cost(2, 5), 9)
+        self.assertEqual((meter.rounds, meter.tokens), (2, 6))
+        self.assertEqual(models[0].requests[0].messages, (Message("user", "work"),))
+        self.assertFalse(models[0].requests[0].tools)
+        self.assertFalse(models[2].requests)
+        self.assertTrue(all(e.parent_id == parent.run_id for e in observed))
+
+    async def test_context_compaction_forgets_shortened_read_and_limits_output(self):
+        from yawn_agent import ContextWindow, ReadCache, call_key
+
+        log = []
+
+        @tool
+        def read():
+            log.append(1)
+            return "long result"
+
+        model = Model(
+            Reply(tool_calls=(ToolCall("a", "read", "{}"),), tokens=2),
+            Reply(tool_calls=(ToolCall("b", "read", "{}"),), tokens=3),
+            Reply("ok", tokens=4),
+        )
+        agent = Agent(
+            model,
+            (read,),
+            budget=Budget(tokens=12),
+            estimate_input=lambda request: 3,
+            window=ContextWindow(chars=100, tool_chars=3),
+        )
+        run = AgentRun(agent, reads=ReadCache(call_key, lambda _: "duplicate"))
+        self.assertEqual((await run.run("input")).text, "ok")
+        self.assertEqual(log, [1, 1])
+        self.assertEqual([r.max_output_tokens for r in model.requests], [9, 7, 4])
+        self.assertEqual(len(model.requests[1].messages[-1].text), 3)
+        self.assertEqual((await AgentRun(agent).run("x" * 101)).reason, "context_limit")
+
+    async def test_final_delivery_after_repeated_failure(self):
+        from yawn_agent import ToolOutput
+
+        calls = []
+        model = Model(
+            *(
+                Reply(tool_calls=(ToolCall(str(i), name, "{}"),))
+                for i, name in enumerate(("read", "read", "read", "finish"))
+            )
+        )
+
+        async def execute(item):
+            calls.append(item.call.name)
+            if item.call.name == "finish":
+                self.assertTrue(item.step.final)
+                return ToolOutput("delivered", stop=True)
+            return ToolOutput("failed", status="failed")
+
+        plan = RunPlan(
+            complete=model.complete,
+            preflight=lambda item: True,
+            execute=execute,
+            replay=lambda *_: None,
+            final_tools=frozenset({"finish"}),
+        )
+        self.assertEqual((await AgentRun(plan).run()).reason, "stopped")
+        self.assertEqual(calls, ["read", "read", "read", "finish"])
