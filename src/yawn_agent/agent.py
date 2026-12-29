@@ -386,7 +386,9 @@ class AgentRun:
             else:
                 if self.permit is not None and await self.permit(call) is not True:
                     self._record(Event("denied", step.index, call.id))
-                    return False
+                    await self._authorize()
+                    stopped = True
+                    break
                 await self._authorize()
                 if self._tools_closed():
                     break

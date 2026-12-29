@@ -169,6 +169,42 @@ class Plans(unittest.IsolatedAsyncioTestCase):
             else:
                 replay.assert_not_called()
 
+    async def test_permit_denial_settles_only_the_executed_prefix(self):
+        calls = Reply(
+            tool_calls=batch("write", "restricted", "later").tool_calls,
+            continuation=object(),
+        )
+        execute = AsyncMock(return_value=ToolOutput("received"))
+        replay, settle = Mock(), AsyncMock()
+        plan = RunPlan(
+            complete=AsyncMock(return_value=calls),
+            execute=execute,
+            preflight=lambda _: True,
+            replay=replay,
+            after_batch=settle,
+        )
+        run = AgentRun(plan, permit=AsyncMock(side_effect=[True, False]))
+        self.assertEqual((await run.run()).reason, "stopped")
+        self.assertEqual(run.calls, 1)
+        execute.assert_awaited_once()
+        replay.assert_called_once_with(batch("write"), ("received",))
+        self.assertIsNone(replay.call_args.args[0].continuation)
+        settle.assert_awaited_once()
+        denied = AgentRun(plan, permit=AsyncMock(return_value=False))
+        self.assertEqual((await denied.run()).reason, "stopped")
+        self.assertEqual(denied.calls, 0)
+        replay.assert_called_once()
+        settle.assert_awaited_once()
+        permit = AsyncMock(side_effect=[True, False])
+
+        async def current():
+            return permit.await_count < 2
+
+        revoked = AgentRun(plan, permit=permit, current=current)
+        self.assertEqual((await revoked.run()).reason, "revoked")
+        replay.assert_called_once()
+        settle.assert_awaited_once()
+
     async def test_revocation_discards_batch_and_blocks_next_call(self):
         current = True
         writes = []
