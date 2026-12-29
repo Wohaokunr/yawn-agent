@@ -13,6 +13,7 @@ from .schema import Check, compile_schema
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from .engine import AgentRound
     from .model import ToolCall, ToolSpec
 
 
@@ -115,3 +116,39 @@ def accept_calls(
         ids.add(call.id)
     seen.update(ids)
     return True
+
+
+@dataclass(frozen=True, slots=True)
+class Invocation:
+    """One validated call, with its position in the current run and batch."""
+
+    call: ToolCall
+    arguments: dict[str, object] = field(repr=False)
+    step: AgentRound
+    index: int
+    number: int
+    preamble: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    content: str = field(repr=False)
+    stop: bool = False
+    cacheable: bool = True
+
+
+def call_key(name: str, arguments: dict[str, object]) -> str:
+    """Canonical key for a host-selected, repeatable operation."""
+    return (
+        name
+        + ":"
+        + json.dumps(arguments, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadCache:
+    """A missing key invalidates earlier reads. Only successful reads are reusable."""
+
+    key: Callable[[str, dict[str, object]], str | None]
+    duplicate: Callable[[int], str]

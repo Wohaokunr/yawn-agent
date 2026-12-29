@@ -9,8 +9,9 @@ from yawn_agent import (
     ToolCall,
     ToolSpec,
 )
-from yawn_agent_inference import assistant_message, reply, translate
 from yawn_inference import Completion, Delta, StreamCollector
+
+from yawn_agent_inference import assistant_message, replay_batch, reply, translate
 
 
 class MappingTests(unittest.TestCase):
@@ -67,3 +68,14 @@ class MappingTests(unittest.TestCase):
         )
         self.assertEqual(result.tokens, 0)
         self.assertIsNone(reply(Completion()).tokens)
+
+    def test_replay_cannot_leave_an_unpaired_call(self):
+        messages = []
+        turn = Reply(tool_calls=(ToolCall("a", "read", "{}"),))
+        with self.assertRaises(ModelError):
+            replay_batch(messages, turn, ())
+        self.assertFalse(messages)
+        replay_batch(messages, turn, ("answer",))
+        self.assertEqual(
+            messages[-1], {"role": "tool", "tool_call_id": "a", "content": "answer"}
+        )

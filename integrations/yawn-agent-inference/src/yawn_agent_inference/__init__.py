@@ -91,6 +91,24 @@ def assistant_message(
     return assistant_turn(reply.continuation, data)
 
 
+def replay_batch(
+    messages: list[dict[str, Any]],
+    reply: Reply,
+    outputs: tuple[str, ...],
+    *,
+    include_reasoning: bool = False,
+) -> None:
+    """Append one complete, correlated tool exchange to a native chat transcript."""
+    if len(outputs) != len(reply.tool_calls):
+        raise ModelError("unpaired_tool_output")
+    assistant = assistant_message(reply, include_reasoning=include_reasoning)
+    messages.append(assistant)
+    messages.extend(
+        {"role": "tool", "tool_call_id": call.id, "content": content}
+        for call, content in zip(reply.tool_calls, outputs, strict=True)
+    )
+
+
 def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Request:
     return Request(
         tuple(_message(item, include_reasoning) for item in request.messages),
@@ -125,10 +143,12 @@ def reply(value: Completion) -> Reply:
     )
 
 
-def provider_reply(message: object, finish: str | None = None) -> Reply:
+def provider_reply(
+    message: object, finish: str | None = None, *, usage: dict[str, int] | None = None
+) -> Reply:
     """Decode responses from an already-configured or host-owned transport."""
     try:
-        return reply(message_result(message, finish))
+        return reply(message_result(message, finish, usage))
     except InferenceError as error:
         return Reply(finish=error.kind)
 
@@ -160,6 +180,7 @@ __all__ = [
     "InferenceModel",
     "assistant_message",
     "provider_reply",
+    "replay_batch",
     "reply",
     "translate",
 ]

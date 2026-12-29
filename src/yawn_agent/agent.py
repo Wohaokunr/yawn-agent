@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import math
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from .engine import AgentEngine, AgentResult
 from .model import Message, ModelRequest, Reply
-from .tools import InvalidToolCall, ToolLimits, parse_batch
+from .tools import (
+    InvalidToolCall,
+    Invocation,
+    ReadCache,
+    ToolLimits,
+    ToolOutput,
+    parse_batch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -58,6 +66,31 @@ class Agent:
             raise ValueError("Duplicate tool definition")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunPlan:
+    """A prepared model context, e.g. a host-owned multimodal transcript.
+
+    The model callback supplies one reply. The runtime owns validation, dispatch,
+    authorization, budgets and correlation. Replay receives only complete batches.
+    """
+
+    complete: Callable[[AgentRound], Awaitable[Reply | None]]
+    budget: Budget = field(default_factory=Budget)
+    execute: Callable[[Invocation], Awaitable[ToolOutput]] | None = None
+    replay: Callable[[Reply, tuple[str, ...]], None] | None = None
+    accepts: Callable[[ToolCall, dict[str, object]], bool] | None = None
+    repair: Callable[[ToolCall, str], str] | None = None
+    after_batch: Callable[[], Awaitable[None]] | None = None
+    final_tools: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "final_tools", frozenset(self.final_tools))
+        if (self.execute is None) != (self.replay is None):
+            raise ValueError("Tool execution and replay must be bound together")
+        if self.execute is not None and self.accepts is None:
+            raise ValueError("Bind a preflight validator for executable tools")
+
+
 @dataclass(slots=True)
 class AgentSession:
     messages: list[Message] = field(default_factory=list, repr=False)
@@ -78,23 +111,65 @@ class _Revoked(Exception):
 
 @dataclass(slots=True)
 class AgentRun:
-    agent: Agent
-    session: AgentSession
+    agent: Agent | RunPlan
+    session: AgentSession = field(default_factory=AgentSession)
     permit: Callable[[ToolCall], Awaitable[bool]] | None = None
     allowed_tools: frozenset[str] | None = None
     current: Callable[[], Awaitable[bool]] | None = None
     on_text: Callable[[str], Awaitable[None]] | None = None
+    stop_tools: Callable[[], bool] | None = None
+    regenerate: Callable[[str], bool] | None = None
+    reads: ReadCache | None = None
+    on_event: Callable[[Event], None] | None = None
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
+    calls: int = field(init=False, default=0)
+    _reads: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _engine: AgentEngine = field(init=False, repr=False)
+    _plan: RunPlan = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
-        self._tools = {
-            t.spec.name: t
-            for t in self.agent.tools
-            if self.allowed_tools is None or t.spec.name in self.allowed_tools
-        }
+        budget = self.agent.budget
+        self._engine = AgentEngine(
+            budget.rounds,
+            self._step,
+            self._execute,
+            stop_tools=self.stop_tools,
+            regenerate=self.regenerate,
+            limits=budget.batch,
+            token_limit=budget.tokens,
+            call_limit=budget.tool_calls,
+        )
+        if isinstance(self.agent, Agent):
+            self._tools = {
+                t.spec.name: t
+                for t in self.agent.tools
+                if self.allowed_tools is None or t.spec.name in self.allowed_tools
+            }
+            self._plan = RunPlan(
+                complete=self._complete,
+                execute=self._handle,
+                accepts=self._accepts,
+                replay=self._append,
+                budget=budget,
+            )
+        else:
+            self._plan = self.agent
+
+    def _record(self, event: Event) -> None:
+        self.events.append(event)
+        if self.on_event is not None:
+            with suppress(Exception):
+                self.on_event(event)
+
+    def extend_rounds(self, limit: int) -> None:
+        """Extend a live run after discovery without changing the reusable definition."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Invalid round limit")
+        self._engine.round_limit = max(limit, self._engine.round_limit)
 
     async def _authorize(self) -> None:
         if self.current is not None and await self.current() is not True:
@@ -105,9 +180,23 @@ class AgentRun:
         if self.on_text is not None:
             await self.on_text(text)
 
-    async def _step(self, step: AgentRound) -> Reply:
+    async def _step(self, step: AgentRound) -> Reply | None:
         await self._authorize()
-        self.events.append(Event("model", step.index))
+        self._record(Event("model", step.index))
+        reply = await self._plan.complete(step)
+        await self._authorize()
+        if (
+            reply is not None
+            and step.final
+            and any(
+                call.name not in self._plan.final_tools for call in reply.tool_calls
+            )
+        ):
+            return replace(reply, finish="budget", tool_calls=(), content="")
+        return reply
+
+    async def _complete(self, step: AgentRound) -> Reply:
+        assert isinstance(self.agent, Agent)
         tools = (
             ()
             if step.final
@@ -115,7 +204,7 @@ class AgentRun:
             or self.agent.budget.batch.calls == 0
             else tuple(t.spec for t in self._tools.values())
         )
-        reply = await self.agent.model.complete(
+        return await self.agent.model.complete(
             ModelRequest(
                 tuple(self._pending),
                 tools,
@@ -123,65 +212,125 @@ class AgentRun:
                 self._publish if self.on_text is not None else None,
             )
         )
-        await self._authorize()
-        if step.final and reply.tool_calls:
-            return replace(reply, finish="budget", tool_calls=(), content="")
-        return reply
+
+    def _accepts(self, call: ToolCall, values: dict[str, object]) -> bool:
+        tool = self._tools.get(call.name)
+        return tool is not None and tool.accepts(values)
+
+    async def _handle(self, item: Invocation) -> ToolOutput:
+        return ToolOutput(await self._tools[item.call.name].execute(item.arguments))
+
+    def _append(self, reply: Reply, outputs: tuple[str, ...]) -> None:
+        calls = reply.tool_calls
+        self._pending.append(
+            Message(
+                "assistant", reply.content, calls=calls, continuation=reply.continuation
+            )
+        )
+        self._pending.extend(
+            Message("tool", text, call_id=call.id)
+            for call, text in zip(calls, outputs, strict=True)
+        )
+
+    def _replay(self, reply: Reply, outputs: list[str]) -> None:
+        assert self._plan.replay is not None
+        if len(outputs) < len(reply.tool_calls):
+            # A provider continuation may include additional, unexecuted calls.
+            reply = replace(
+                reply, tool_calls=reply.tool_calls[: len(outputs)], continuation=None
+            )
+        self._plan.replay(reply, tuple(outputs))
+
+    async def _invoke(self, item: Invocation) -> ToolOutput:
+        name = item.call.name
+        key = self.reads.key(name, item.arguments) if self.reads else None
+        if key is None:
+            self._reads.clear()
+        elif key in self._reads:
+            assert self.reads is not None
+            self._record(Event("reused", item.step.index, item.call.id, name))
+            return ToolOutput(self.reads.duplicate(self._reads[key]))
+        self._record(Event("tool", item.step.index, item.call.id, name))
+        assert self._plan.execute is not None
+        result = await self._plan.execute(item)
+        if not isinstance(result.content, str):
+            raise TypeError("Tool output must be text")
+        if key is not None and result.cacheable:
+            self._reads[key] = item.step.index + 1
+        return result
 
     async def _execute(self, reply: Reply, step: AgentRound) -> bool:
+        plan = self._plan
+        if plan.execute is None or plan.accepts is None:
+            raise InvalidToolCall(0)
+        error = "invalid_args"
         try:
             arguments = parse_batch(reply.tool_calls)
+            error = "not_allowed"
             for index, (call, values) in enumerate(
                 zip(reply.tool_calls, arguments, strict=True)
             ):
-                tool = self._tools.get(call.name)
-                if tool is None or not tool.accepts(values):
+                if (
+                    self.allowed_tools is not None
+                    and call.name not in self.allowed_tools
+                ) or plan.accepts(call, values) is not True:
                     raise InvalidToolCall(index)
         except InvalidToolCall as exc:
-            self.events.append(
-                Event("invalid", step.index, reply.tool_calls[exc.index].id)
+            self._record(Event("invalid", step.index, reply.tool_calls[exc.index].id))
+            if plan.repair is None:
+                raise
+            self.calls += len(reply.tool_calls)
+            self._replay(
+                reply,
+                [
+                    plan.repair(call, error if i == exc.index else "batch_rejected")
+                    for i, call in enumerate(reply.tool_calls)
+                ],
             )
-            raise
-        self._pending.append(
-            Message(
-                "assistant",
-                reply.content,
-                calls=reply.tool_calls,
-                continuation=reply.continuation,
-            )
-        )
-        for call, values in zip(reply.tool_calls, arguments, strict=True):
+            return True
+
+        outputs: list[str] = []
+        stopped = False
+        for index, (call, values) in enumerate(
+            zip(reply.tool_calls, arguments, strict=True)
+        ):
             if self.permit is not None and await self.permit(call) is not True:
-                self.events.append(Event("denied", step.index, call.id))
+                self._record(Event("denied", step.index, call.id))
                 return False
             await self._authorize()
-            self.events.append(Event("tool", step.index, call.id, call.name))
-            content = await self._tools[call.name].execute(values)
+            self.calls += 1
+            result = await self._invoke(
+                Invocation(call, values, step, index, self.calls, reply.content)
+            )
             await self._authorize()
-            if not isinstance(content, str):
-                raise TypeError("Tool output must be text")
-            self._pending.append(Message("tool", content, call_id=call.id))
-        return True
+            outputs.append(result.content)
+            if result.stop:
+                stopped = True
+                break
+        self._replay(reply, outputs)
+        if plan.after_batch is not None:
+            await plan.after_batch()
+            await self._authorize()
+        return not stopped
 
-    async def run(self, message: Message | str) -> AgentResult:
+    async def run(self, message: Message | str | None = None) -> AgentResult:
         if self._used or self.session._running:
             raise RuntimeError("Run consumed or session busy")
+        if isinstance(self.agent, RunPlan) and (
+            message is not None or self.session.messages
+        ):
+            raise ValueError("A prepared plan owns its input transcript")
         self.session._running = self._used = True
         try:
-            budget = self.agent.budget
             if isinstance(message, str):
                 message = Message("user", message)
-            self._pending = [*self.session.messages, message]
-            engine = AgentEngine(
-                budget.rounds,
-                self._step,
-                self._execute,
-                limits=budget.batch,
-                token_limit=budget.tokens,
-                call_limit=budget.tool_calls,
+            self._pending = self.session.messages.copy()
+            if message is not None:
+                self._pending.append(message)
+            result = await asyncio.wait_for(
+                self._engine.run(), timeout=self.agent.budget.seconds
             )
-            result = await asyncio.wait_for(engine.run(), timeout=budget.seconds)
-            if result.reason == "stop":
+            if result.reason == "stop" and isinstance(self.agent, Agent):
                 # Provider state (including reasoning) is private to the current run.
                 self.session.messages[:] = [
                     *(
@@ -200,3 +349,4 @@ class AgentRun:
         finally:
             self.session._running = False
             self._pending.clear()
+            self._reads.clear()

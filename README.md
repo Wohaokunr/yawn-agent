@@ -11,6 +11,15 @@ Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent`
 - `AgentResult` reports text, reason, rounds and tokens. A missing token count stays unknown. Empty answers, invalid calls, revocation and exhausted budgets do not commit a turn. Explicit permission denial returns `stopped`. Timeouts and cancellation propagate and release the session. Earlier tool effects cannot be rolled back by the library.
 - Pass an async `on_text` callback for provisional text from streaming models. Model implementations may await `request.on_text(chunk)` when present. Verify the final result before sending or persisting output. The event list stores model steps, tool names and call identifiers without messages or arguments.
 
+## Prepared prompts and workers
+
+For a host that already assembles a multimodal prompt, pass a `RunPlan` to `AgentRun` and call `await run.run()`. The plan owns its transcript and must be scoped to one conversation. Use its `complete(step)` to make one model request. For tools, bind a synchronous `accepts(call, arguments)`, an async `execute(invocation)` that returns `ToolOutput`, and a synchronous `replay(reply, outputs)`. The optional inference adapter provides `replay_batch` for native chat messages. No partial exchange is appended on revocation. External side effects and host-owned context are the host's responsibility.
+
+- Set `repair` to describe a rejected batch to the model, or omit it to stop on invalid calls. The runtime validates IDs and JSON before running any handler. `after_batch` runs once after successful replay. Use `ToolOutput(stop=True, content=...)` to stop at the current call. Only `final_tools` can execute on a prepared plan's last round.
+- Pass `ReadCache` only for repeatable reads. Returning no key invalidates previous reads. Set `cacheable=False` on failed reads. `on_event` observes metadata without controlling the run.
+- `anchored_window` returns a text window and its next anchor. Store the anchor per authorization scope. `compact_tools` shrinks older results in place while keeping recent messages and call IDs.
+- `ready_tasks` validates a dependency graph and selects runnable workers. `run_team` accepts host callbacks for atomic claims, isolated work, result settlement and authorization. It cancels and drains siblings on exit. The host supplies concurrency quotas and persistence.
+
 ## Parameter validation
 
 Executable tools accept a JSON Schema subset. Use object properties, required fields, boolean additionalProperties, arrays with items and length bounds, strings with length bounds, booleans, nulls, integers, numbers with inclusive bounds and scalar enums. Unsupported constraints fail at registration. Use `additionalProperties: false` to close an object. Parameters are snapshotted at definition and checked for the entire batch before the first handler. Business rules and resource access remain the responsibility of the handler. Hosts using the low-level `AgentEngine` can call `parse_batch(reply.tool_calls)` inside their execute callback. Catch `InvalidToolCall` to return correction feedback for all call IDs, or let the engine terminate with `invalid_calls`.

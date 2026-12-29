@@ -1,0 +1,163 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+from yawn_agent import (
+    AgentRun,
+    Budget,
+    ReadCache,
+    Reply,
+    RunPlan,
+    ToolCall,
+    ToolOutput,
+    anchored_window,
+    call_key,
+    compact_tools,
+    ready_tasks,
+    run_team,
+)
+
+
+def batch(*names):
+    return Reply(
+        tool_calls=tuple(ToolCall(str(i), name, "{}") for i, name in enumerate(names))
+    )
+
+
+class Plans(unittest.IsolatedAsyncioTestCase):
+    async def test_repair_cache_write_and_terminal_prefix(self):
+        replayed = []
+        effects = []
+        replies = iter(
+            [
+                batch("read", "hidden"),
+                Reply(
+                    tool_calls=(ToolCall("a", "read", "{}"), ToolCall("b", "read", "{"))
+                ),
+                Reply(
+                    tool_calls=tuple(
+                        ToolCall(str(i + 2), name, "{}")
+                        for i, name in enumerate(
+                            ["read", "read", "write", "read", "send", "write"]
+                        )
+                    ),
+                    continuation=object(),
+                ),
+            ]
+        )
+
+        async def execute(item):
+            effects.append(item.call.name)
+            return ToolOutput("ok", stop=item.call.name == "send")
+
+        async def complete(step):
+            if step.index == 1:
+                run.extend_rounds(4)
+            return next(replies)
+
+        def observer(event):
+            raise ValueError
+
+        run = AgentRun(
+            RunPlan(
+                budget=Budget(rounds=3),
+                complete=complete,
+                execute=execute,
+                accepts=lambda call, args: call.name != "hidden",
+                repair=lambda call, reason: reason,
+                replay=lambda reply, values: replayed.append((reply, values)),
+            ),
+            reads=ReadCache(
+                lambda name, args: call_key(name, args) if name == "read" else None,
+                lambda step: f"seen {step}",
+            ),
+            on_event=observer,
+        )
+        result = await run.run()
+        self.assertEqual(result.reason, "stopped")
+        self.assertEqual(effects, ["read", "write", "read", "send"])
+        self.assertEqual(replayed[0][1], ("batch_rejected", "not_allowed"))
+        self.assertEqual(replayed[1][1], ("batch_rejected", "invalid_args"))
+        self.assertEqual(replayed[2][1], ("ok", "seen 3", "ok", "ok", "ok"))
+        self.assertEqual(len(replayed[2][0].tool_calls), 5)
+        self.assertIsNone(replayed[2][0].continuation)
+        self.assertEqual(run.calls, 9)
+        self.assertEqual([e.kind for e in run.events].count("reused"), 1)
+
+    async def test_revocation_discards_batch_and_blocks_next_call(self):
+        current = True
+        writes = []
+
+        async def execute(item):
+            nonlocal current
+            current = False
+            writes.append(item.call.name)
+            return ToolOutput("private")
+
+        async def check():
+            return current
+
+        plan = RunPlan(
+            complete=AsyncMock(return_value=batch("first", "second")),
+            execute=execute,
+            accepts=lambda *_: True,
+            replay=lambda *_: self.fail(),
+        )
+        result = await AgentRun(plan, current=check).run()
+        self.assertEqual((writes, result.reason), (["first"], "revoked"))
+
+    async def test_final_and_budget_guards(self):
+        execute = AsyncMock(return_value=ToolOutput("ok", stop=True))
+        for names in (("finish", "write"), ("write",)):
+            plan = RunPlan(
+                budget=Budget(rounds=1),
+                complete=AsyncMock(return_value=batch(*names)),
+                final_tools=frozenset({"finish"}),
+                accepts=lambda *_: True,
+                execute=execute,
+                replay=lambda *_: self.fail(),
+            )
+            self.assertTrue((await AgentRun(plan).run()).exhausted)
+        execute.assert_not_awaited()
+
+    def test_anchor_and_compaction_preserve_recent_content(self):
+        data = [{"role": "user", "content": str(i)} for i in range(6)]
+        window = anchored_window(data, budget=5, max_count=5)
+        again = anchored_window(data, budget=10, max_count=8, previous=window.anchor)
+        self.assertEqual(again.messages, data[1:])
+        self.assertEqual(again.reason, "kept")
+        old = [
+            {"role": "tool", "content": "abc", "tool_call_id": str(i)} for i in range(3)
+        ]
+        self.assertEqual(
+            compact_tools(old, budget=7, keep_recent=1, shorten=lambda _: "x"), 2
+        )
+        self.assertEqual(old[-1]["content"], "abc")
+
+    async def test_team_revocation_drains_siblings_before_return(self):
+        self.assertEqual(ready_tasks({"a": [], "b": ["a"]}, completed={"a"}), ["b"])
+        with self.assertRaises(ValueError):
+            ready_tasks({"a": ["b"], "b": ["a"]})
+        with self.assertRaises(ValueError):
+            ready_tasks({"a": ["unknown"]})
+        started = asyncio.Event()
+        drained = asyncio.Event()
+
+        async def work(name):
+            if name == "fast":
+                await started.wait()
+                return
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                drained.set()
+
+        result = await run_team(
+            lambda: (["fast", "slow"], False),
+            work,
+            lambda _: self.fail(),
+            current=AsyncMock(side_effect=[True, False]),
+        )
+        self.assertFalse(result)
+        self.assertTrue(drained.is_set())
