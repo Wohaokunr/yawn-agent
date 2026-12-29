@@ -226,3 +226,123 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await run.run()).text, "finish")
         self.assertEqual(run.calls, 4)
         self.assertFalse(model.requests[-1].tools)
+
+    async def test_partial_batch_resume_once_bound_and_no_private_continuation(self):
+        from yawn_agent import AgentSession, Checkpoint, Wait
+
+        effects = []
+
+        def write(n: int):
+            effects.append(n)
+            return "done"
+
+        calls = tuple(ToolCall(str(i), "write", '{"n":%d}' % i) for i in range(4))
+        model = Model(
+            Reply(tool_calls=calls, tokens=4, continuation=object()),
+            Reply("done", tokens=2),
+        )
+        agent = Agent(
+            model, (tool(write, writes=True),), Budget(rounds=2, tokens=6, tool_calls=4)
+        )
+        session = AgentSession()
+
+        def review(item):
+            if n := item.arguments["n"]:
+                return Wait(
+                    ["confirm", "ask", "external"][n - 1], "Authorize", f"file-v3-{n}"
+                )
+
+        def run():
+            return AgentRun(agent, session, review=review, scope="alice")
+
+        result = await run().run("go")
+        self.assertEqual(result.reason, "waiting")
+        self.assertEqual(effects, [0])
+        a, b, c = result.waiting
+        with self.assertRaises(ValueError):
+            await AgentRun(agent, session, review=review, scope="other").resume(
+                {a.id: True}
+            )
+        with self.assertRaises(ValueError):
+            await run().resume({"other": True})
+        with self.assertRaises(ValueError):
+            session.checkpoint.dumps(lambda _: False)
+        exported = session.checkpoint.dumps(lambda _: True)
+        valid = {session.checkpoint.id}
+
+        def claim(scope, key):
+            if scope == "alice" and key in valid:
+                valid.remove(key)
+                return True
+            return False
+
+        session = AgentSession(checkpoint=Checkpoint.load(exported, claim))
+        with self.assertRaises(ValueError):
+            Checkpoint.load(exported, claim)
+        remaining = await run().resume({c.id: "received"})
+        self.assertEqual(remaining.waiting, (a, b))
+        self.assertEqual(effects, [0])
+        result = await run().resume({a.id: True, b.id: "answer"})
+        self.assertEqual(effects, [0, 1])
+        self.assertEqual((result.text, result.rounds, result.tokens), ("done", 2, 6))
+        self.assertEqual(model.requests[-1].remaining_tokens, 2)
+        self.assertEqual(
+            [m.text for m in session.messages if m.role == "tool"],
+            ["done", "done", "answer", "received"],
+        )
+        self.assertTrue(all(m.continuation is None for m in session.messages))
+        with self.assertRaises(ValueError):
+            await run().resume({a.id: True})
+
+    async def test_resource_change_invalidates_confirmation_and_clear_revokes(self):
+        from yawn_agent import AgentSession, Wait
+
+        @tool
+        def save():
+            raise AssertionError
+
+        call = Reply(tool_calls=(ToolCall("x", "save", "{}"),))
+        agent = Agent(Model(call, call, call, Reply("refused")), (save,))
+        session = AgentSession()
+
+        def run(version):
+            return AgentRun(
+                agent, session, review=lambda item: Wait("confirm", "Save?", version)
+            )
+
+        pending = (await run("v1").run()).waiting[0]
+        self.assertEqual((await run("v2").resume({pending.id: True})).reason, "revoked")
+        pending = (await run("v2").run()).waiting[0]
+        session.clear()
+        with self.assertRaises(ValueError):
+            await run("v2").resume({pending.id: True})
+        pending = (await run("v2").run()).waiting[0]
+        self.assertEqual((await run("v2").resume({pending.id: False})).text, "refused")
+
+    async def test_pause_at_dispatch_does_not_run_stale_action(self):
+        from yawn_agent import AgentSession
+
+        @tool
+        def save():
+            raise AssertionError
+
+        agent = Agent(
+            Model(
+                Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=2),
+                Reply("done", tokens=3),
+            ),
+            (save,),
+            Budget(rounds=2, tokens=5),
+        )
+        session = AgentSession()
+
+        async def permit(call):
+            run.steer(kind="pause")
+            return True
+
+        run = AgentRun(agent, session, permit=permit)
+        self.assertEqual((await run.run("go")).reason, "paused")
+        self.assertEqual(session.checkpoint.rounds, 1)
+        self.assertEqual(
+            (await AgentRun(agent, session, permit=permit).resume()).tokens, 5
+        )

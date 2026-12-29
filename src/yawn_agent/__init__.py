@@ -1,6 +1,7 @@
 """Public API for independent agent definitions, sessions and runs."""
 
 from .agent import Agent, AgentRun, AgentSession, RunPlan
+from .checkpoint import Checkpoint, Pending, Wait
 from .context import Window, anchored_window, clip_message, compact_tools
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Receipt
@@ -43,6 +44,9 @@ __all__ = [
     "ArgumentError",
     "Budget",
     "CallCheck",
+    "Checkpoint",
+    "Pending",
+    "Wait",
     "Event",
     "InvalidToolCall",
     "Invocation",

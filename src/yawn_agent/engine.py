@@ -11,6 +11,7 @@ from .tools import ToolLimits
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from .checkpoint import Pending
     from .model import ToolCall
     from .tools import CallCheck
 
@@ -40,6 +41,7 @@ class AgentResult:
     tokens: int | None = None
     planned: tuple[ToolCall, ...] = field(default=(), repr=False)
     checks: tuple[CallCheck, ...] = field(default=(), repr=False)
+    waiting: tuple[Pending, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from inspect import Parameter, getdoc, isawaitable, signature
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin, get_type_hints
+from uuid import uuid4
 
 from .model import ToolSpec
 from .schema import Check, compile_schema
@@ -26,6 +27,9 @@ class Tool:
     execute: Callable[[dict[str, object]], Awaitable[str | ToolOutput]]
     parallel_safe: bool = field(default=False, kw_only=True)
     group: str = field(default="", kw_only=True)
+    version: str = field(
+        default_factory=lambda: uuid4().hex, kw_only=True, compare=False
+    )
     discoverable: bool = field(default=True, kw_only=True)
     writes: bool = field(default=False, kw_only=True)
     accepts: Check = field(init=False, repr=False, compare=False)
@@ -231,6 +235,7 @@ class CallCheck:
     schema: str = "unchecked"
     permission: str = "unchecked"
     reason: str = "unchecked"
+    rejection: ToolOutput | None = field(default=None, repr=False)
 
     @property
     def ready(self) -> bool:

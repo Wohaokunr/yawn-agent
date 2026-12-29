@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from .checkpoint import Checkpoint, Pending, Wait
 from .engine import AgentResult, AgentRound, Budget
 from .events import Event, Input, InputKind, Receipt
 from .model import Message, ModelError, ModelRequest, Reply
@@ -80,7 +82,14 @@ class RunPlan:
 class AgentSession:
     messages: list[Message] = field(default_factory=list, repr=False)
     retain_continuations: bool = field(default=False, kw_only=True)
+    checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
     _running: bool = field(init=False, default=False, repr=False)
+    _epoch: int = field(init=False, default=0, repr=False)
+
+    def clear(self) -> None:
+        self._epoch += 1
+        self.messages.clear()
+        self.checkpoint = None
 
 
 class _Revoked(Exception):
@@ -101,6 +110,14 @@ class AgentRun:
     on_event: Callable[[Event], None] | None = None
     active_groups: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     dry_run: bool = field(default=False, kw_only=True)
+    review: Callable[[Invocation], Wait | None] | None = field(
+        default=None, kw_only=True
+    )
+    _resume: Checkpoint | None = field(default=None, init=False, repr=False)
+    _answers: tuple[Pending, ...] = field(default=(), init=False, repr=False)
+    _epoch: int = field(default=0, init=False)
+    _started: float = field(default=0, init=False)
+    _protected_from: int = field(default=0, init=False)
     scope: str = field(default="", kw_only=True, repr=False)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
     result: AgentResult | None = field(default=None, init=False)
@@ -126,6 +143,10 @@ class AgentRun:
     _plan: RunPlan = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.allowed_tools is not None:
+            self.allowed_tools = frozenset(self.allowed_tools)
+        if self.review is not None and not isinstance(self.agent, Agent):
+            raise ValueError("Prepared plans own their confirmation transactions")
         budget = self.agent.budget
         self._round_limit = budget.rounds
         if isinstance(self.agent, Agent):
@@ -284,8 +305,10 @@ class AgentRun:
 
     async def _authorize(self) -> None:
         if (
-            self.current is not None and await self.current() is not True
-        ) or self._control() == "revoke":
+            (self.current is not None and await self.current() is not True)
+            or self._control() == "revoke"
+            or self._epoch != self.session._epoch
+        ):
             raise _Revoked
 
     def _tools_closed(self) -> bool:
@@ -302,21 +325,144 @@ class AgentRun:
         if self.on_text is not None:
             await self.on_text(text)
 
+    def _guards(self) -> tuple[bool, ...]:
+        return (
+            self.current is not None,
+            self.permit is not None,
+            self.review is not None,
+            self.stop_tools is not None,
+        )
+
+    def _binding(self, operations: tuple[ToolCall, ...]) -> tuple[str, ...]:
+        return tuple(
+            self._tools[c.name].version + self._tools[c.name].spec._schema
+            for c in operations
+            if c.name in self._tools
+        )
+
+    def _park(
+        self,
+        rounds: int,
+        tokens: int | None,
+        seen: set[str],
+        operations: tuple[ToolCall, ...] = (),
+    ) -> AgentResult:
+        assert isinstance(self.agent, Agent)
+        history = tuple(
+            replace(m, continuation=None) if m.continuation is not None else m
+            for m in self._pending
+        )
+        self.session.checkpoint = Checkpoint(
+            self.run_id,
+            self.scope,
+            self.agent.budget,
+            rounds,
+            self.calls,
+            tokens,
+            monotonic() - self._started,
+            frozenset(seen),
+            history,
+            self._protected_from,
+            operations,
+            self._answers,
+            self.active_groups,
+            self.allowed_tools,
+            self._binding(operations),
+            self._guards(),
+        )
+        waiting = tuple(p for p in self._answers if p.answer is None)
+        for p in waiting:
+            self._emit("waiting", self._step, p.call, p.wait.kind)
+        self._emit("paused", self._step)
+        return AgentResult(
+            reason="waiting" if waiting else "paused",
+            rounds=rounds,
+            tokens=tokens,
+            waiting=waiting,
+        )
+
+    async def resume(self, answers: dict[str, bool | str] | None = None) -> AgentResult:
+        """Resume once on a fresh run with freshly bound model, tools and live checks."""
+        state = self.session.checkpoint
+        if (
+            not state
+            or self.dry_run
+            or not isinstance(self.agent, Agent)
+            or state.scope != self.scope
+            or state.budget != self.agent.budget
+            or state.allowed != self.allowed_tools
+            or any(
+                old and not live
+                for old, live in zip(state.guards, self._guards(), strict=True)
+            )
+            or self._used
+            or self.session._running
+        ):
+            raise ValueError("Missing or mismatched checkpoint")
+        self.activate(*state.groups)
+        if state.binding != self._binding(state.operations) or len(
+            state.binding
+        ) != len(state.operations):
+            raise ValueError("Tool binding changed")
+        self._answers = state.respond(answers or {})
+        self._resume = state
+        self.run_id = state.run_id
+        return await self.run()
+
     async def _run(self) -> AgentResult:
         budget = self._plan.budget
-        rounds = 0
-        tokens: int | None = 0
-        remaining = budget.tokens
-        seen: set[str] = set()
+        state = self._resume
+        rounds = state.rounds if state else 0
+        tokens: int | None = state.tokens if state else 0
+        remaining = budget.tokens - (tokens or 0) if budget.tokens is not None else None
+        seen = set(state.seen) if state else set()
 
         def end(reason: str, text: str = "") -> AgentResult:
             return AgentResult(text, reason == "budget", reason, rounds, tokens)
+
+        async def dispatch(message: Reply, step: AgentRound, batch):
+            before = self.calls
+            if not await self._execute(message, step, batch):
+                return end("stopped")
+            if self._control() == "cancel":
+                return end("cancelled")
+            if self._answers and not self._redirect():
+                return self._park(
+                    rounds,
+                    tokens,
+                    seen,
+                    message.tool_calls[self.calls - before :],
+                )
+            return None
+
+        if state and state.operations:
+            await self._authorize()
+            self._offered = self._tools
+            self._step = rounds - 1
+            step = AgentRound(
+                self._step,
+                False,
+                False,
+                remaining,
+                budget.tool_calls - self.calls
+                if budget.tool_calls is not None
+                else None,
+                current=self.current,
+            )
+            reply = Reply(tool_calls=state.operations)
+            _, batch, reason = self._prepare(reply, step, set())
+            if reason:
+                return end(reason)
+            if outcome := await dispatch(reply, step, batch):
+                return outcome
 
         while rounds < self._round_limit:
             await self._authorize()
             self._step = rounds
             if control := self._control():
-                return end("cancelled" if control == "cancel" else "paused")
+                if control == "pause":
+                    return self._park(rounds, tokens, seen)
+                return end("cancelled")
             injected = self._inject()
             self._emit("context", rounds)
             stopped = self._tools_closed() or self._repeats >= 3
@@ -374,6 +520,8 @@ class AgentRun:
             self._consume(injected)
             if self._control() == "cancel":
                 return end("cancelled")
+            if self._control() == "pause":
+                return self._park(rounds, tokens, seen)
             if self._redirect() or (self._inputs and not message.tool_calls):
                 continue
             if calls := message.tool_calls:
@@ -405,8 +553,8 @@ class AgentRun:
                     )
                 if reason:
                     return end(reason)
-                if not await self._execute(message, step, batch):
-                    return end("stopped")
+                if outcome := await dispatch(message, step, batch):
+                    return outcome
                 continue
             if message.finish != "stop":
                 return end("invalid_calls")
@@ -501,6 +649,8 @@ class AgentRun:
             self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         self._record(Event("tool", item.step.index, item.call.id, name))
+        if self._epoch != self.session._epoch:
+            raise _Revoked
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
         assert self._plan.execute is not None
@@ -617,6 +767,7 @@ class AgentRun:
 
         invalid = False
         over = False
+        rejected = False
         for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
             call = check.call
             item = Invocation(
@@ -636,11 +787,12 @@ class AgentRun:
                 denied = decision.status != "invalid"
                 checks[i] = replace(
                     check,
+                    rejection=decision,
                     permission="denied" if denied else "unchecked",
                     schema="unchecked" if denied else "invalid",
                     reason="denied" if denied else "invalid_args",
                 )
-                invalid |= self.dry_run
+                rejected = True
             elif decision is not None or not self.dry_run:
                 checks[i] = replace(check, reason="invalid_args", schema="invalid")
                 self._record(Event("invalid", step.index, call.id))
@@ -659,7 +811,11 @@ class AgentRun:
             batch.append((item, rejection))
         if over or invalid:
             return reject("budget" if over else "invalid_calls")
-        return tuple(checks), batch, ""
+        return (
+            tuple(checks),
+            batch,
+            "invalid_calls" if self.dry_run and rejected else "",
+        )
 
     async def _execute(
         self,
@@ -675,6 +831,8 @@ class AgentRun:
             and self.current is None
             and self.stop_tools is None
             and self.reads is None
+            and self.review is None
+            and not self._answers
             and self.agent.project is None
         )
         outputs: list[str] = []
@@ -734,7 +892,35 @@ class AgentRun:
                     or (isinstance(self.agent, Agent) and call.name not in self._tools)
                 ):
                     break
-                result = await self._invoke(item)
+                pending = {p.call.id: p for p in self._answers}
+                request = self.review(item) if self.review else None
+                approval = pending.pop(call.id, None)
+                if approval is not None and (
+                    approval.call != call or request != approval.wait
+                ):
+                    raise _Revoked
+                if request is not None and (
+                    approval is None or approval.answer is None
+                ):
+                    requests = [approval or Pending(call, request)]
+                    assert self.review
+                    for later, _ in batch[start + 1 :]:
+                        if previous := pending.get(later.call.id):
+                            requests.append(previous)
+                        elif needed := self.review(later):
+                            requests.append(Pending(later.call, needed))
+                    self._answers = tuple(requests)
+                    break
+                self._answers = tuple(pending.values())
+                if approval and approval.answer is False:
+                    result = ToolOutput("Request declined.", status="denied")
+                    self._emit("denied", step.index, call)
+                elif approval and approval.wait.kind != "confirm":
+                    assert isinstance(approval.answer, str)
+                    result = ToolOutput(approval.answer)
+                    self._emit("tool_done", step.index, call, approval.wait.kind)
+                else:
+                    result = await self._invoke(item)
             self.calls = item.number
             if rejection is None:
                 await self._authorize()
@@ -758,17 +944,34 @@ class AgentRun:
             message is not None or self.session.messages
         ):
             raise ValueError("A prepared plan owns its input transcript")
+        if self.session.checkpoint is not self._resume:
+            raise RuntimeError("Resume or clear the pending session first")
+        self._epoch = self.session._epoch
         self.session._running = self._used = True
-        self._emit("start", 0)
+        self._started = monotonic()
+        state = self._resume
+        if state:
+            self.calls = state.calls
+            self._started -= state.elapsed
+            self.session.checkpoint = None
+        self._emit("resumed" if state else "start", state.rounds if state else 0)
         try:
             if isinstance(message, str):
                 message = Message("user", message)
-            self._pending = self.session.messages.copy()
+            self._pending = (
+                list(state.history) if state else self.session.messages.copy()
+            )
+            self._protected_from = state.protected_from if state else len(self._pending)
             if message is not None:
                 self._pending.append(message)
             result = await asyncio.wait_for(
-                self._run(), timeout=self.agent.budget.seconds
+                self._run(),
+                timeout=(self.agent.budget.seconds - (state.elapsed if state else 0))
+                if self.agent.budget.seconds is not None
+                else None,
             )
+            if self._epoch != self.session._epoch:
+                raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
                 self.session.messages[:] = [
                     replace(item, continuation=None)
@@ -780,6 +983,7 @@ class AgentRun:
             self.result = result
             return result
         except _Revoked:
+            self.session.checkpoint = None
             self._emit("revoked", self._step)
             self.result = AgentResult(
                 reason="revoked", rounds=sum(e.kind == "model" for e in self.events)
@@ -807,5 +1011,7 @@ class AgentRun:
                 status=self.result.reason if self.result else "interrupted",
             )
             self.session._running = False
+            self._resume = None
+            self._answers = ()
             self._pending.clear()
             self._reads.clear()
