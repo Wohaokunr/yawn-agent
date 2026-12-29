@@ -4,6 +4,8 @@ Model adapter from yawn-agent to yawn-inference.
 
 InferenceModel translates the public agent model port to the public inference client. The adapter supports text, links to images, audio, file references, tool calls and an optional streaming mode. Unsupported fields produce errors. Missing usage remains unknown. Routes only receive declared input modalities. Provider credentials belong in Client, never in an agent prompt.
 
+The model forwards each run's access check to the transport. It stays local even when multiple agents share a single client. Revocation prevents a queued retry from sending the prompt again.
+
 ## Streaming
 
 Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `AgentSession(retain_continuations=True)` also preserves final text turns. Keep the default for durable or shared history.

@@ -121,6 +121,7 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
         frozenset(
             {"text", *(part.kind for msg in request.messages for part in msg.media)}
         ),
+        current=request.current,
     )
 
 

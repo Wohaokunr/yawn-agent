@@ -50,6 +50,30 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(create.await_args.kwargs["messages"][0], prompt)
         self.assertEqual(create.await_args.kwargs["max_tokens"], 15)
 
+    async def test_revoked_during_retry_does_not_resend_prompt(self):
+        from unittest.mock import AsyncMock, patch
+
+        from yawn_inference import Client, Completion, InferenceError, Route
+
+        send = AsyncMock(side_effect=[InferenceError("server"), Completion("late")])
+
+        async def current():
+            return not send.await_count
+
+        session = AgentSession()
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "key")},
+            transport=SimpleNamespace(complete=send),
+            retries=1,
+        ) as client:
+            run = AgentRun(Agent(InferenceModel(client)), session, current=current)
+            with patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock):
+                result = await run.run("private")
+
+        send.assert_awaited_once()
+        self.assertEqual(result.reason, "revoked")
+        self.assertFalse(session.messages)
+
     async def test_incremental_text_and_usage(self):
         client = Stream()
         seen = []

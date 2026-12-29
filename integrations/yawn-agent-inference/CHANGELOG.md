@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 — local candidate
+
+Forward ModelRequest.current to the inference transport so delayed retries obey the original grant.
+
 ## 0.4.1 — local candidate
 
 Pass private continuation objects through tool and text turns. The protocol package decides which fields can be sent.
