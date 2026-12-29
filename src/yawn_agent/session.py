@@ -7,7 +7,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 from .checkpoint import _encode, _messages
-from .context import retain_history
+from .context import _History, retain_history
 from .engine import Budget, minimum
 
 if TYPE_CHECKING:
@@ -121,10 +121,10 @@ class Agent(Generic[T]):
             persist=persist,
             on_event=on_event,
         )
+        if history_chars or agent.window:
+            session.messages = _History()
         if snapshot is not None:
-            session.messages.extend(_messages(snapshot["messages"]))
-            if history_chars:
-                session.messages[:] = retain_history(session.messages, history_chars)
+            session._commit(list(_messages(snapshot["messages"])))
         return session
 
 
@@ -268,24 +268,24 @@ class AgentSession(Generic[T]):
     ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
-    def _commit(
-        self, pending: list[Message], *, history: tuple[Message, ...] = ()
-    ) -> None:
-        """Strip private provider state once, when each new message commits."""
+    def _commit(self, pending: list[Message], *, reset: bool = False) -> None:
+        """Append settled rows, or replace the transcript after checkpoint replay."""
         try:
-            start = len(history)
-            kept = pending
-            if self.history_chars or not self._factory:
-                kept = [*history, *pending]
-                start = 0
-                if self.history_chars:
-                    kept = retain_history(kept, self.history_chars)
-            if not self.retain_continuations:
-                kept = [
+            rows = (
+                pending
+                if self.retain_continuations
+                else [
                     replace(m, continuation=None) if m.continuation is not None else m
-                    for m in kept
+                    for m in pending
                 ]
-            self.messages[start:] = kept
+            )
+            if isinstance(self.messages, _History):
+                self.messages.commit(rows, self.history_chars, reset)
+            elif self.history_chars:
+                combined = rows if reset else [*self.messages, *rows]
+                self.messages[:] = retain_history(combined, self.history_chars)
+            else:
+                self.messages[0 if reset else len(self.messages) :] = rows
         except BaseException:
             pending.pop()  # Never replay an uncommitted final reply.
             raise

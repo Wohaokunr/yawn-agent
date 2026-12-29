@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .model import Message
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
 
 def _fingerprint(item: dict[str, Any]) -> str:
@@ -275,6 +277,94 @@ def retain_history(messages: list[Message], chars: int) -> list[Message]:
                 if i > turn[-1] or row.role in {"system", "developer"}
             ]
     return messages
+
+
+def _edit(method: Callable[..., Any]) -> Any:
+    """Host list edits invalidate derived offsets, including same-size replacements."""
+
+    def edit(rows: _History, *args: Any, **kwargs: Any) -> Any:
+        rows._ends = None
+        return method(rows, *args, **kwargs)
+
+    return edit
+
+
+class _History(list[Message]):
+    """Session-owned list. One cumulative (cost, row) boundary per retained turn."""
+
+    __slots__ = ("_ends", "_special")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ends: list[tuple[int, int]] | None = [(0, 0)]
+        self._special = 0
+
+    __setitem__ = _edit(list.__setitem__)
+    __delitem__ = _edit(list.__delitem__)
+    __iadd__ = _edit(list.__iadd__)
+    __imul__ = _edit(list.__imul__)
+    append = _edit(list.append)
+    insert = _edit(list.insert)
+    extend = _edit(list.extend)
+    remove = _edit(list.remove)
+    reverse = _edit(list.reverse)
+    pop = _edit(list.pop)
+    sort = _edit(list.sort)
+    clear = _edit(list.clear)
+
+    def commit(self, pending: list[Message], limit: int | None, reset: bool) -> None:
+        # Reindex once on recovery or a host edit. Fixed instructions and
+        # unfinished exchanges need the general, non-contiguous selector.
+        ends = self._ends
+        if reset or ends is None:
+            if not reset:
+                pending = [*self, *pending]
+            reset = True
+            ends = [(0, 0)]
+        special = 0 if reset else self._special
+        if any(
+            m.role in ("system", "developer") or m.continuation is not None
+            for m in pending
+        ):
+            ends = None
+        elif any(m.calls or m.role == "tool" for m in pending):
+            turns, _ = _units(pending, len(pending), committed=True)
+            if not turns or turns[-1][-1] != len(pending) - 1:
+                ends = None
+        if ends is None:
+            rows = pending if reset else [*self, *pending]
+            self[:] = retain_history(rows, limit) if limit else rows
+            return
+
+        cost, end = ends[-1]
+        last = self[-1].role if not reset and self else ""
+        for m in pending:
+            size = _chars(m)
+            cost += max(1, size)
+            end += 1
+            if not size or m.calls or m.role == "tool":
+                special = end
+            if not last or (m.role == "user" and last != "user"):
+                ends.append((cost, end))
+            else:
+                ends[-1] = (cost, end)
+            last = m.role
+        if reset:
+            list.clear(self)
+        list.extend(self, pending)
+        if limit and cost - ends[0][0] > limit:
+            first = bisect_left(ends, (cost - limit, 0))
+            list.__delitem__(self, slice(ends[first][1] - ends[0][1]))
+            del ends[:first]
+        self._ends, self._special = ends, special
+
+    def start(self, available: int) -> int | None:
+        """Exact window for a user-led request following ordinary nonempty history."""
+        if not self._ends or self._special > self._ends[0][1] or available < 0:
+            return None
+        ends = self._ends
+        first = bisect_left(ends, (ends[-1][0] - available, 0))
+        return ends[first][1] - ends[0][1]
 
 
 def _shorten(text: str, limit: int) -> str:

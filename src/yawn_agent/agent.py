@@ -16,7 +16,7 @@ from uuid import uuid4
 from .batch import Batch, RunPlan, ToolPlan, prepare
 from .budget import Exhausted, SharedBudget, accumulate
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt, paired_history
-from .context import ContextOverflow
+from .context import ContextOverflow, _chars, _History
 from .engine import AgentResult, AgentRound, minimum
 from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
@@ -109,7 +109,6 @@ class AgentRun(Generic[T]):
     _tools: dict[str, Tool] = field(init=False, repr=False)
     _selected: frozenset[str] = field(default_factory=frozenset, init=False)
     _offered: dict[str, Tool] = field(default_factory=dict, init=False, repr=False)
-    _history: tuple[Message, ...] = field(default=(), init=False, repr=False)
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
     calls: int = field(init=False, default=0)
@@ -377,6 +376,18 @@ class AgentRun(Generic[T]):
         self, text: str = "", *, kind: InputKind = "note", scope: str = ""
     ) -> Receipt:
         """The run object is the destination. Only its authenticated owner may steer."""
+        self._check_steer(text, kind, scope)
+        if kind in {"pause", "cancel", "revoke"}:
+            for queued in self._inputs:
+                if queued.kind == kind:
+                    return queued.receipt
+        receipt = Receipt(self.run_id)
+        self._inputs.append(Input(kind, text, receipt))
+        if kind in {"cancel", "revoke"}:
+            self._interrupt()
+        return receipt
+
+    def _check_steer(self, text: str, kind: InputKind, scope: str) -> None:
         if not self._used or self._closed or scope != self.scope or self.dry_run:
             raise ValueError("No matching active run")
         if kind not in {"note", "member", "correct", "pause", "cancel", "revoke"}:
@@ -385,17 +396,10 @@ class AgentRun(Generic[T]):
             raise ValueError("Empty input")
         if isinstance(self.agent, RunPlan) and kind not in {"cancel", "revoke"}:
             raise ValueError("Use the plan owner's native transcript")
-        if kind in {"pause", "cancel", "revoke"}:
-            for queued in self._inputs:
-                if queued.kind == kind:
-                    return queued.receipt
-        elif len(self._inputs) >= 32 or len(text) > 16384:
+        if kind not in {"pause", "cancel", "revoke"} and (
+            len(self._inputs) >= 32 or len(text) > 16384
+        ):
             raise asyncio.QueueFull
-        receipt = Receipt(self.run_id)
-        self._inputs.append(Input(kind, text, receipt))
-        if kind in {"cancel", "revoke"}:
-            self._interrupt()
-        return receipt
 
     def _interrupt(self) -> None:
         if self._owner and self._owner is not asyncio.current_task():
@@ -556,7 +560,7 @@ class AgentRun(Generic[T]):
             monotonic() - self._started,
             frozenset(self._seen),
             paired_history(
-                chain(self._history, self._pending),
+                chain(() if self._resume else self.session.messages, self._pending),
                 self._protected_from,
                 self._writes,
                 self._prefix,
@@ -1019,17 +1023,31 @@ class AgentRun(Generic[T]):
         )
         if self._contract:
             prefix += (Message("system", self._contract.instructions),)
-        messages = (
-            *prefix,
-            *self._history,
-            *self._pending,
-            *context,
-            *self._context_rows,
-        )
+        history = () if self._resume else self.session.messages
+        tail = (*self._pending, *context, *self._context_rows)
         if self._feedback:
-            messages += (self._feedback,)
-        if self.agent.window:
-            selected = self.agent.window.fit(
+            tail += (self._feedback,)
+        window = self.agent.window
+        if (
+            window
+            and not window.summarize
+            and isinstance(history, _History)
+            and tail
+            and tail[0].role == "user"
+            and all(
+                m.role != "tool" and not m.calls and m.continuation is None
+                for m in tail
+            )
+        ):
+            start = history.start(window.chars - sum(map(_chars, prefix + tail)))
+            if start is not None:
+                if start:
+                    await self._emit("compressed", step.index)
+                    return (*prefix, *history[start:], *tail)
+                return (*prefix, *history, *tail)
+        messages = (*prefix, *history, *tail)
+        if window:
+            selected = window.fit(
                 messages, protected_from=len(prefix) + self._protected_from
             )
             if selected is not messages:
@@ -1649,8 +1667,7 @@ class AgentRun(Generic[T]):
                 self._pending = list(state.history)
                 self._protected_from = state.protected_from
             else:
-                self._history = tuple(self.session.messages)
-                self._protected_from = len(self._history)
+                self._protected_from = len(self.session.messages)
             if message is not None:
                 self._pending.append(message)
             timeout = self._budget.seconds
@@ -1663,7 +1680,7 @@ class AgentRun(Generic[T]):
             if not self._live():
                 raise _Revoked
             if result.reason == "stop" and isinstance(self.agent, Agent):
-                self.session._commit(self._pending, history=self._history)
+                self.session._commit(self._pending, reset=state is not None)
             self.result = self._result(result)
             return self.result
         except (_Revoked, asyncio.CancelledError) as exc:
@@ -1715,7 +1732,6 @@ class AgentRun(Generic[T]):
             self._resume = None
             self._answers = ()
             self._prefix = None
-            self._history = ()
             self._pending.clear()
             self._context_rows = ()
             self._feedback = None

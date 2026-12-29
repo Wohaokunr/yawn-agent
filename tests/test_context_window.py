@@ -49,6 +49,74 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             bounded.messages, [Message("user", "2"), Message("assistant", "ok")]
         )
 
+    async def test_incremental_history_matches_reference_with_edits_and_tool_rounds(
+        self,
+    ):
+        session = Agent(OfflineStub()).session(history_chars=37)
+        expected = []
+        for rows in (
+            [Message("user", "notice")],
+            [Message("user", "question"), Message("assistant", "ok")],
+            [
+                Message("user", "media", (Media("file", "path"),)),
+                *batch("a"),
+                Message("assistant", "yes"),
+            ],
+            [Message("user", ""), Message("assistant", "ok")],
+            [Message("user", "large" * 10), Message("assistant", "ok")],
+            [Message("user", "again"), Message("assistant", "ok")],
+        ):
+            session._commit(rows)
+            expected = retain_history([*expected, *rows], 37)
+            self.assertEqual(session.messages, expected)
+            self.assertTrue(all(m.continuation is None for m in session.messages))
+        session.messages[0] = Message("user", "changed" * 10)
+        await session.run("new")
+        self.assertEqual(
+            session.messages, [Message("user", "new"), Message("assistant", "ok")]
+        )
+        session.clear()
+        session.messages.extend(
+            [Message("developer", "fixed"), Message("user", "old" * 40)]
+        )
+        await session.run("question")
+        self.assertEqual(
+            [m.text for m in session.messages], ["fixed", "question", "ok"]
+        )
+
+    async def test_index_matches_window_and_emits_compression_without_committing_private_rows(
+        self,
+    ):
+        seen = []
+        events = []
+
+        class Model:
+            async def complete(self, request):
+                seen.append(request.messages)
+                return Reply("ok")
+
+        window = ContextWindow(31)
+        agent = Agent(Model(), instructions="fixed", window=window)
+        session = agent.session(history_chars=50, on_event=events.append, scope="A")
+        for i in range(15):
+            if i == 7:
+                session = agent.session(
+                    scope="A", snapshot=session.snapshot(), on_event=events.append
+                )
+            prompt = Message("user", str(i), (Media("image", "ref"),))
+            extra = Message("user", "detail")
+            rows = (Message("system", "fixed"), *session.messages, prompt, extra)
+            expected = window.fit(rows, protected_from=len(rows) - 2)
+            await session.run(prompt, context=[extra])
+            self.assertEqual(seen[-1], expected)
+            self.assertNotIn(extra, session.messages)
+        self.assertIn("compressed", [e.kind for e in events])
+
+
+class OfflineStub:
+    async def complete(self, request):
+        return Reply("ok")
+
 
 class ContextTests(unittest.TestCase):
     def test_native_compaction_invalidates_only_later_private_replay(self):
