@@ -243,6 +243,17 @@ class _Seat:
     pending: bool = True
 
 
+async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
+    """A guard can catch cancellation. A late success cannot authorize publication."""
+    if deadline is None:
+        return await work
+    loop = asyncio.get_running_loop()
+    result = await bounded(work, deadline - loop.time())
+    if loop.time() >= deadline:
+        raise asyncio.TimeoutError
+    return result
+
+
 def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:
     """Keep execution facts even if the decision is no longer publishable."""
     return replace(
@@ -370,7 +381,7 @@ class Team(Generic[K]):
         )
 
     async def _current(
-        self, name: K, member: _Seat, timeout: float | None = None
+        self, name: K, member: _Seat, deadline: float | None = None
     ) -> bool:
         if not self._owns(name, member):
             return False
@@ -379,7 +390,7 @@ class Team(Generic[K]):
         check = factory.keywords["current"]
         if check is None:
             return True
-        if await bounded(check(), timeout) is True:
+        if await _by_deadline(check(), deadline) is True:
             return self._owns(name, member)
         if self._busy.get(name) is member and self._owns(name, member):
             member.session._invalidate()
@@ -449,9 +460,6 @@ class Team(Generic[K]):
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
 
-        def remaining() -> float | None:
-            return None if deadline is None else deadline - loop.time()
-
         async def work(name: K) -> None:
             member = members[name]
             session = member.session
@@ -479,7 +487,7 @@ class Team(Generic[K]):
                 return ""
 
             try:
-                reason = await bounded(admitted(), remaining())
+                reason = await _by_deadline(admitted(), deadline)
             except asyncio.TimeoutError:
                 reason = "timeout"
             except asyncio.QueueFull:
@@ -539,7 +547,7 @@ class Team(Generic[K]):
             }:
                 return
             try:
-                if not await self._current(name, members[name], remaining()):
+                if not await self._current(name, members[name], deadline):
                     results[name] = _hidden(result, "revoked")
             except asyncio.TimeoutError:
                 results[name] = _hidden(result, "timeout")

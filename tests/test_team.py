@@ -284,6 +284,45 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Members(unittest.IsolatedAsyncioTestCase):
+    async def test_late_true_cannot_authorize_a_decision_after_cancellation(self):
+        async def check(with_callback):
+            ended = asyncio.Event()
+            late = []
+            seen = []
+
+            async def current():
+                if ended.is_set() and not late:
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        late.append(True)
+                return True
+
+            model = AsyncMock()
+            model.complete.return_value = Reply("private", tokens=2)
+            session = Agent(model).session(
+                scope="a",
+                current=current,
+                on_event=lambda e: ended.set() if e.kind == "end" else None,
+            )
+            team = Team({"a": session})
+            replies = await team.collect(
+                {"a": "decision"},
+                timeout=0.1,
+                on_result=(lambda _, r: seen.append(r.text)) if with_callback else None,
+            )
+            result = replies["a"]
+            self.assertEqual(late, [True])
+            self.assertEqual(
+                (result.reason, result.phase), ("timeout", "authorization")
+            )
+            self.assertEqual((result.tokens, result.rounds), (2, 1))
+            self.assertFalse(result.text or result.committed or session.messages)
+            self.assertEqual(seen, [""] if with_callback else [])
+
+        await check(True)
+        await check(False)
+
     async def test_timeout_after_inference_keeps_cost_without_replaying_a_draft(self):
         async def check(callback):
             ended = False
