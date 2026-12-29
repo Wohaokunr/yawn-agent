@@ -58,6 +58,10 @@ class AgentRun:
     active_groups: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     dry_run: bool = field(default=False, kw_only=True)
     shared: SharedBudget | None = field(default=None, kw_only=True)
+    persist: Callable[[Checkpoint], None] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+    _suffix: tuple[ToolCall, ...] = field(default=(), init=False, repr=False)
     _parent: AgentRun | None = field(default=None, init=False, repr=False)
     review: Callable[[Invocation], Wait | None] | None = field(
         default=None, kw_only=True
@@ -108,7 +112,7 @@ class AgentRun:
         self._epoch = self.session._epoch
         if self.allowed_tools is not None:
             self.allowed_tools = frozenset(self.allowed_tools)
-        if self.review is not None and not isinstance(self.agent, Agent):
+        if (self.review or self.persist) and not isinstance(self.agent, Agent):
             raise ValueError("Prepared plans own their confirmation transactions")
         budget = self.agent.budget
         self._round_limit = budget.rounds
@@ -380,6 +384,7 @@ class AgentRun:
             self.permit is not None,
             self.review is not None,
             self.stop_tools is not None,
+            self.persist is not None,
         )
 
     def _binding(self, operations: tuple[ToolCall, ...]) -> tuple[str, ...]:
@@ -404,6 +409,8 @@ class AgentRun:
                         "tool",
                         "Write completed."
                         if receipt.status == "success"
+                        else "Write not executed."
+                        if receipt.status == "not_executed"
                         else "Verify before retrying.",
                         call_id=receipt.call.id,
                     )
@@ -441,6 +448,8 @@ class AgentRun:
     async def _park(self, operations: tuple[ToolCall, ...] = ()) -> AgentResult:
         await self._authorize()
         self.session.checkpoint = self._snapshot(operations)
+        if self.persist:
+            self.persist(self.session.checkpoint)
         waiting = tuple(p for p in self._answers if p.answer is None)
         for p in waiting:
             await self._emit("waiting", self._step, p.call, p.wait.kind)
@@ -467,7 +476,10 @@ class AgentRun:
             or self.dry_run
             or not isinstance(self.agent, Agent)
             or state.scope != self.scope
-            or state.budget != self.agent.budget
+            or self.agent.budget.remaining(
+                rounds=0, tool_calls=0, seconds=0, original=state.budget
+            )[0]
+            != self.agent.budget
             or state.allowed != self.allowed_tools
             or state.shared_id != (self.shared.id if self.shared else "")
             or state.parent_id != (self._parent.run_id if self._parent else "")
@@ -887,6 +899,15 @@ class AgentRun:
         self.calls = max(self.calls, item.number)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
+            if self.persist:
+                # A crash anywhere after this atomic claim needs target evidence.
+                self._settle_write(item, write_key, "unknown", review)
+                if (
+                    not self._live()
+                    or self._redirect()
+                    or self._review(item) != (review, write_key)
+                ):
+                    raise _Revoked
         try:
             self._dispatched += 1
             result = await self._plan.execute(item)
@@ -919,6 +940,8 @@ class AgentRun:
             result = replace(result, status="unknown")
         if write_key and result.status in ("success", "unknown"):
             self._settle_write(item, write_key, result.status)
+        elif write_key and self.persist:
+            self._settle_write(item, write_key, "not_executed")
         if isinstance(self.agent, Agent) and self.agent.project:
             result = replace(result, content=self.agent.project(item, result))
         await self._emit("tool_done", item.step.index, item.call, result.status)
@@ -931,11 +954,27 @@ class AgentRun:
         return result
 
     def _settle_write(
-        self, item: Invocation, key: str, status: Literal["success", "unknown"]
+        self,
+        item: Invocation,
+        key: str,
+        status: Literal["success", "unknown", "not_executed"],
+        review: Wait | None = None,
     ) -> None:
-        self._writes.append(
-            WriteReceipt(item.call, item.step.index, key, status, id=item.operation_id)
-        )
+        if self._writes and self._writes[-1].id == item.operation_id:
+            self._writes[-1] = replace(self._writes[-1], status=status)
+        else:
+            self._writes.append(
+                WriteReceipt(
+                    item.call,
+                    item.step.index,
+                    key,
+                    status,
+                    id=item.operation_id,
+                    reference=review.reference if review else "",
+                )
+            )
+        if self.persist:
+            self.persist(self._snapshot(self._suffix))
 
     def _completed(self, key: str, step: int) -> bool:
         if key:
@@ -1067,7 +1106,7 @@ class AgentRun:
             if key:
                 self.calls = item.number
                 self._settle_write(
-                    replace(item, operation_id=approval.id), key, "success"
+                    replace(item, operation_id=approval.id), key, "success", request
                 )
             await self._emit("tool_done", step.index, call, approval.wait.kind)
             self._progress(item, "")
@@ -1149,6 +1188,8 @@ class AgentRun:
                     or (isinstance(self.agent, Agent) and call.name not in self._tools)
                 ):
                     break
+                if self.persist:
+                    self._suffix = reply.tool_calls[item.index + 1 :]
                 result = await self._reviewed_call(item, batch)
                 if result is None:
                     break
@@ -1169,6 +1210,8 @@ class AgentRun:
                     else "stopped"
                 )
                 break
+        if terminal != "unknown":
+            self._suffix = ()
         await self._replay(reply, outputs)
         return terminal
 
@@ -1275,7 +1318,7 @@ class AgentRun:
                     or self.result.reason not in {"stop", "stopped", "revoked"}
                 )
             ):
-                self.session.checkpoint = self._snapshot()
+                self.session.checkpoint = self._snapshot(self._suffix)
             self._closed = True
             self._owner = None
             for item in self._inputs:
@@ -1298,6 +1341,14 @@ class AgentRun:
             self._pending.clear()
             self._reads.clear()
             self._writes.clear()
+            self._suffix = ()
+            if (
+                self.persist
+                and self.session.checkpoint
+                and not self.result
+                and not self.session.uncertain
+            ):
+                self.persist(self.session.checkpoint)
             await self._emit(
                 "end",
                 self._step,

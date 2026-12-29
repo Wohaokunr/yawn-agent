@@ -47,6 +47,7 @@ class Agent:
         permit: Callable[[ToolCall], Awaitable[bool]] | None = None,
         review: Callable[[Invocation], Wait | None] | None = None,
         shared: SharedBudget | None = None,
+        persist: Callable[[Checkpoint], None] | None = None,
         on_event: Callable[[Event], None] | None = None,
         history_chars: int | None = None,
         checkpoint: Checkpoint | None = None,
@@ -64,6 +65,7 @@ class Agent:
             permit=permit,
             review=review,
             shared=shared,
+            persist=persist,
             on_event=on_event,
         )
         return session
