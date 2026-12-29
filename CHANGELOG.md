@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — local candidate
+
+- Separate task, run, provider call and write identities. Preserve write outcomes across projection, model, cancellation and commit failures. Resolve unknown operations explicitly before recovery.
+- Add bound sessions, inference-only recovery, scoped receipts, injected ToolContext and normalized function defaults. Existing explicit runs and prepared plans share the same engine.
+- Limit retained history and independent reads, invalidate stale native replay, carry usage through failures and meter active task time. Reserve the last shared round after authorization.
+- Apply stream backpressure and recheck authorization before dispatch and commit. Preserve completed team results on sibling failure.
+- Migrate checkpoints and integrations as described in README.md. Legacy snapshots need resolution before upgrade.
+
 ## 0.5.0 — local candidate
 
 - Bind typed functions and scoped tool groups to the same validation pass as prepared plans and previews. Show raw intent separately from static checks and live permission.
