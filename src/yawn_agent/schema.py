@@ -1,8 +1,10 @@
-"""The JSON Schema subset supported by executable tools, compiled once per definition."""
+"""The JSON Schema subset supported by executable tools, checked once per definition."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Sequence
+from typing import Any
 
 Check = Callable[[object], bool]
 _TYPES = {
@@ -23,7 +25,7 @@ _BOUNDS = {
 _COMMON = {"type", "title", "description", "enum", "default", "examples"}
 
 
-def compile_schema(schema: object, *, root: bool = False) -> Check:
+def _check_definition(schema: object, *, root: bool = False) -> None:
     """Reject unsupported constraints at registration, never silently ignore them."""
     if not isinstance(schema, dict):
         raise TypeError("Expected a parameter schema")
@@ -60,9 +62,10 @@ def compile_schema(schema: object, *, root: bool = False) -> Check:
         or (not extra and set(required) - properties.keys())
     ):
         raise ValueError("Invalid object schema")
-    children = {k: compile_schema(v) for k, v in properties.items()}
-    element = compile_schema(schema["items"]) if "items" in schema else None
-    low = high = None
+    for child in properties.values():
+        _check_definition(child)
+    if "items" in schema:
+        _check_definition(schema["items"])
     if kind in _BOUNDS:
         lower, upper = _BOUNDS[kind]
         low, high = schema.get(lower), schema.get(upper)
@@ -78,23 +81,103 @@ def compile_schema(schema: object, *, root: bool = False) -> Check:
         if low is not None and high is not None and low > high:
             raise ValueError("Reversed schema bounds")
 
-    def valid(value: object) -> bool:
-        if kind is not None and type(value) not in _TYPES[kind]:
-            return False
-        if choices and not any(
-            value == c and isinstance(value, bool) == isinstance(c, bool)
-            for c in choices
-        ):
-            return False
-        if isinstance(value, dict):
-            return all(key in value for key in required) and all(
-                children[k](v) if k in children else extra for k, v in value.items()
+
+class ArgumentError(ValueError):
+    """A failed constraint, without the supplied argument value."""
+
+    def __init__(
+        self, field: str, rule: str, expected: Any, *, length: int | None = None
+    ):
+        self.field = field
+        self.rule = rule
+        self.expected = expected
+        self.length = length
+        super().__init__(f"Invalid argument {field} ({rule})")
+
+
+Scalar = Callable[[Any, dict[str, Any], str], Any]
+
+
+def _value(
+    value: Any, schema: dict[str, Any], field: str, convert: Scalar | None
+) -> Any:
+    kind = schema.get("type", "object" if "properties" in schema else None)
+    if convert is not None and kind not in {"array", "object"}:
+        value = convert(value, schema, field)
+    if kind is not None and type(value) not in _TYPES.get(kind, ()):
+        raise ArgumentError(field, "type", kind)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ArgumentError(field, "type", "number")
+    if kind in _BOUNDS:
+        low, high = _BOUNDS[kind]
+        length = len(value) if isinstance(value, (str, list)) else None
+        size = value if length is None else length
+        bounds = schema.get(low), schema.get(high)
+        if low in schema and size < schema[low]:
+            raise ArgumentError(
+                field, low, schema[low] if length is not None else bounds
             )
-        if isinstance(value, list) and element and not all(map(element, value)):
+        if high in schema and size > schema[high]:
+            raise ArgumentError(
+                field,
+                high,
+                schema[high] if length is not None else bounds,
+                length=length,
+            )
+    if kind == "object" and isinstance(value, dict):
+        fields = schema.get("properties", {})
+        extra = schema.get(
+            "additionalProperties", convert is None or "properties" not in schema
+        )
+        if not extra and (unknown := value.keys() - fields.keys()):
+            raise ArgumentError(field, "additionalProperties", sorted(unknown))
+        value = {
+            key: _value(item, fields[key], key, convert) if key in fields else item
+            for key, item in value.items()
+            if convert is None or item is not None or key not in fields
+        }
+        if missing := [k for k in schema.get("required", ()) if k not in value]:
+            raise ArgumentError(field, "required", missing)
+    elif kind == "array" and isinstance(value, list) and "items" in schema:
+        value = [
+            _value(item, schema["items"], f"{field}[{i}]", convert)
+            for i, item in enumerate(value)
+        ]
+    if "enum" in schema and not any(
+        value == choice and isinstance(value, bool) == isinstance(choice, bool)
+        for choice in schema["enum"]
+    ):
+        raise ArgumentError(field, "enum", schema["enum"])
+    return value
+
+
+def normalize_arguments(
+    name: str,
+    properties: dict[str, Any],
+    required: Sequence[str],
+    args: object,
+    *,
+    convert: Scalar,
+) -> dict[str, Any]:
+    """Normalize a prepared tool's arguments using the host's scalar conventions.
+
+    Declared objects are closed by default. Explicit null omits a declared
+    property. The callback handles any domain-specific scalar constraints.
+    """
+    schema = {"type": "object", "properties": properties, "required": required}
+    return _value(args, schema, name, convert)
+
+
+def compile_schema(schema: dict[str, Any], *, root: bool = False) -> Check:
+    _check_definition(schema, root=root)
+    if root:
+        schema = {"type": "object", **schema}
+
+    def valid(value: object) -> bool:
+        try:
+            _value(value, schema, "", None)
+        except ArgumentError:
             return False
-        if isinstance(value, (str, list, int, float)):
-            size = len(value) if isinstance(value, (str, list)) else value
-            return (low is None or size >= low) and (high is None or size <= high)
         return True
 
     return valid

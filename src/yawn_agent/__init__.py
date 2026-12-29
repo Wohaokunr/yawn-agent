@@ -13,6 +13,7 @@ from .model import (
     ToolCall,
     ToolSpec,
 )
+from .schema import ArgumentError, normalize_arguments
 from .team import WorkerPool, ready_tasks, run_team
 from .tools import (
     InvalidToolCall,
@@ -36,6 +37,7 @@ __all__ = [
     "AgentRound",
     "AgentRun",
     "AgentSession",
+    "ArgumentError",
     "Budget",
     "Event",
     "InvalidToolCall",
@@ -62,6 +64,7 @@ __all__ = [
     "clip_message",
     "compact_tools",
     "decode_arguments",
+    "normalize_arguments",
     "parse_arguments",
     "parse_batch",
     "ready_tasks",

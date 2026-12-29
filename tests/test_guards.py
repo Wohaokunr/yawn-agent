@@ -6,6 +6,7 @@ from yawn_agent import (
     Agent,
     AgentRun,
     AgentSession,
+    ArgumentError,
     Budget,
     Message,
     Reply,
@@ -14,6 +15,7 @@ from yawn_agent import (
     ToolLimits,
     ToolSpec,
     decode_arguments,
+    normalize_arguments,
 )
 
 
@@ -51,6 +53,40 @@ class Script:
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
+    def test_strict_and_prepared_arguments_share_nested_constraints(self):
+        values = {"type": "array", "items": {"type": "number", "minimum": 0}}
+        props = {"values": values, "option": {"enum": [1]}, "note": {"type": "string"}}
+        spec = ToolSpec("test", "", {"properties": props, "required": ["values"]})
+        tool = Tool(spec, AsyncMock())
+        self.assertTrue(tool.accepts({"values": [1], "extra": 2}))
+        self.assertFalse(tool.accepts({"values": ["1"]}))
+
+        def normalize(args):
+            def convert(value, schema, field):
+                return float(value) if schema.get("type") == "number" else value
+
+            return normalize_arguments("test", props, ["values"], args, convert=convert)
+
+        raw = {"values": ["1"], "note": None}
+        self.assertEqual(normalize(raw), {"values": [1.0]})
+        self.assertEqual(raw, {"values": ["1"], "note": None})
+        for bad in (
+            {"values": [float("nan")]},
+            {"values": [-1]},
+            {"values": [], "option": True},
+            {"values": None},
+        ):
+            self.assertFalse(tool.accepts(bad))
+            with self.assertRaises(ArgumentError):
+                normalize(bad)
+        with self.assertRaises(ArgumentError) as error:
+            normalize({"values": [-2]})
+        self.assertEqual(
+            (error.exception.field, error.exception.rule), ("values[0]", "minimum")
+        )
+        with self.assertRaises(ArgumentError):
+            normalize({"values": [], "extra": None})
+
     async def test_preview_returns_intent_without_executing_or_committing(self):
         handler, permit, publish = AsyncMock(), AsyncMock(), AsyncMock()
         model = Script(Reply("proposed", (CALL,), tokens=3), Reply("text"))
