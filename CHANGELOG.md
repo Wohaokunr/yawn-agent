@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 — local candidate
+
+Count tool arguments in context compaction while preserving original calls and recent outputs.
+
 ## 0.4.2 — local candidate
 
 Carry per-run authorization into typed model requests and discard pending history when the model reports revocation.

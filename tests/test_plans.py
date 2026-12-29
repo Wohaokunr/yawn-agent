@@ -191,6 +191,20 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(old[-1]["content"], "abc")
 
+    def test_compaction_counts_arguments_without_mutating_the_call(self):
+        call = {"function": {"name": "write", "arguments": "x" * 50}}
+        history = [
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "content": "old result"},
+            {"role": "user", "content": "new"},
+        ]
+        self.assertEqual(
+            compact_tools(history, budget=55, keep_recent=1, shorten=lambda _: "short"),
+            1,
+        )
+        self.assertEqual(call["function"]["arguments"], "x" * 50)
+        self.assertEqual(history[1]["content"], "short")
+
     async def test_team_revocation_drains_siblings_before_return(self):
         self.assertEqual(ready_tasks({"a": [], "b": ["a"]}, completed={"a"}), ["b"])
         with self.assertRaises(ValueError):

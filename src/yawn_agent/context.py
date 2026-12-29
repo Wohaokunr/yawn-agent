@@ -150,7 +150,15 @@ def compact_tools(
     """Shrink older tool results towards half the budget in a single pass."""
     if budget < 0 or keep_recent < 0:
         raise ValueError("Negative context budget")
-    size = sum(len(str(item.get("content") or "")) for item in history)
+    # Large tool arguments (code, documents) also consume the context window.
+    size = sum(
+        len(str(item.get("content") or ""))
+        + sum(
+            len((call.get("function") or {}).get("arguments") or "")
+            for call in item.get("tool_calls") or ()
+        )
+        for item in history
+    )
     if size <= budget:
         return 0
     changed = 0
