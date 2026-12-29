@@ -10,9 +10,18 @@ from yawn_agent import (
     Reply,
     SharedBudget,
     ToolCall,
+    Wait,
     tool,
 )
 from yawn_agent.team import WorkerPool, ready_tasks, run_team
+
+
+class ReadModel:
+    async def complete(self, request):
+        last = request.messages[-1]
+        if last.role == "tool" or not request.tools:
+            return Reply(last.text)
+        return Reply(tool_calls=(ToolCall("id", "read", "{}"),))
 
 
 class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
@@ -24,14 +33,8 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
             calls.append("read")
             return "data"
 
-        class Model:
-            async def complete(self, request):
-                if request.messages[-1].role == "tool":
-                    return Reply("done")
-                return Reply(tool_calls=(ToolCall("id", "read", "{}"),))
-
         session = AgentSession()
-        agent = Agent(Model(), (read,))
+        agent = Agent(ReadModel(), (read,))
         shared = SharedBudget(Budget())
         allowed = frozenset({"read"})
         event = ""
@@ -175,24 +178,51 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.wait_for(next_job(), 1))
 
     async def test_waiting_member_releases_single_slot_before_resuming(self):
+        @tool
+        def read():
+            return "approved excerpt"
+
+        agent = Agent(ReadModel(), (read,))
+        shared = SharedBudget(Budget(rounds=3, tool_calls=1))
+        leader = AgentRun(
+            agent, shared=shared, review=lambda _: Wait("confirm", "Read?", "v1")
+        )
+        allowed = frozenset({"read"})
         pool = WorkerPool(lambda: (1, 1))
         deps = {"research": (), "write": ("research",)}
-        completed = set()
+        completed = {}
         started = []
-        answered = False
+        checkpoint = None
 
         def claim():
-            return ready_tasks(deps, completed=completed), len(completed) == len(deps)
+            return ready_tasks(deps, completed=completed.keys()), len(completed) == len(
+                deps
+            )
 
         async def work(name):
+            nonlocal checkpoint
             async with pool.slot("owner"):
                 started.append(name)
-                return name if answered else None
+                if name == "write":
+                    writer = leader.child(agent)
+                    with self.assertRaises(ValueError):
+                        writer.child(agent, allowed_tools=allowed)
+                    return name, await writer.run(completed["research"])
+                worker = leader.child(
+                    agent, allowed_tools=allowed, checkpoint=checkpoint
+                )
+                if checkpoint:
+                    return name, await worker.resume({checkpoint.waiting[0].id: True})
+                result = await worker.run("research")
+                checkpoint = worker.session.checkpoint
+                return name, result
 
         def settle(results):
-            if None in results:
-                return False
-            completed.update(results)
+            for name, result in results:
+                if result.reason == "waiting":
+                    return False
+                self.assertEqual(result.reason, "stop")
+                completed[name] = result.text
             return True
 
         async def parent():
@@ -203,6 +233,8 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await asyncio.wait_for(parent(), 1))
         self.assertEqual(started, ["research"])
-        answered = True
+        self.assertEqual((shared.rounds, shared.calls), (1, 0))
         self.assertTrue(await asyncio.wait_for(parent(), 1))
         self.assertEqual(started, ["research", "research", "write"])
+        self.assertEqual(completed["write"], "approved excerpt")
+        self.assertEqual((shared.rounds, shared.calls), (3, 1))

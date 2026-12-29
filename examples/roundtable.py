@@ -1,6 +1,7 @@
 """《退潮前》三人策划会。python roundtable.py "4 防守"
 
 输入 5 看团队怎样调整排期，输入 4 探索改方向，直接回车结束。
+python roundtable.py --research 探索
 python roundtable.py --live "给一款双人合作游戏设计第一关" --once
 
 默认离线运行，只需 yawn-agent。加 --live 后可输入任意议题，需要安装
@@ -19,13 +20,16 @@ from yawn_agent import (
     AgentRun,
     AgentSession,
     Budget,
-    Message,
     Model,
     ModelError,
     ModelRequest,
     Reply,
+    SharedBudget,
+    ToolCall,
+    WorkerPool,
     ready_tasks,
     run_team,
+    tool,
 )
 
 ROLES = {
@@ -42,9 +46,7 @@ SPEAKERS = {
 }
 
 
-async def discuss(
-    team: dict[str, tuple[Agent, AgentSession]], requirement: str
-) -> None:
+async def discuss(team: dict[str, AgentSession], requirement: str) -> None:
     """两人并行评审同一份提案。两份意见到齐后，策划在原会话中定稿。"""
     replies: dict[str, str] = {}
     claimed: set[str] = set()
@@ -59,9 +61,7 @@ async def discuss(
             "要求": requirement,
             **{k: replies[k] for k in STEPS[step]},
         }
-        agent, session = team[role]
-        run = AgentRun(agent, session)  # 每次发言新建 Run，同一角色复用会话。
-        result = await run.run(json.dumps(note, ensure_ascii=False))
+        result = await team[role].run(json.dumps(note, ensure_ascii=False))
         if result.reason != "stop":
             raise ModelError(f"{step}未完成，原因是 {result.reason}")
         return step, result.text
@@ -83,11 +83,11 @@ async def discuss(
 
 
 async def workshop(model: Model, requirement: str, *, once: bool) -> None:
-    team: dict[str, tuple[Agent, AgentSession]] = {}
+    team: dict[str, AgentSession] = {}
     for name, role in ROLES.items():
         prompt = f"你是游戏{name}。{role}结合之前的讨论，用中文发言，不超过100字。"
-        agent = Agent(model, budget=Budget(rounds=1, seconds=90))
-        team[name] = agent, AgentSession([Message("system", prompt)])
+        agent = Agent(model, instructions=prompt, budget=Budget(rounds=1, seconds=90))
+        team[name] = agent.session()
 
     focus = "防守"
     while requirement:
@@ -179,6 +179,48 @@ class Tabletop:
         )
 
 
+class Research:
+    """离线模拟研究员调工具查工期，撰稿人只能使用交接的工期。"""
+
+    async def complete(self, request: ModelRequest) -> Reply:
+        last = request.messages[-1]
+        if last.role == "tool":
+            return Reply(last.text)
+        if request.tools:
+            args = json.dumps({"feature": last.text}, ensure_ascii=False)
+            return Reply(tool_calls=(ToolCall("cost", "estimate", args),))
+        feature, days = json.loads(last.text)
+        return Reply(f"本轮优先做「{feature}」，预计占用 {days} 人天。")
+
+
+async def research(focus: str) -> None:
+    feature = PLANS[focus][0]
+
+    @tool
+    def estimate(feature: str) -> int:
+        """检索已授权玩法的开发工期。"""
+        return DAYS[feature]
+
+    agent = Agent(Research(), (estimate.restrict(feature=[feature]),))
+    account = SharedBudget(Budget(rounds=3, tool_calls=1))
+    lead = AgentRun(agent, shared=account)
+    researcher = lead.child(agent, allowed_tools=frozenset({"estimate"}))
+    writer = lead.child(agent)
+    pool = WorkerPool(lambda: (1, 1))
+    # 负责人等待时不占工作名额。两名成员各用自己的会话。
+    async with pool.slot("workshop"):
+        result = await researcher.run(feature)
+    if result.reason != "stop" or result.text != str(DAYS[feature]):
+        raise ModelError("研究结果未通过核验")
+    # 只传核实过的玩法和天数，不转发模型原文、历史或工具权限。
+    facts = json.dumps([feature, int(result.text)], ensure_ascii=False)
+    async with pool.slot("workshop"):
+        draft = await writer.run(facts)
+    if draft.reason != "stop":
+        raise ModelError(f"撰稿中止，原因是 {draft.reason}")
+    print(draft.text)
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -187,10 +229,17 @@ async def main() -> None:
         "requirement", nargs="?", help="离线示例为 '4 防守'，联网时可自由提问"
     )
     parser.add_argument("--once", action="store_true", help="讨论一轮后退出")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--research", nargs="?", const="防守", choices=PLANS, help="演示受限检索和撰稿"
+    )
+    modes.add_argument(
         "--live", action="store_true", help="通过 YawnInference 调用语言模型"
     )
     args = parser.parse_args()
+    if args.research:
+        await research(args.research)
+        return
     if not args.live:
         print(
             "《退潮前》离线规则演示  |  1 到 9 天 + 防守 / 探索 / 生产，单输数字只改工期。"

@@ -1,5 +1,6 @@
 import unittest
 
+from yawn_agent import Agent, ModelError, Reply
 from yawn_agent.context import (
     ContextOverflow,
     ContextWindow,
@@ -19,6 +20,34 @@ def batch(*ids):
         ),
         *(Message("tool", "result", call_id=i) for i in ids),
     )
+
+
+class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retention_only_changes_successfully_committed_history(self):
+        class Offline:
+            async def complete(self, request):
+                if request.messages[-1].text == "fail":
+                    raise ModelError("offline")
+                return Reply("ok")
+
+        agent = Agent(Offline(), window=ContextWindow(16))
+        full = agent.session()
+        bounded = agent.session(history_chars=16)
+        with self.assertRaises(ValueError):
+            agent.session(history_chars=0)
+
+        for session in (full, bounded):
+            await session.run(Message("user", "1", (Media("image", "x" * 12),)))
+            original = session.messages.copy()
+            with self.assertRaises(ModelError):
+                await session.run("fail")
+            self.assertEqual(session.messages, original)
+            await session.run("2")
+
+        self.assertEqual(len(full.messages), 4)
+        self.assertEqual(
+            bounded.messages, [Message("user", "2"), Message("assistant", "ok")]
+        )
 
 
 class ContextTests(unittest.TestCase):
