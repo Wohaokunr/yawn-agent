@@ -12,7 +12,13 @@ from .model import (
     ToolCall,
     ToolSpec,
 )
-from .tools import Tool, ToolLimits, decode_arguments, unique_json_fields
+from .tools import (
+    Tool,
+    ToolLimits,
+    decode_arguments,
+    parse_arguments,
+    unique_json_fields,
+)
 
 __all__ = [
     "Agent",
@@ -34,5 +40,6 @@ __all__ = [
     "ToolLimits",
     "ToolSpec",
     "decode_arguments",
+    "parse_arguments",
     "unique_json_fields",
 ]

@@ -54,21 +54,40 @@ def _message(item: Message) -> dict[str, Any]:
     if item.calls:
         if item.role != "assistant":
             raise ModelError("unsupported_calls")
-        data["tool_calls"] = [
+        return assistant_message(
+            Reply(item.text, item.calls, continuation=item.continuation),
+            include_reasoning=True,
+        )
+    return data
+
+
+def assistant_message(
+    reply: Reply, *, include_reasoning: bool = False
+) -> dict[str, Any]:
+    """Replay one model tool turn. Reasoning stays private unless the route requires it."""
+    if not reply.tool_calls:
+        raise ModelError("missing_tool_calls")
+    data: dict[str, Any] = {
+        "role": "assistant",
+        "content": reply.content or None,
+        "tool_calls": [
             {
                 "id": call.id,
                 "type": "function",
                 "function": {"name": call.name, "arguments": call.arguments},
             }
-            for call in item.calls
-        ]
-        if item.continuation is not None:
-            from yawn_inference.openai import assistant_turn
+            for call in reply.tool_calls
+        ],
+    }
+    if reply.continuation is None:
+        return data
+    from yawn_inference.openai import assistant_turn
 
-            if reasoning := getattr(item.continuation, "reasoning_content", None):
-                data["reasoning_content"] = reasoning
-            return assistant_turn(item.continuation, data)
-    return data
+    if include_reasoning:
+        reasoning = getattr(reply.continuation, "reasoning_content", None)
+        if reasoning is not None:
+            data["reasoning_content"] = reasoning
+    return assistant_turn(reply.continuation, data)
 
 
 def translate(request: ModelRequest) -> Request:
@@ -132,4 +151,10 @@ class InferenceModel:
             raise ModelError(exc.kind) from None
 
 
-__all__ = ["InferenceModel", "translate", "reply", "provider_reply"]
+__all__ = [
+    "InferenceModel",
+    "translate",
+    "reply",
+    "provider_reply",
+    "assistant_message",
+]

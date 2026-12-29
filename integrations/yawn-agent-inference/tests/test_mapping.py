@@ -1,11 +1,31 @@
 import unittest
 
-from yawn_agent import Media, Message, ModelError, ModelRequest, ToolSpec
-from yawn_agent_inference import reply, translate
+from yawn_agent import (
+    Media,
+    Message,
+    ModelError,
+    ModelRequest,
+    Reply,
+    ToolCall,
+    ToolSpec,
+)
+from yawn_agent_inference import assistant_message, reply, translate
 from yawn_inference import Completion, Delta, StreamCollector
 
 
 class MappingTests(unittest.TestCase):
+    def test_assistant_replay_protects_reasoning_and_preserves_ids(self):
+        from types import SimpleNamespace
+
+        turn = Reply(
+            tool_calls=(ToolCall("b", "read", "{}"), ToolCall("a", "list", "{}")),
+            continuation=SimpleNamespace(reasoning_content="private"),
+        )
+        self.assertNotIn("reasoning_content", assistant_message(turn))
+        data = assistant_message(turn, include_reasoning=True)
+        self.assertEqual([item["id"] for item in data["tool_calls"]], ["b", "a"])
+        self.assertEqual(data["reasoning_content"], "private")
+
     def test_roles_media_and_tool_declarations(self):
         request = ModelRequest(
             (

@@ -38,14 +38,21 @@ def _invalid(value: str) -> None:
     raise ValueError("Nonfinite number")
 
 
+def parse_arguments(raw: str) -> dict[str, object]:
+    """Reject ambiguous inputs and preserve parse detail for callers that can repair a request."""
+    value = json.loads(
+        raw, object_pairs_hook=unique_json_fields, parse_constant=_invalid
+    )
+    if not isinstance(value, dict):
+        raise ValueError("Tool arguments must be an object")
+    return value
+
+
 def decode_arguments(raw: str) -> dict[str, object] | None:
     try:
-        value = json.loads(
-            raw, object_pairs_hook=unique_json_fields, parse_constant=_invalid
-        )
+        return parse_arguments(raw)
     except (ValueError, RecursionError, TypeError):
         return None
-    return value if isinstance(value, dict) else None
 
 
 def accept_calls(
