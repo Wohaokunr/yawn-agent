@@ -27,6 +27,25 @@ class ReadModel:
 
 
 class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_limit_preserves_eligible_keys_and_releases_waiters(self):
+        with self.assertRaises(ValueError):
+            WorkerPool(lambda: (2, 1), max_waiting=-1)
+        pool = WorkerPool(lambda: (2, 1), max_waiting=1)
+
+        async def work(key):
+            async with pool.slot(key):
+                return key
+
+        async with pool.slot("busy"):
+            queued = asyncio.create_task(work("busy"))
+            await asyncio.sleep(0)
+            with self.assertRaises(asyncio.QueueFull):
+                await work("busy")
+            self.assertEqual(await work("other"), "other")
+            self.assertFalse(queued.done())
+        self.assertEqual(await queued, "busy")
+        self.assertFalse(pool._waiting or pool._active)
+
     async def test_shutdown_joins_already_stopping_children_once(self):
         from yawn_agent import cancel_and_join
 

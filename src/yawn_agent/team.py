@@ -46,8 +46,13 @@ class WorkerPool:
     or for the user, so that a single worker can also serve a nested team.
     """
 
-    def __init__(self, limits: Callable[[], tuple[int, int]]) -> None:
+    def __init__(
+        self, limits: Callable[[], tuple[int, int]], *, max_waiting: int | None = None
+    ) -> None:
+        if max_waiting is not None and (type(max_waiting) is not int or max_waiting < 0):
+            raise ValueError("Expected a nonnegative waiting limit")
         self._limits = limits
+        self._max_waiting = max_waiting
         self._active: Counter[Hashable] = Counter()
         self._waiting: dict[asyncio.Event, Hashable] = {}
 
@@ -80,11 +85,17 @@ class WorkerPool:
 
     @asynccontextmanager
     async def slot(self, key: Hashable) -> AsyncIterator[None]:
-        """Acquire both limits together and release even if cancelled on wake."""
+        """Acquire both limits together. Raise QueueFull only if forced to wait."""
         gate = asyncio.Event()
         self._waiting[gate] = key
         try:
             self._admit()
+            if (
+                not gate.is_set()
+                and self._max_waiting is not None
+                and len(self._waiting) > self._max_waiting
+            ):
+                raise asyncio.QueueFull
             await gate.wait()
             yield
         finally:
