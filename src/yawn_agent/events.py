@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Literal
 from uuid import uuid4
@@ -20,6 +21,25 @@ class Event:
     tokens: int | None = None
     calls: int = 0
     text: str = field(default="", repr=False)
+    task_id: str = ""
+
+
+async def receive(
+    queue: asyncio.Queue[Event | None], task: asyncio.Task
+) -> AsyncIterator[Event]:
+    """The producer never needs to wait for a free slot to signal completion."""
+
+    def wake(_: asyncio.Task) -> None:
+        if queue.empty():
+            queue.put_nowait(None)
+
+    task.add_done_callback(wake)
+    while not task.done() or not queue.empty():
+        event = await queue.get()
+        if event is None:
+            break
+        yield event
+    await task
 
 
 @dataclass(slots=True)

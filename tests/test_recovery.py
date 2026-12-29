@@ -57,7 +57,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             await first.run("save once")
         self.assertEqual((writes, session.messages), ([1], []))
         state = session.checkpoint
-        self.assertIsNotNone(state)
+        assert state is not None
         self.assertEqual((state.rounds, state.calls, state.tokens), (2, 1, None))
         self.assertEqual(state.history[-1].text, "receipt")
         with self.assertRaises(RuntimeError):
@@ -94,6 +94,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             await AgentRun(agent, session).run("save")
         self.assertIsNone(session.uncertain)
         state = session.checkpoint
+        assert state
         self.assertEqual((state.writes[0].status, state.calls), ("success", 1))
         self.assertNotIn("sensitive", state.dumps(lambda _: True))
         result = await AgentRun(agent, session).resume(inference_only=True)
@@ -120,6 +121,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.reason, "unknown")
             operation = result.writes[0]
             state = session.checkpoint
+            assert state
             snapshot = state.dumps(lambda _: True)
             session = AgentSession(
                 checkpoint=Checkpoint.load(snapshot, lambda *_: True)
@@ -251,6 +253,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         waiting.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await waiting
+        assert session.checkpoint
         self.assertEqual(session.checkpoint.calls, 2)
         (op,) = session.checkpoint.writes
         session.reconcile(op.id, outcome="success")
