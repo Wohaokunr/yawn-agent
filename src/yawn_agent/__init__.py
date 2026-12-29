@@ -13,7 +13,7 @@ from .model import (
     ToolCall,
     ToolSpec,
 )
-from .team import ready_tasks, run_team
+from .team import WorkerPool, ready_tasks, run_team
 from .tools import (
     InvalidToolCall,
     Invocation,
@@ -54,6 +54,7 @@ __all__ = [
     "ToolOutput",
     "ToolSpec",
     "Window",
+    "WorkerPool",
     "WriteInProgress",
     "WriteLedger",
     "anchored_window",
