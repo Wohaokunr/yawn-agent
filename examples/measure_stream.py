@@ -24,12 +24,14 @@ async def measure() -> None:
         assert run._stream is not None
         peak = run._stream.qsize()
         seen = 0
+        last = None
         async for event in events:
+            last = event
             peak = max(peak, run._stream.qsize())
             if event.kind == "text":
                 assert event.text == str(seen)
                 seen += 1
-        assert event.kind == "end" and event.status == "stop"
+        assert last and last.kind == "end" and last.status == "stop"
     assert seen == count and run.result and run.result.text == "done"
     print(f"deltas={seen} queued_peak={peak} audit={len(run.events)}")
 

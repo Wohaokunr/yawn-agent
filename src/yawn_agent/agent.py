@@ -21,7 +21,7 @@ from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, ModelRequest, Reply
 from .schema import ArgumentError
 from .session import Agent, AgentSession
-from .team import cancel_and_join, run_concurrent
+from .team import bounded, cancel_and_join, run_concurrent
 from .tools import (
     CallCheck,
     Invocation,
@@ -615,7 +615,7 @@ class AgentRun:
                 agent.budget.model_seconds,
                 shared.limit.model_seconds if shared else None,
             )
-            message = await asyncio.wait_for(call(), duration)
+            message = await bounded(call(), duration)
         except BaseException as exc:
             failure = exc if isinstance(exc, ModelError) else None
             self._account(failure)
@@ -1422,7 +1422,7 @@ class AgentRun:
             if timeout is not None and state:
                 timeout -= state.elapsed
             with self.shared.active() if self.shared else nullcontext(None) as left:
-                result = await asyncio.wait_for(
+                result = await bounded(
                     self._run(), timeout=minimum(timeout, left)
                 )
             if self._stream is not None and result.reason != "stop":
