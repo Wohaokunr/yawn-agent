@@ -2,15 +2,17 @@ import unittest
 from types import SimpleNamespace
 
 from yawn_agent import Agent, AgentRun, AgentSession, Message, ModelRequest, ToolCall
-from yawn_inference import Delta, Endpoint, Request
+from yawn_inference import Client, Delta, Endpoint, Request
 
 from yawn_agent_inference import InferenceModel, provider_reply, translate
 
 
-class Stream:
-    closed = False
+class Stream(Client):
+    def __init__(self):
+        super().__init__({})
+        self.closed = False
 
-    async def stream(self, request, *, route):
+    async def stream(self, request: Request, *, route: str = "default"):
         try:
             yield Delta(text="hello")
             yield Delta(text=" world")
@@ -47,23 +49,27 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         run = AgentRun(RunPlan(complete=complete, budget=Budget(rounds=1, tokens=15)))
         result = await run.run()
         self.assertEqual((result.text, result.tokens), ("done", 11))
+        assert create.await_args is not None
         self.assertIs(create.await_args.kwargs["messages"][0], prompt)
         self.assertEqual(create.await_args.kwargs["max_tokens"], 15)
 
     async def test_revoked_during_retry_does_not_resend_prompt(self):
         from unittest.mock import AsyncMock, patch
 
-        from yawn_inference import Client, Completion, InferenceError, Route
+        from yawn_inference import Completion, InferenceError, Route
 
         send = AsyncMock(side_effect=[InferenceError("server"), Completion("late")])
 
         async def current():
             return not send.await_count
 
+        class Transport:
+            complete = send
+
         session = AgentSession()
         async with Client(
             {"default": Route("m", "https://example.invalid", "key")},
-            transport=SimpleNamespace(complete=send),
+            transport=Transport(),
             retries=1,
         ) as client:
             run = AgentRun(Agent(InferenceModel(client)), session, current=current)
@@ -158,6 +164,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         session = AgentSession(retain_continuations=True)
         await AgentRun(agent, session).run("query")
         await AgentRun(agent, session).run("more")
+        assert create.await_args is not None
         sent = create.await_args.kwargs["messages"]
         self.assertEqual(
             [m.get("reasoning_content") for m in sent if m["role"] == "assistant"],

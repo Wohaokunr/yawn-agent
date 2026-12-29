@@ -1,3 +1,4 @@
+import json
 import unittest
 from types import SimpleNamespace
 
@@ -116,7 +117,7 @@ class MappingTests(unittest.TestCase):
             (Reply(tool_calls=(call, call)), ("one", "two")),
             (Reply(tool_calls=(ToolCall("", "read", "{}"),)), ("one",)),
             (Reply(tool_calls=(call,), finish="length"), ("one",)),
-            (Reply(tool_calls=(call,)), (None,)),
+            (Reply(tool_calls=(call,)), tuple(json.loads("[null]"))),
         ):
             transcript = [{"role": "user", "content": "read"}]
             with self.assertRaises(ModelError):
