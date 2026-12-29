@@ -60,6 +60,7 @@ class Move:
 
 
 LIMIT = Budget(rounds=120)
+SAVE_VERSION = 3
 RULE_HINTS = {
     "candidate": ("$.target", "请从当前候选中选择一个座位号。"),
     "silent": ("$.speech", "当前阶段不能公开发言，请将 speech 留空。"),
@@ -82,7 +83,7 @@ def contract(phase: str, choices: set[int]) -> Structured[Move]:
 
 
 class Save:
-    """裁判独占的本地私有存档。版本比较与整局替换在同一事务中完成。"""
+    """裁判独占私有存档。账本、规则、进度和变化的席位同事务提交。"""
 
     def __init__(self, path: Path, *, resume: bool = False):
         self.path, self.revision = path, 0
@@ -94,16 +95,25 @@ class Save:
                 db.execute(
                     "CREATE TABLE game(revision INTEGER PRIMARY KEY, state TEXT, usage TEXT)"
                 )
+                db.execute("CREATE TABLE seats(id INTEGER PRIMARY KEY, session TEXT)")
 
     def load(self) -> tuple[dict, dict]:
         if self.revision:
             raise ValueError("不可刷新已绑定裁判的版本号")
         with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT revision,state,usage FROM game").fetchone()
-        if not row:
-            raise ValueError("存档未初始化")
-        self.revision, state, usage = row
-        return json.loads(state), json.loads(usage)
+            if not row:
+                raise ValueError("存档未初始化")
+            self.revision, body, usage = row
+            state = json.loads(body)
+            if state["version"] != SAVE_VERSION:
+                raise ValueError("存档版本不兼容，旧局请用原版本完成")
+            state["seats"] = {
+                str(i): json.loads(session)
+                for i, session in db.execute("SELECT id,session FROM seats")
+            }
+        return state, json.loads(usage)
 
     def current(self) -> bool:
         with closing(sqlite3.connect(self.path, timeout=0)) as db:
@@ -114,11 +124,15 @@ class Save:
     def write(self, account: SharedBudget, state: dict | None = None) -> None:
         # 请求前只更新账本。进程消失时，这次推理已计入预算，裁判决策仍待定。
         usage = json.dumps(account.snapshot(), allow_nan=False)
-        body = (
-            json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-            if state
-            else None
-        )
+
+        def encode(value: dict) -> str:
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+        body = None
+        if state:
+            body = encode(
+                {k: v for k, v in state.items() if k not in {"seats", "partial"}}
+            )
         with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
             if not self.revision:
                 db.execute("INSERT INTO game VALUES (1, ?, ?)", (body, usage))
@@ -127,6 +141,13 @@ class Save:
                 (body, usage, self.revision),
             ).rowcount:
                 raise ModelError("存档已被其他裁判接管")
+            if state:
+                if not state.get("partial"):
+                    db.execute("DELETE FROM seats")
+                db.executemany(
+                    "INSERT OR REPLACE INTO seats VALUES (?,?)",
+                    ((i, encode(s)) for i, s in state["seats"].items()),
+                )
         self.revision += 1
 
 
@@ -148,8 +169,14 @@ class Village:
         if save and save.revision:
             raise ValueError("接管时请使用独立的 Save 实例")
         self.model, self.emit, self.save = model, emit, save
+        cap = Budget(rounds=2, model_seconds=timeout, max_output_tokens=384)
+        rules = json.dumps(
+            [ROLES, STYLES, RULES, RULE_HINTS, cap.rounds, cap.max_output_tokens],
+            sort_keys=True,
+        )
         self.binding = {
-            "version": 2,
+            "version": SAVE_VERSION,
+            "rules": sha256(rules.encode()).hexdigest(),
             "seed": seed,
             "live": live,
             "destination": destination,
@@ -160,7 +187,9 @@ class Village:
                 raise ValueError("缺少存档")
             state, usage = save.load()
             if not self.binding.items() <= state.items() or not state.get("seats"):
-                raise ValueError("存档版本、种子或模型目标不匹配，旧局请用原版本完成")
+                raise ValueError(
+                    "存档版本、规则、种子或模型目标不匹配，旧局请用原版本完成"
+                )
             self.budget = SharedBudget.restore(usage, limit=LIMIT)
             roles = state["roles"]
         else:
@@ -174,7 +203,6 @@ class Village:
         self.suspects = {int(k): v for k, v in state.get("suspects", {}).items()}
         self.moves = {int(k): Move(**v) for k, v in state.get("moves", {}).items()}
         self.day, self.phase = state.get("day", 0), state.get("phase", "入夜")
-        cap = Budget(rounds=2, model_seconds=timeout, max_output_tokens=384)
 
         async def current(seat: int) -> bool:
             return (
@@ -212,11 +240,6 @@ class Village:
     def commit(self, *changed: int) -> None:
         if self.save is None:
             return
-        # 暗票只提交已复核成员。全员公报替换全部活跃席位，出局者不再存档。
-        if changed:
-            self.saved.update(self.team.snapshot(only=changed))
-        else:
-            self.saved = self.team.snapshot()
         self.save.write(
             self.budget,
             {
@@ -229,7 +252,8 @@ class Village:
                 "guard": self.guard,
                 "suspects": self.suspects,
                 "moves": {i: asdict(m) for i, m in self.moves.items()},
-                "seats": self.saved,
+                "partial": bool(changed),
+                "seats": self.team.snapshot(only=changed or None),
             },
         )
 
@@ -267,13 +291,36 @@ class Village:
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return (Message("user", text),)
 
+    def record(self, seat: int, result: AgentResult[Move]) -> None:
+        if result.reason != "stop":
+            return
+        move = self.moves[seat] = result.require()
+        revision = self.save.revision if self.save else 0
+        if move.speech:
+            self.public.append(f"{seat} 号质疑 {move.target} 号　{move.speech}")
+        try:
+            if move.speech:
+                # 同一事务保存本次发言和上次公报的所有收件席位。
+                self.commit()
+            else:
+                self.commit(seat)
+        except BaseException:
+            if self.save:
+                # 即使提交后才抛错，旧版本也无法覆盖数据库里的决定。
+                self.save.revision = revision
+            if move.speech:
+                self.public.pop()
+            del self.moves[seat]
+            raise
+
     async def ask(self, seat: int, phase: str, choices: set[int]) -> Move:
-        reply = await self.team[seat].run(
-            f"第{self.day}天{phase}",
+        replies = await self.team.collect(
+            {seat: f"第{self.day}天{phase}"},
             output=contract(phase, choices),
-            context=self.view(seat, phase, choices),
+            context=lambda i: self.view(i, phase, choices),
+            on_result=self.record,
         )
-        return reply.require()
+        return replies[seat].require()
 
     async def night(self) -> None:
         wolves = self.living("狼人")
@@ -285,22 +332,18 @@ class Village:
         for i, phase, choices in jobs:
             if i in self.moves:
                 continue
-            move = await self.ask(i, phase, choices)
-            self.moves[i] = move
-            if phase == "袭击" and len(wolves) > 1:
-                first = i == wolves[0]
-                note = (
-                    f"提议袭击 {move.target} 号，你来决定"
-                    if first
-                    else f"最终选择 {move.target} 号"
-                )
+            if len(wolves) > 1 and i == wolves[-1]:
+                # 提议随收件人的决定一起入档。接管时只为未决席位重建。
+                target = self.moves[wolves[0]].target
                 await self.team.tell(
-                    f"狼队私信：{i} 号{note}。", to=wolves[1:] if first else wolves[:1]
+                    f"狼队私信：{wolves[0]} 号提议袭击 {target} 号，你来决定。", to=[i]
                 )
-                self.commit(*wolves)
-            else:
-                self.commit(i)
+            await self.ask(i, phase, choices)
         target = self.moves[wolves[-1]].target
+        if len(wolves) > 1:
+            await self.team.tell(
+                f"狼队私信：{wolves[-1]} 号最终选择 {target} 号。", to=wolves[:1]
+            )
         self.guard = next((self.moves[i].target for i in self.living("守卫")), 0)
         for i in self.living("预言家"):
             checked = self.moves[i].target
@@ -318,14 +361,14 @@ class Village:
         seats = sorted(self.team)
         for i in seats:
             if i not in self.suspects:
-                move = await self.ask(i, "发言", self.alive - {i})
-                self.suspects[i] = move.target
-                await self.announce(f"{i} 号质疑 {move.target} 号　{move.speech}")
-
-        def record(i: int, result: AgentResult[Move]) -> None:
-            if result.reason == "stop":
-                self.moves[i] = result.require()
-                self.commit(i)
+                # 已入档的发言只需重建其收件记录，无需重复推理或打印。
+                replay = i in self.moves
+                if not replay:
+                    await self.ask(i, "发言", self.alive - {i})
+                await self.team.tell(self.public[-1])
+                self.suspects[i] = self.moves.pop(i).target
+                if not replay:
+                    self.emit(self.public[-1])
 
         self.phase = "投票"
         self.commit()
@@ -333,7 +376,7 @@ class Village:
             {i: f"第{self.day}天投票" for i in seats if i not in self.moves},
             output=lambda i: contract("投票", self.alive - {i}),
             context=lambda i: self.view(i, "投票", self.alive - {i}),
-            on_result=record,
+            on_result=self.record,
         )
         for result in votes.values():
             result.require()

@@ -11,6 +11,60 @@ from yawn_agent import Message, ModelError, ModelRequest, Reply
 
 
 class Werewolf(unittest.IsolatedAsyncioTestCase):
+    async def test_interruption_on_either_side_of_first_speech_commit(self):
+        reference = Village(Offline(7), 7, lambda _: None)
+        await reference.play()
+
+        async def verify(committed):
+            class Fault(Save):
+                def write(self, account, state=None):
+                    if state and state["phase"] == "讨论" and state["moves"]:
+                        if committed:
+                            super().write(account, state)
+                        raise OSError("interrupted")
+                    super().write(account, state)
+
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "village.db"
+                old = Village(Offline(7), 7, lambda _: None, save=Fault(path))
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    await old.play()
+                self.assertFalse(old.moves or old.suspects)
+                self.assertFalse(any("号质疑" in row for row in old.public))
+                self.assertFalse(
+                    any(
+                        msg.text == "第1天发言"
+                        for seat in old.team
+                        for msg in old.team[seat].messages
+                    )
+                )
+                if committed:
+                    with self.assertRaisesRegex(ModelError, "其他裁判"):
+                        old.commit()
+                saved, usage = Save(path, resume=True).load()
+                self.assertEqual(usage["rounds"], old.budget.rounds)
+                self.assertEqual(len(saved["moves"]), int(committed))
+                self.assertEqual(len(saved["public"]), len(old.public) + int(committed))
+                new = Village(
+                    Offline(7),
+                    7,
+                    lambda _: None,
+                    save=Save(path, resume=True),
+                    resume=True,
+                )
+                await new.play()
+                self.assertEqual(new.public, reference.public)
+                self.assertEqual(
+                    new.budget.rounds, reference.budget.rounds + (not committed)
+                )
+                self.assertEqual(
+                    [new.team[i].messages for i in sorted(new.team)],
+                    [reference.team[i].messages for i in sorted(reference.team)],
+                )
+
+        await verify(False)
+        await verify(True)
+
     async def test_private_views_and_public_verdict(self):
         class Observer(Offline):
             async def complete(self, request: ModelRequest) -> Reply:
@@ -333,7 +387,7 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
             self.assertFalse(old.moves)
 
     def test_incompatible_or_cross_seat_record_cannot_take_over(self):
-        for mismatch in ("version", "owner"):
+        for mismatch in ("version", "owner", "rules"):
             with self.subTest(mismatch=mismatch), TemporaryDirectory() as folder:
                 path = Path(folder) / "game.db"
                 store = Save(path)
@@ -341,6 +395,8 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                 state, _ = Save(path, resume=True).load()
                 if mismatch == "version":
                     state["version"] = 1
+                elif mismatch == "rules":
+                    state["rules"] = "old policy"
                 else:
                     seats = state["seats"]
                     seats["1"], seats["2"] = seats["2"], seats["1"]
