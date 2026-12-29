@@ -93,6 +93,7 @@ class AgentRun:
     regenerate: Callable[[str], bool] | None = None
     reads: ReadCache | None = None
     on_event: Callable[[Event], None] | None = None
+    dry_run: bool = field(default=False, kw_only=True)
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
@@ -171,13 +172,15 @@ class AgentRun:
             stopped = self._tools_closed()
             step = AgentRound(
                 rounds,
-                stopped or rounds + 1 == self._round_limit,
+                stopped or (not self.dry_run and rounds + 1 == self._round_limit),
                 stopped,
                 remaining,
                 budget.tool_calls - self.calls
                 if budget.tool_calls is not None
                 else None,
-                self._publish if self.on_text is not None else None,
+                self._publish
+                if self.on_text is not None and not self.dry_run
+                else None,
                 self.current,
             )
             self._record(Event("model", rounds))
@@ -212,6 +215,8 @@ class AgentRun:
                 ):
                     return end("budget")
                 if self._tools_closed():
+                    if self.dry_run:
+                        return end("budget")
                     continue
                 if not accept_calls(calls, seen, budget.batch):
                     return end("invalid_calls")
@@ -220,6 +225,17 @@ class AgentRun:
                     and len(calls) > step.remaining_calls
                 ):
                     return end("budget")
+                if self.allowed_tools is not None:
+                    for call in calls:
+                        if call.name not in self.allowed_tools:
+                            self._record(Event("denied", step.index, call.id))
+                            return end("invalid_calls")
+                if self.dry_run:
+                    for call in calls:
+                        self._record(Event("planned", step.index, call.id, call.name))
+                    return AgentResult(
+                        message.content, False, "planned", rounds, tokens, planned=calls
+                    )
                 try:
                     if not await self._execute(message, step):
                         return end("stopped")
@@ -229,6 +245,8 @@ class AgentRun:
             if message.finish != "stop":
                 return end("invalid_calls")
             text = (message.content or "").strip()
+            if self.dry_run:
+                return end("preview" if text else "empty", text)
             if not step.final and self.regenerate is not None and self.regenerate(text):
                 if remaining == 0:
                     return end("budget")
@@ -312,11 +330,6 @@ class AgentRun:
         plan = self._plan
         if plan.execute is None or plan.preflight is None:
             raise InvalidToolCall(0)
-        if self.allowed_tools is not None:
-            for index, call in enumerate(reply.tool_calls):
-                if call.name not in self.allowed_tools:
-                    self._record(Event("denied", step.index, call.id))
-                    raise InvalidToolCall(index)
         try:
             arguments = parse_batch(reply.tool_calls)
         except InvalidToolCall as exc:

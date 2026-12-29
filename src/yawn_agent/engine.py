@@ -11,6 +11,8 @@ from .tools import ToolLimits
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from .model import ToolCall
+
 
 @dataclass(frozen=True, slots=True)
 class AgentRound:
@@ -34,6 +36,7 @@ class AgentResult:
     reason: str = "stop"
     rounds: int = 0
     tokens: int | None = None
+    planned: tuple[ToolCall, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)

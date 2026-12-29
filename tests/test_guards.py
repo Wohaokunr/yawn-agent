@@ -51,6 +51,26 @@ class Script:
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preview_returns_intent_without_executing_or_committing(self):
+        handler, permit, publish = AsyncMock(), AsyncMock(), AsyncMock()
+        model = Script(Reply("proposed", (CALL,), tokens=3), Reply("text"))
+        session = AgentSession([Message("system", "context")])
+        agent = Agent(model, (definition(handler),), Budget(rounds=1))
+        run = AgentRun(agent, session, dry_run=True, permit=permit, on_text=publish)
+        result = await run.run("preview")
+        self.assertEqual(
+            (result.reason, result.planned, result.tokens), ("planned", (CALL,), 3)
+        )
+        self.assertEqual([e.kind for e in run.events], ["model", "planned"])
+        self.assertTrue(model.requests[0].tools)
+        self.assertIsNone(model.requests[0].on_text)
+        self.assertFalse(run.calls)
+        handler.assert_not_awaited()
+        permit.assert_not_awaited()
+        text = await AgentRun(agent, session, dry_run=True).run("another")
+        self.assertEqual(text.text, "text")
+        self.assertEqual(session.messages, [Message("system", "context")])
+
     async def test_validate_whole_batch_against_original_schema(self):
         handler = AsyncMock(return_value="ok")
         tool = definition(handler)
