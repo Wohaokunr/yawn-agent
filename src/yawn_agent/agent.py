@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
+from itertools import islice
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -94,6 +95,7 @@ class AgentRun:
     events: list[Event] = field(default_factory=list, init=False)
     _used: bool = field(default=False, init=False)
     _tools: dict[str, Tool] = field(init=False, repr=False)
+    _selected: frozenset[str] = field(default_factory=frozenset, init=False)
     _offered: dict[str, Tool] = field(default_factory=dict, init=False, repr=False)
     _pending: list[Message] = field(default_factory=list, init=False, repr=False)
 
@@ -173,30 +175,54 @@ class AgentRun:
             on_event=self.on_event,
             active_groups=self.active_groups,
         )
+        if self._selected:
+            child.activate(*self.active_groups, names=tuple(self._selected & allowed_tools))
         child._parent = self
         return child
 
-    def discover(self, group: str | None = None) -> tuple[ToolSpec, ...]:
+    def discover(
+        self, group: str | None = None, *, query: str = "", limit: int | None = None
+    ) -> tuple[ToolSpec, ...]:
         """Return discoverable metadata without changing dispatch authority."""
         if not isinstance(self.agent, Agent):
             return ()
-        return tuple(
+        if len(query) > 128 or (limit is not None and not 1 <= limit <= 200):
+            raise ValueError("Invalid tool search bounds")
+        if not self._live():
+            return ()
+        needle = query.casefold()
+        matches = (
             t.spec
             for t in self.agent.tools
             if t.discoverable
+            and (
+                not needle
+                or needle in t.spec.name.casefold()
+                or needle in t.spec.description.casefold()
+            )
             and (group is None or t.group == group)
             and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
         )
 
-    def activate(self, *groups: str) -> None:
+        return tuple(
+            islice(matches, limit if limit is not None else 10 if query else None)
+        )
+
+    def activate(self, *groups: str, names: tuple[str, ...] = ()) -> None:
         """Select optional groups for the next request in registration order."""
         if not isinstance(self.agent, Agent):
             raise TypeError("A prepared plan owns its tool directory")
         self.active_groups = frozenset(groups)
+        self._selected = frozenset(names)
+        self._reads.clear()
         self._tools = {
             t.spec.name: t
             for t in self.agent.tools
-            if (not t.group or t.group in self.active_groups)
+            if (
+                not t.group
+                or t.group in self.active_groups
+                or t.spec.name in self._selected
+            )
             and (self.allowed_tools is None or t.spec.name in self.allowed_tools)
         }
 
@@ -441,6 +467,7 @@ class AgentRun:
             self._parent.run_id if self._parent else "",
             writes=tuple(self._writes),
             repairs=self._repairs,
+            selected=self._selected,
             attempts=self._attempts,
             proposals=self._proposals,
             dispatched=self._dispatched,
@@ -495,7 +522,8 @@ class AgentRun:
             or self.session._running
         ):
             raise ValueError("Missing or mismatched checkpoint")
-        self.activate(*state.groups)
+        if state.groups != self.active_groups or state.selected != self._selected:
+            raise ValueError("Tool selection changed")
         bound = state.operations + tuple(w.call for w in state.writes)
         if state.binding != self._binding(bound) or len(state.binding) != len(bound):
             raise ValueError("Tool binding changed")
@@ -854,9 +882,9 @@ class AgentRun:
         assert isinstance(self.agent, Agent)
         tool = self._offered[item.call.name]
         args = item.arguments
-        if tool._context:
+        if tool.context:
             context = ToolContext(self.task_id, self.run_id, item.operation_id)
-            args = {**args, tool._context: context}
+            args = {**args, tool.context: context}
         value = await tool.execute(args)
         return value if isinstance(value, ToolOutput) else ToolOutput(value)
 
@@ -891,6 +919,21 @@ class AgentRun:
     ) -> ToolOutput:
         name = item.call.name
         definition = self._offered.get(name)
+        if definition and definition._slots:
+            async with definition._slots:
+                return await self._dispatch(item, write_key, review, queued=True)
+        return await self._dispatch(item, write_key, review)
+
+    async def _dispatch(
+        self,
+        item: Invocation,
+        write_key: str,
+        review: Wait | None,
+        *,
+        queued: bool = False,
+    ) -> ToolOutput:
+        name = item.call.name
+        definition = self._offered.get(name)
         key = (
             self.reads.key(name, item.arguments)
             if self.reads and not (definition and definition.writes)
@@ -906,7 +949,7 @@ class AgentRun:
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
         await self._record(Event("tool", item.step.index, item.call.id, name))
-        if blocked or (self.on_event and isinstance(self.agent, Agent)):
+        if queued or blocked or (self.on_event and isinstance(self.agent, Agent)):
             # Either the subscriber or a synchronous observer may change access.
             if self.permit and await self.permit(item.call) is not True:
                 raise _Revoked
@@ -1079,9 +1122,16 @@ class AgentRun:
         if not definition:
             return None, ""
         wait = None
-        if self.review:
+        if self.review or definition.confirm:
             before = call_key(item.call.name, item.arguments)
-            wait = self.review(item)
+            if definition.confirm:
+                wait = definition.confirm(item)
+                if not isinstance(wait, Wait) or wait.kind != "confirm":
+                    raise ValueError("A write confirmation is required")
+                if self.review and self.review(item) not in (None, wait):
+                    raise ValueError("Conflicting approval policies")
+            elif self.review:
+                wait = self.review(item)
             if not self._live() or before != call_key(item.call.name, item.arguments):
                 raise _Revoked
         if not definition.writes or (wait and wait.kind == "ask"):
@@ -1193,6 +1243,7 @@ class AgentRun:
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch[start:end]
                 )
+                await self._authorize()
                 outputs.extend(output.content for output in results)
                 if any(output.stop for output in results):
                     terminal = "stopped"

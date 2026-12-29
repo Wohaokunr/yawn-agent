@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from inspect import Parameter, getdoc, isawaitable, signature
+from inspect import Parameter, getdoc, isawaitable, iscoroutinefunction, signature
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,6 +27,7 @@ from .typed import binding, default, encode
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from .checkpoint import Wait
     from .engine import AgentRound
     from .model import ToolCall
 
@@ -50,19 +52,39 @@ class Tool:
     )
     discoverable: bool = field(default=True, kw_only=True)
     writes: bool = field(default=False, kw_only=True)
-    _context: str = field(default="", kw_only=True, repr=False)
+    confirm: Callable[[Invocation], Wait] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+    _slots: asyncio.Semaphore | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    context: str = field(default="", kw_only=True, repr=False)
     _binding: str = field(init=False, repr=False, compare=False)
     _parameters: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.confirm:
+            object.__setattr__(self, "writes", True)
         if self.parallel_safe and self.writes:
             raise ValueError("Writes must be serial")
         binding = json.dumps(
-            (self.spec.name, self.version, self.writes, self.group, self.spec._schema)
+            (
+                self.spec.name,
+                self.version,
+                self.writes,
+                self.group,
+                bool(self.confirm),
+                self.spec._schema,
+            )
         )
         object.__setattr__(self, "_binding", sha256(binding.encode()).hexdigest())
         parameters = {"type": "object", **self.spec.parameters}
         check_definition(parameters, root=True)
+        if self.context and (
+            self.context in parameters.get("properties", {})
+            or parameters.get("additionalProperties") is not False
+        ):
+            raise ValueError("Context must be hidden from tool arguments")
         object.__setattr__(self, "_parameters", parameters)
 
     def normalize(self, values: object) -> dict[str, object] | Literal[False]:
@@ -105,8 +127,16 @@ def tool(
     writes: bool = False,
     parallel_safe: bool = False,
     discoverable: bool = True,
+    confirm: Callable[[Invocation], Wait] | None = None,
+    thread_limit: int | None = None,
 ) -> Tool:
     """Bind a trusted Python function. Use a closure for non-model arguments."""
+    if thread_limit is not None and (
+        type(thread_limit) is not int
+        or thread_limit < 1
+        or iscoroutinefunction(function)
+    ):
+        raise ValueError("Expected a positive thread limit for a synchronous tool")
     props = {}
     required = []
     annotations = get_type_hints(function, include_extras=True)
@@ -139,7 +169,23 @@ def tool(
 
     async def execute(values: dict[str, object]) -> str | ToolOutput:
         args = {k: decoders[k](v) if k != context else v for k, v in values.items()}
-        result = function(**args)
+        if thread_limit:
+            job = asyncio.create_task(asyncio.to_thread(function, **args))
+            try:
+                result = await asyncio.shield(job)
+            except asyncio.CancelledError:
+                # A Python thread is not cancellable. Retain the slot until it
+                # returns, drain its exception and let the host verify writes.
+                while not job.done():
+                    try:
+                        await asyncio.wait((job,))
+                    except asyncio.CancelledError:
+                        continue
+                if not job.cancelled():
+                    job.exception()
+                raise
+        else:
+            result = function(**args)
         if isawaitable(result):
             result = await result
         if isinstance(result, (str, ToolOutput)):
@@ -159,7 +205,9 @@ def tool(
         writes=writes,
         parallel_safe=parallel_safe,
         discoverable=discoverable,
-        _context=context,
+        confirm=confirm,
+        _slots=asyncio.Semaphore(thread_limit) if thread_limit else None,
+        context=context,
     )
 
 

@@ -90,6 +90,7 @@ class Checkpoint:
     dispatched: int = 0
     reused: int = 0
     repairs: int = 0
+    selected: frozenset[str] = frozenset()
     _spent: bool = field(default=False, init=False, compare=False)
 
     def _consume(self) -> None:
@@ -149,7 +150,7 @@ class Checkpoint:
             WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
             for item in data["writes"]
         )
-        for key in ("groups", "allowed", "seen"):
+        for key in ("groups", "allowed", "seen", "selected"):
             if data[key] is not None:
                 data[key] = frozenset(data[key])
         data["binding"] = tuple(data["binding"])
