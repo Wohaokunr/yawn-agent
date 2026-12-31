@@ -91,6 +91,8 @@ sequenceDiagram
 
 恢复校验不通过时不使用原答案继续推理。撤权只留下对账所需的最少信息。若投影前再次中断并要求 `redeliver`，宿主应重交原始结果，禁止再次执行业务操作。第一次提案在派发前暂停且尚未形成前缀或待办时，恢复会重新推理。已接管批次即使立即暂停也保留接收的答复。纠偏与外部结果同时到达时，待办中原先同意的本地写入需要重新确认，未进入上下文的纠偏回执为 `unconsumed`。
 
+保存回调或最后复核期间到达的纠正同样使旧的本地同意失效。若已有游标写入，宿主会收到新 ID 的替换保存。替换失败应先核实持久版本，禁止直接沿用旧同意。
+
 ## 成员的预留与接纳
 
 ```mermaid
@@ -120,17 +122,17 @@ sequenceDiagram
 
 | 阶段 | 主要实现 | 进入条件及状态变化 |
 | --- | --- | --- |
-| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L199)、[`_start`](../../src/yawn_agent/agent.py#L1554) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
-| `prepare` | [`_run`](../../src/yawn_agent/agent.py#L847)、[`_context`](../../src/yawn_agent/agent.py#L994) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
-| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L720) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
-| `preflight` | [`_tools_reply`](../../src/yawn_agent/agent.py#L930)、[`_prepare`](../../src/yawn_agent/agent.py#L1301) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
-| `authorization` | [`_execute`](../../src/yawn_agent/agent.py#L1393)、[`_reviewed_call`](../../src/yawn_agent/agent.py#L1340) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
-| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L596)、[`_snapshot`](../../src/yawn_agent/agent.py#L523) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
-| `execute`、`project` | [`_dispatch`](../../src/yawn_agent/agent.py#L1134)、[`_settle_write`](../../src/yawn_agent/agent.py#L1268) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
-| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L1078) | 按原始提案顺序回填已结算的输出前缀 |
+| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L199)、[`_start`](../../src/yawn_agent/agent.py#L1568) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
+| `prepare` | [`_run`](../../src/yawn_agent/agent.py#L858)、[`_context`](../../src/yawn_agent/agent.py#L1005) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
+| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L731) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
+| `preflight` | [`_tools_reply`](../../src/yawn_agent/agent.py#L941)、[`_prepare`](../../src/yawn_agent/agent.py#L1312) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
+| `authorization` | [`_execute`](../../src/yawn_agent/agent.py#L1404)、[`_reviewed_call`](../../src/yawn_agent/agent.py#L1351) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
+| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L611)、[`_snapshot`](../../src/yawn_agent/agent.py#L538) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
+| `execute`、`project` | [`_dispatch`](../../src/yawn_agent/agent.py#L1145)、[`_settle_write`](../../src/yawn_agent/agent.py#L1279) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
+| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L1089) | 按原始提案顺序回填已结算的输出前缀 |
 | `validate` | [`Structured.parse`](../../src/yawn_agent/tools.py#L394) | 验证最终输出。允许纠错时只追加最近一次诊断并关闭工具 |
 | `commit` | [`_commit`](../../src/yawn_agent/session.py#L244)、[`Decision.accept`](../../src/yawn_agent/session.py#L429) | 普通会话提交完整增量，团队保留候选记录等待接受，原生计划由宿主提交 |
-| 退出 | [`_finish` 清理段](../../src/yawn_agent/agent.py#L1682) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
+| 退出 | [`_finish` 清理段](../../src/yawn_agent/agent.py#L1696) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
 
 `phase` 描述结果生成时的阶段。恢复位置由检查点确定。多个阶段可重复进入。诊断应同时使用结果、会话检查点和业务记录。
 
