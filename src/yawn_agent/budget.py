@@ -66,8 +66,9 @@ class _Usage:
     def settle(self, reply: Reply | ModelError | None) -> None:
         self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
         tokens = reply.tokens if reply else None
-        if type(tokens) is int and tokens >= 0:
-            self.reported_tokens += tokens
+        known = reply.reported_tokens if reply and tokens is None else tokens
+        if type(known) is int and known >= 0:
+            self.reported_tokens += known
         self.tokens = accumulate(self.tokens, tokens)
         self.input_tokens = accumulate(
             self.input_tokens, reply.input_tokens if reply else None

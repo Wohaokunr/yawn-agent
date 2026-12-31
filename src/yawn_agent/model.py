@@ -87,6 +87,7 @@ class Reply:
     input_tokens: int | None = None
     output_tokens: int | None = None
     attempts: int | None = None
+    reported_tokens: int = field(default=0, kw_only=True)
 
 
 class Model(Protocol):
@@ -104,9 +105,11 @@ class ModelError(Exception):
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         attempts: int | None = None,
+        reported_tokens: int = 0,
     ) -> None:
         super().__init__(reason)
         self.attempts = attempts
+        self.reported_tokens = reported_tokens
         self.tokens = tokens
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens

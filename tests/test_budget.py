@@ -7,6 +7,7 @@ from yawn_agent import (
     AgentRun,
     Budget,
     ContextWindow,
+    ModelError,
     Reply,
     SharedBudget,
     ToolCall,
@@ -17,6 +18,26 @@ from yawn_agent import (
 
 
 class TaskBudgets(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_meter_never_funds_a_token_capped_retry(self):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply("ok", tokens=None, attempts=2, reported_tokens=3),
+            Reply("ok", tokens=5, attempts=1, reported_tokens=5),
+            ModelError("busy", attempts=2, reported_tokens=4),
+        ]
+        agent = Agent(model, budget=Budget(tokens=10))
+        first = await agent.session().run("partial")
+        self.assertEqual(
+            (first.reason, first.tokens, first.reported_tokens),
+            ("usage_missing", None, 3),
+        )
+        full = await agent.session().run("full")
+        self.assertEqual((full.tokens, full.reported_tokens), (5, 5))
+        run = agent.session().turn()
+        with self.assertRaises(ModelError):
+            await run.run("failed")
+        self.assertEqual((run.result.tokens, run.result.reported_tokens), (None, 4))
+
     async def test_failed_preparation_does_not_take_the_last_round(self):
         model = AsyncMock()
         model.complete.return_value = Reply("done", tokens=1, attempts=1)
