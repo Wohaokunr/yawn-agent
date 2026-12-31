@@ -204,3 +204,73 @@ class FunctionTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [m.text for m in session.messages if m.role == "tool"], list("0123456")
         )
+
+    async def test_ordered_failure_streak_is_independent_of_read_completion_order(self):
+        for width in (1, 2):
+            with self.subTest(width=width):
+                await self.check_streak(width)
+
+    async def check_streak(self, width):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(
+                tool_calls=tuple(ToolCall(f"{i}_{k}", "read", "{}") for k in range(2))
+            )
+            for i in range(2)
+        ] + [Reply("done")]
+
+        async def read():
+            await asyncio.sleep(0)
+            return ToolOutput("failed", status="failed")
+
+        session = Agent(
+            model,
+            [tool(read, parallel_safe=True)],
+            Budget(batch=ToolLimits(parallel=width)),
+        ).session()
+        result = await session.run("go")
+        self.assertEqual(
+            (result.rounds, result.dispatched), (3, 3 if width == 1 else 4)
+        )
+        rows = [m.text for m in session.messages if m.role == "tool"]
+        self.assertEqual(
+            [i for i, text in enumerate(rows) if "Same outcome" in text], [1]
+        )
+        self.assertFalse(model.complete.await_args.args[0].tools)
+
+    async def test_parallel_stop_classification_preserves_all_started_reads(self):
+        model = AsyncMock()
+        model.complete.return_value = Reply(
+            tool_calls=tuple(ToolCall(str(i), "read", f'{{"i":{i}}}') for i in range(2))
+        )
+
+        async def read(i: int):
+            if not i:
+                await asyncio.sleep(0)
+                return ToolOutput("partial", status="interrupted")
+            return "ok"
+
+        result = (
+            await Agent(model, [tool(read, parallel_safe=True)]).session().run("go")
+        )
+        self.assertEqual((result.reason, result.dispatched), ("interrupted", 2))
+
+    async def test_approval_reference_is_independent_of_storage(self):
+        from yawn_agent import Wait
+
+        def save():
+            return "saved"
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("s", "save", "{}"),)),
+            Reply("ok"),
+        ] * 2
+        agent = Agent(
+            model, [tool(save, confirm=lambda _: Wait("confirm", "save?", "file@v3"))]
+        )
+        for persist in (None, [].append):
+            session = agent.session(persist=persist)
+            (pending,) = (await session.run("go")).waiting
+            result = await session.resume({pending.id: True})
+            self.assertEqual(result.writes[0].reference, "file@v3")

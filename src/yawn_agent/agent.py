@@ -91,9 +91,7 @@ class AgentRun(Generic[T]):
     )
     _processed: list[Receipt] = field(default_factory=list, init=False, repr=False)
     _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
-    _last_issue: str = field(default="", init=False, repr=False)
     _repairs: int = field(default=0, init=False)
-    _repeats: int = field(default=0, init=False)
     _phase: str = field(default="", init=False)
     _since: float = field(default=0, init=False)
     _elapsed: dict[str, float] = field(default_factory=dict, init=False, repr=False)
@@ -836,6 +834,7 @@ class AgentRun(Generic[T]):
                         ):
                             raise _Revoked
         feedback = None
+        streak: list[str] = []
         while True:
             await self._authorize()
             self._step = self._usage.rounds - int(self._batch is not None)
@@ -857,18 +856,21 @@ class AgentRun(Generic[T]):
                     calls_left,
                     current=self.current,
                 )
-                if outcome := await self._tools_reply(self._batch.reply, step):
+                if outcome := await self._tools_reply(self._batch.reply, step, streak):
                     return outcome
                 continue
 
             self._stage("prepare")
+            if any(item.kind == "correct" for item in self._inputs):
+                streak.clear()
+                feedback = None
             injected = self._inject()
             await self._emit("context")
             stopped = self._tools_closed()
             final = (
                 stopped
                 or inference_only
-                or self._repeats >= 3
+                or len(streak) >= 3
                 or self._repairs > 0
                 or (not self.dry_run and self._step + 1 == self._budget.rounds)
             )
@@ -915,7 +917,7 @@ class AgentRun(Generic[T]):
             if self._redirect() or (self._inputs and not message.tool_calls):
                 continue
             if message.tool_calls:
-                if outcome := await self._tools_reply(message, step):
+                if outcome := await self._tools_reply(message, step, streak):
                     return outcome
                 continue
             text = message.content.strip()
@@ -948,6 +950,7 @@ class AgentRun(Generic[T]):
         self,
         message: Reply,
         step: AgentRound,
+        streak: list[str],
     ) -> AgentResult[T] | None:
         calls = message.tool_calls
         batch = self._batch
@@ -974,7 +977,7 @@ class AgentRun(Generic[T]):
         if batch is None:
             batch = self._batch = Batch(message, {})
         batch.items = items
-        terminal, successes = await self._execute(batch)
+        terminal, successes = await self._execute(batch, streak)
         if (
             terminal == "unknown"
             and self._writes
@@ -1193,7 +1196,6 @@ class AgentRun(Generic[T]):
             assert self.reads is not None
             self._usage.reused += 1
             await self._emit("reused", item.call, retain=True)
-            self._progress(item, "reused")
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
         await self._emit("tool", item.call, retain=True)
@@ -1249,7 +1251,7 @@ class AgentRun(Generic[T]):
                 result = await self.agent.execute(item)
         except OutputError:
             if write_key:
-                self._settle_write(item, write_key, "success")
+                self._settle_write(item, write_key, "success", review)
             await self._emit("tool_done", item.call, "projection_failed")
             raise
         except BaseException as exc:
@@ -1261,7 +1263,7 @@ class AgentRun(Generic[T]):
                 )
             )
             if write_key:
-                self._settle_write(item, write_key, "unknown")
+                self._settle_write(item, write_key, "unknown", review)
             await self._emit("tool_done", item.call, status)
             if status == "unknown" and isinstance(
                 exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)
@@ -1273,9 +1275,9 @@ class AgentRun(Generic[T]):
         if write_key and result.status in ("cancelled", "interrupted"):
             result = replace(result, status="unknown")
         if write_key and result.status in ("success", "unknown"):
-            self._settle_write(item, write_key, result.status)
+            self._settle_write(item, write_key, result.status, review)
         elif write_key and self.persist:
-            self._settle_write(item, write_key, "not_executed")
+            self._settle_write(item, write_key, "not_executed", review)
         if isinstance(self.agent, Agent) and self.agent.project:
             self._stage("project")
             await self._authorize()
@@ -1283,10 +1285,6 @@ class AgentRun(Generic[T]):
         await self._emit("tool_done", item.call, result.status)
         if key is not None and result.cacheable:
             self._reads[key] = (item.call.id, item.step.index + 1)
-        self._progress(
-            item,
-            "" if result.retryable or result.status == "success" else result.status,
-        )
         return result
 
     def _settle_write(
@@ -1326,17 +1324,6 @@ class AgentRun(Generic[T]):
                 if receipt.key == key and receipt.step < step:
                     return receipt.status == "success"
         return False
-
-    def _progress(self, item: Invocation, issue: str) -> None:
-        key = (
-            issue + call_key(item.call.name, item.arguments)
-            if issue and issue != "invalid"
-            else ""
-        )
-        self._repeats = (
-            (self._repeats + 1 if key == self._last_issue else 1) if key else 0
-        )
-        self._last_issue = key
 
     async def _prepare(
         self, reply: Reply, step: AgentRound, restored: Batch | None
@@ -1424,7 +1411,6 @@ class AgentRun(Generic[T]):
         if self._completed(key, step.index):
             self._usage.reused += 1
             await self._emit("reused", call, retain=True)
-            self._progress(item, "reused")
             return ToolOutput("Already completed in this run. No new write was made.")
         if request is not None and (approval is None or approval.answer is None):
             self._usage.check(self._budget, self.shared, more=True)
@@ -1451,7 +1437,6 @@ class AgentRun(Generic[T]):
         if approval and approval.answer is False:
             result = ToolOutput("Request declined.", status="denied")
             await self._emit("denied", call)
-            self._progress(item, "denied")
         elif approval and approval.wait.kind != "confirm":
             assert isinstance(approval.answer, str)
             result = ToolOutput(approval.answer)
@@ -1467,12 +1452,11 @@ class AgentRun(Generic[T]):
             ):
                 result = replace(result, content=self.agent.project(item, result))
             await self._emit("tool_done", call, approval.wait.kind)
-            self._progress(item, "")
         else:
             result = await self._invoke(item, key, request)
         return result
 
-    async def _execute(self, batch: Batch) -> tuple[str, set[str]]:
+    async def _execute(self, batch: Batch, streak: list[str]) -> tuple[str, set[str]]:
         if isinstance(self.agent, RunPlan) and self.agent.execute is None:
             return "invalid_calls", set()
         parallel = (
@@ -1495,7 +1479,7 @@ class AgentRun(Generic[T]):
             item, rejection = batch.items[len(outputs)]
             if (
                 self._redirect()
-                or (self._repeats >= 3 and not item.step.final)
+                or (len(streak) >= 3 and not item.step.final)
                 or (item.index and self._tools_closed())
             ):
                 break
@@ -1506,20 +1490,18 @@ class AgentRun(Generic[T]):
                     self._invoke(entry) for entry, _ in batch.items[start:end]
                 )
                 await self._authorize()
-                outputs.extend(output.content for output in results)
-                if any(output.stop for output in results):
-                    terminal = "stopped"
+                for result in results:
+                    reason = batch.settle(result, streak)
+                    terminal = terminal or reason
+                if terminal:
                     break
                 continue
             call = item.call
+            reused = self._usage.reused
             if rejection is not None:
                 await self._emit("denied", call_id=call.id, retain=True)
                 result = rejection
                 self._usage.calls = item.number
-                self._progress(
-                    item,
-                    rejection.status if rejection.status != "success" else "denied",
-                )
             else:
                 self._stage("authorization")
                 await self._emit("permission", call)
@@ -1560,19 +1542,13 @@ class AgentRun(Generic[T]):
                     and self._usage.dispatched > dispatched
                 ):
                     successes.add(call.name)
-            if self._repeats == 2 and isinstance(self.agent, Agent):
-                result = replace(
-                    result,
-                    content=result.content
-                    + "\nSame outcome twice. Change the arguments or finish.",
-                )
-            outputs.append(result.content)
-            if result.stop:
-                terminal = (
-                    result.status
-                    if result.status in {"unknown", "cancelled", "interrupted"}
-                    else "stopped"
-                )
+            terminal = batch.settle(
+                result,
+                streak,
+                native=isinstance(self.agent, RunPlan),
+                reused=self._usage.reused > reused,
+            )
+            if terminal:
                 break
         return terminal, successes
 
@@ -1751,7 +1727,6 @@ class AgentRun(Generic[T]):
                 }.get(item.kind)
                 item.receipt._settle("processed" if final == reason else "unconsumed")
             self._inputs.clear()
-            self._last_issue = ""
             self.session._running = None
             self._resume = None
             self._batch = None

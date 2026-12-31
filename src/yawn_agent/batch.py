@@ -13,6 +13,7 @@ from .tools import (
     ToolLimits,
     ToolOutput,
     accept_calls,
+    call_key,
     parse_batch,
 )
 
@@ -44,6 +45,41 @@ class Batch:
             return self.reply.tool_calls
         offset = self.items[0][0].number - 1
         return self.reply.tool_calls[calls - offset :]
+
+    def settle(
+        self,
+        result: ToolOutput,
+        streak: list[str],
+        *,
+        native: bool = False,
+        reused: bool = False,
+    ) -> str:
+        """Account in proposal order, independent of handler completion order."""
+        item, rejection = self.items[len(self.outputs)]
+        content = result.content
+        if result.retryable or (
+            result.status == "success" and not reused and not rejection
+        ):
+            streak.clear()
+        else:
+            reason = "reused" if reused else result.status
+            key = reason + call_key(item.call.name, item.arguments)
+            if result.status == "invalid":
+                key += item.call.arguments
+            if not streak or key != streak[-1]:
+                streak.clear()
+            if len(streak) < 3:
+                streak.append(key)
+            if len(streak) == 2 and not native:
+                content += "\nSame outcome twice. Change the arguments or finish."
+        self.outputs.append(content)
+        if not result.stop:
+            return ""
+        return (
+            result.status
+            if result.status in {"unknown", "cancelled", "interrupted"}
+            else "stopped"
+        )
 
     def parallel_end(self, tools: dict[str, Tool], width: int) -> int:
         start = end = len(self.outputs)
