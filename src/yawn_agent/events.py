@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from .concurrency import Interrupt
+from .engine import Totals
 from .model import Message
 
 if TYPE_CHECKING:
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
-class Event:
+class Event(Totals):
     kind: str
     step: int
     call_id: str = ""
@@ -28,8 +30,7 @@ class Event:
     run_id: str = ""
     parent_id: str = ""
     status: str = ""
-    tokens: int | None = None
-    calls: int = 0
+    _: KW_ONLY
     text: str = field(default="", repr=False)
     task_id: str = ""
     completed: int | None = None
@@ -37,10 +38,6 @@ class Event:
     cancellable: bool | None = None
     phase: str = ""
     timings: tuple[tuple[str, float], ...] = ()
-    attempts: int | None = None
-    proposals: int = 0
-    dispatched: int = 0
-    reused: int = 0
     member: str = ""
     target: str = ""
     team_id: str = ""
@@ -101,29 +98,25 @@ class Input:
 
 
 @dataclass(slots=True)
-class Inbox:
+class Inbox(Interrupt):
     """Run-local interventions. Only receipts survive confirmed processing."""
 
     queued: list[Input] = field(default_factory=list)
     processed: list[Receipt] = field(default_factory=list)
-    owner: asyncio.Task | None = None
-
-    def interrupt(self) -> None:
-        if self.owner and self.owner is not asyncio.current_task():
-            self.owner.cancel()
-            self.owner = None  # A second signal must leave cancellation cleanup intact.
 
     def put(
         self, run_id: str, kind: InputKind, text: str, *, interrupt: bool = False
     ) -> Receipt:
+        # A callback on the worker itself could only request cancellation.
+        # A later external signal must still interrupt, reusing the same receipt.
+        if interrupt and kind in {"cancel", "revoke"}:
+            self.interrupt()
         if kind in {"pause", "cancel", "revoke"}:
             for item in self.queued:
                 if item.kind == kind:
                     return item.receipt
         receipt = Receipt(run_id)
         self.queued.append(Input(kind, text, receipt))
-        if interrupt and kind in {"cancel", "revoke"}:
-            self.interrupt()
         return receipt
 
     def control(self) -> str:
@@ -161,7 +154,7 @@ class Inbox:
         del self.queued[:count]
 
     def finish(self, reason: str, checkpointed: bool) -> None:
-        self.owner = None
+        self.worker = None
         for item in self.queued:
             item.finish(reason, checkpointed)
         self.queued.clear()
@@ -208,7 +201,6 @@ class Trace:
         *,
         retain: bool = False,
         call_id: str = "",
-        tokens: int | None = None,
         completed: int | None = None,
         total: int | None = None,
         cancellable: bool | None = None,
@@ -221,18 +213,13 @@ class Trace:
             call.id if call else call_id,
             call.name if call else "",
             status=status,
-            tokens=tokens,
             completed=completed,
             total=total,
             cancellable=cancellable,
             run_id=self.run_id,
             phase=self.phase,
             timings=tuple(self.elapsed.items()) if kind == "end" else (),
-            attempts=self.usage.attempts,
-            proposals=self.usage.proposals,
-            dispatched=self.usage.dispatched,
-            reused=self.usage.reused,
-            calls=self.usage.calls,
+            **self.usage.totals(),
             task_id=self.task_id,
             parent_id=self.parent_id,
         )

@@ -3,7 +3,7 @@
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
-from yawn_agent import Agent, ModelError, Reply, Team, WorkerPool
+from yawn_agent import Agent, ModelError, Reply, SessionGroup, Team, WorkerPool
 
 
 class TeamOwnership(IsolatedAsyncioTestCase):
@@ -23,7 +23,7 @@ class TeamOwnership(IsolatedAsyncioTestCase):
                 team.join("A", seat)
             return 1, 1
 
-        team = Team({"A": seat}, pool=WorkerPool(limits))
+        team = SessionGroup({"A": seat}, pool=WorkerPool(limits))
         old = await team.collect({"A": "private"})
         self.assertEqual(old["A"].reason, "revoked")
         model.complete.assert_not_called()
@@ -41,9 +41,9 @@ class TeamOwnership(IsolatedAsyncioTestCase):
             self.assertEqual(manual.text, "independent")
             return Reply("done")
 
-        lead = Agent(AsyncMock(complete=answer), name="A", peers=[])
-        peer = Agent(other, name="B", peers=[])
-        thread = Team(members=[lead, peer], leader=lead).session()
+        lead = Agent(AsyncMock(complete=answer), name="A")
+        peer = Agent(other, name="B")
+        thread = Team(members=[lead, peer], leader=lead, peers={}).session()
         result = await thread.run("goal", on_event=events.append)
         self.assertTrue(result.committed)
         self.assertEqual({event.member for event in events}, {"A"})
@@ -58,7 +58,7 @@ class TeamOwnership(IsolatedAsyncioTestCase):
             team.leave("A")
             return True
 
-        team = Team(
+        team = SessionGroup(
             {
                 "A": agent.session(current=withdraw),
                 "B": agent.session(current=other),

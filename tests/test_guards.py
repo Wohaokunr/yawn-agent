@@ -5,11 +5,11 @@ from unittest.mock import AsyncMock
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     ArgumentError,
     Budget,
     Message,
     Reply,
+    SessionState,
     Tool,
     ToolCall,
     ToolLimits,
@@ -90,7 +90,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_preview_returns_intent_without_executing_or_committing(self):
         handler, permit, publish = AsyncMock(), AsyncMock(), AsyncMock()
         model = Script(Reply("proposed", (CALL,), tokens=3), Reply("text"))
-        session = AgentSession([Message("system", "context")])
+        session = SessionState([Message("system", "context")])
         agent = Agent(model, (definition(handler),), Budget(rounds=1))
         run = AgentRun(agent, session, dry_run=True, permit=permit, on_text=publish)
         result = await run.run("preview")
@@ -124,7 +124,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         ]:
             batch = (CALL, ToolCall("b", "write", invalid))
             model = Script(Reply(tool_calls=batch))
-            session = AgentSession()
+            session = SessionState()
             result = await AgentRun(Agent(model, (tool,)), session).run("save")
             self.assertEqual(result.reason, "invalid_calls")
             self.assertEqual(session.messages, [])
@@ -138,7 +138,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         model = Script(Reply(tool_calls=(CALL,)))
         agent = Agent(model, (definition(handler), definition(handler, "read")))
         result = await AgentRun(
-            agent, AgentSession(), allowed_tools=frozenset({"read"})
+            agent, SessionState(), allowed_tools=frozenset({"read"})
         ).run("query")
         self.assertEqual([s.name for s in model.requests[0].tools], ["read"])
         self.assertEqual(result.reason, "invalid_calls")
@@ -159,7 +159,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         model = Script(
             Reply(tool_calls=(CALL, ToolCall("b", CALL.name, CALL.arguments)))
         )
-        session = AgentSession([Message("system", "context")])
+        session = SessionState([Message("system", "context")])
         result = await AgentRun(
             Agent(model, (definition(handler),)), session, current=current
         ).run("go")
@@ -211,7 +211,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             Reply("saved", tokens=5),
         )
         agent = Agent(model, (definition(handler),), Budget(tokens=8, tool_calls=1))
-        session = AgentSession()
+        session = SessionState()
         result = await AgentRun(agent, session).run("save")
         self.assertEqual((result.text, result.rounds, result.tokens), ("saved", 2, 8))
         self.assertIs(model.requests[-1].messages[-2].continuation, private)
@@ -226,7 +226,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             (Reply("limit", tokens=6), "budget"),
             (Reply(tool_calls=(CALL,), tokens=2), "budget"),
         ]:
-            session = AgentSession()
+            session = SessionState()
             agent = Agent(Script(reply), budget=Budget(tokens=4, tool_calls=0))
             result = await AgentRun(agent, session).run("go")
             self.assertEqual(result.reason, reason)
@@ -245,7 +245,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
                 return await asyncio.Future[Reply]()
 
-        session = AgentSession()
+        session = SessionState()
         agent = Agent(Block(), budget=Budget(seconds=0.1))
         task = asyncio.create_task(AgentRun(agent, session).run("block"))
         await entered.wait()
@@ -289,7 +289,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.set()
 
-        session = AgentSession()
+        session = SessionState()
         agent = Agent(
             Script(Reply(tool_calls=calls)),
             (Tool(tool.spec, fail, parallel_safe=True),),
@@ -301,7 +301,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.messages, [])
 
     async def test_session_retains_only_successful_turns_when_requested(self):
-        session = AgentSession(retain_continuations=True)
+        session = SessionState(retain_continuations=True)
         token, final = object(), object()
         model = Script(
             Reply(tool_calls=(CALL,), continuation=token),

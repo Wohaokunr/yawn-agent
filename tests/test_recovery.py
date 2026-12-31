@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock, Mock
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     Budget,
     Checkpoint,
     ModelError,
     Reply,
+    SessionState,
     ToolCall,
     ToolOutput,
     Wait,
@@ -102,7 +102,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             Reply("again"),
         )
         agent = Agent(model, (tool(save, writes=True),), Budget(rounds=4, tool_calls=2))
-        session = AgentSession()
+        session = SessionState()
         first = AgentRun(agent, session)
         with self.assertRaises(ModelError):
             await first.run("save once")
@@ -140,7 +140,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
         model = Offline(write(), Reply("saved"))
         agent = Agent(model, (tool(save, writes=True),), project=project)
-        session = AgentSession()
+        session = SessionState()
         with self.assertRaisesRegex(ValueError, "projection"):
             await AgentRun(agent, session).run("save")
         self.assertIsNone(session.uncertain)
@@ -167,14 +167,14 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             agent = Agent(
                 Offline(write(), write("new"), Reply("ok")), (tool(save, writes=True),)
             )
-            session = AgentSession()
+            session = SessionState()
             result = await AgentRun(agent, session).run("save")
             self.assertEqual(result.reason, "unknown")
             operation = result.writes[0]
             state = session.checkpoint
             assert state
             snapshot = state.dumps(lambda _: True)
-            session = AgentSession(
+            session = SessionState(
                 checkpoint=Checkpoint.load(snapshot, lambda *_: True)
             )
             session.reconcile(operation.id, outcome="unknown")
@@ -198,7 +198,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
             model = Offline(write(), ModelError("offline"))
             agent = Agent(model, (tool(save, writes=True),))
-            session = AgentSession()
+            session = SessionState()
 
             def run(allowed=True, revision="v1", agent=agent, session=session):
                 return AgentRun(
@@ -220,7 +220,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await AgentRun(
                         agent,
-                        AgentSession(checkpoint=state),
+                        SessionState(checkpoint=state),
                         scope="owner",
                         permit=AsyncMock(return_value=True),
                         review=lambda _: None,
@@ -240,7 +240,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
     async def test_owner_change_requires_clear_and_old_run_stays_stale(self):
         model = Offline(Reply("confidential"), Reply("public"))
         agent = Agent(model)
-        session = AgentSession()
+        session = SessionState()
         await AgentRun(agent, session, scope="one").run("private")
         old = AgentRun(agent, session, scope="one")
         with self.assertRaises(ValueError):
@@ -283,7 +283,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             write(), Reply("uncommitted"), Reply("ok"), write(), Reply("verified")
         )
         agent = Agent(model, (tool(save, writes=True),))
-        session = AgentSession(Unavailable())
+        session = SessionState(Unavailable())
         with self.assertRaises(OSError):
             await AgentRun(agent, session).run("start")
         session.messages = []
@@ -304,7 +304,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 write(), ModelError("offline", tokens=reported), Reply("ok", tokens=1)
             )
             agent = Agent(model, (tool(save, writes=True),), Budget(tokens=6, rounds=3))
-            session = AgentSession()
+            session = SessionState()
             with self.assertRaises(ModelError):
                 await AgentRun(agent, session).run("save")
             answer = await AgentRun(agent, session).resume()
@@ -333,7 +333,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             Offline(write(), write("second"), Reply("verified")),
             (tool(save, writes=True),),
         )
-        session = AgentSession()
+        session = SessionState()
         waiting = asyncio.create_task(AgentRun(agent, session).run("save"))
         await started.wait()
         waiting.cancel()

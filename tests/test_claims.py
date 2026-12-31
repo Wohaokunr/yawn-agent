@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock, Mock
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     Budget,
     Reply,
+    SessionState,
     SharedBudget,
     ToolCall,
     Wait,
@@ -133,7 +133,7 @@ class Claims(IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(ValueError):
                 await AgentRun(
-                    changed, AgentSession(checkpoint=state), review=review
+                    changed, SessionState(checkpoint=state), review=review
                 ).resume({pending.id: "done"})
         self.assertFalse(state._spent)
         self.assertFalse(effects)

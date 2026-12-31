@@ -7,11 +7,11 @@ from test_typed import Evidence
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     Budget,
     Checkpoint,
     Message,
     Reply,
+    SessionState,
     SharedBudget,
     Structured,
     ToolCall,
@@ -124,7 +124,7 @@ class SessionRecovery(IsolatedAsyncioTestCase):
         seed = Message("assistant", "old", continuation=marker)
         for cap in (None, 100):
             for retain in (False, True):
-                session = AgentSession(
+                session = SessionState(
                     [seed], history_chars=cap, retain_continuations=retain
                 )
                 await AgentRun(agent, session).run("next")

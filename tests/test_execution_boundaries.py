@@ -10,8 +10,8 @@ from yawn_agent import (
     Budget,
     Checkpoint,
     Reply,
+    SessionGroup,
     SharedBudget,
-    Team,
     ToolCall,
     ToolLimits,
     ToolOutput,
@@ -103,7 +103,7 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
         else:
             queued = AsyncMock()
             queued.complete.return_value = Reply("unexpected")
-            team = Team(
+            team = SessionGroup(
                 {"a": session, "b": Agent(queued).session()},
                 pool=WorkerPool(lambda: (1, 1)),
             )
@@ -134,7 +134,7 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
                 session = agent.session(shared=SharedBudget(Budget()))
                 await session.run("first")
                 if revoked:
-                    Team({"a": session}).leave("a")
+                    SessionGroup({"a": session}).leave("a")
                 else:
                     self.assertEqual(session.recovery, "reconcile")
                 try:

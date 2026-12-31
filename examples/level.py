@@ -66,29 +66,31 @@ async def design_level(
         name="美术",
         instructions="查资源库，只回复可否复用。",
         tools=[find_asset],
-        peers=[],
         output=Structured(Asset, validate=lambda a: a.available == verified),
     )
     dev = Agent(
         name="程序",
         instructions="用工具报价，复用前向美术核实资源。",
         tools=[estimate],
-        peers=[art.name],
     )
     player = Agent(
         name="试玩",
         instructions="实测供电，原样交付取舍结论。",
         tools=[check_power],
-        peers=[],
     )
     lead = Agent(
         name="策划",
         instructions="优先定制，兼顾工期和玩家取舍。超期可改用现有资源。"
         "没有可行方案则暂缓，choice 写明阻碍。",
-        peers=[dev.name, player.name],
         output=Plan,
     )
-    team = Team(model=model, members=[lead, dev, player, art], leader=lead, pool=pool)
+    team = Team(
+        model=model,
+        peers={lead.name: [dev.name, player.name], dev.name: [art.name]},
+        members=[lead, dev, player, art],
+        leader=lead,
+        pool=pool,
+    )
     return await team.run(
         f"设计潮闸关卡，开发上限为 {limit} 人天。", check=check, on_event=on_event
     )

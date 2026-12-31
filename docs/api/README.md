@@ -1,8 +1,8 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc8
+[项目文档](../README.md) / YawnAgent 0.7.0rc9
 
-本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 54 个顶层导出。按职责划分为九个领域。适配器和第三方客户端的接口由各自的包定义。
+本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 56 个顶层导出。按职责划分为九个领域。适配器和第三方客户端的接口由各自的包定义。
 
 ## 签名约定
 
@@ -16,13 +16,13 @@
 
 | 分类 | 公开类型、协议与函数 |
 | --- | --- |
-| [定义与会话](core.md) | [`Agent`](core.md#agent)、[`AgentSession`](core.md#agentsession-1)、[`AgentRun`](core.md#agentrun-1) |
+| [定义与会话](core.md) | [`Agent`](core.md#agent)、[`AgentSession`](core.md#agentsession-1)、[`AgentRun`](core.md#agentrun-1)、[`SessionState`](core.md#sessionstate) |
 | [模型协议与结构化输出](model.md) | [`Model`](model.md#model)、[`ModelRequest`](model.md#modelrequest)、[`Message`](model.md#message)、[`Media`](model.md#media)、[`ToolSpec`](model.md#toolspec)、[`ToolCall`](model.md#toolcall)、[`Reply`](model.md#reply)、[`ModelError`](model.md#modelerror)、[`Structured`](model.md#structured)、[`ArgumentError`](model.md#argumenterror) |
 | [运行条件、预算及事件](runtime.md) | [`Budget`](runtime.md#budget)、[`ToolLimits`](runtime.md#toollimits)、[`SharedBudget`](runtime.md#sharedbudget)、[`AgentRound`](runtime.md#agentround)、[`AgentResult`](runtime.md#agentresult)、[`Event`](runtime.md#event)、[`Receipt`](runtime.md#receipt) |
 | [工具执行](tools.md) | [`tool`](tools.md#tool-函数)、[`Tool`](tools.md#tool)、[`Invocation`](tools.md#invocation)、[`CallCheck`](tools.md#callcheck)、[`ToolContext`](tools.md#toolcontext)、[`ToolOutput`](tools.md#tooloutput)、[`ReadCache`](tools.md#readcache)、[`call_key`](tools.md#call_key)、[`WriteLedger`](tools.md#writeledger)、[`WriteInProgress`](tools.md#writeinprogress) |
 | [上下文与存储](context.md) | [`ContextWindow`](context.md#contextwindow)、[`ContextOverflow`](context.md#contextoverflow)、[`Results`](context.md#results)、[`anchored_window`](context.md#anchored_window)、[`Window`](context.md#window)、[`clip_message`](context.md#clip_message)、[`compact_tools`](context.md#compact_tools) |
 | [审批恢复](recovery.md) | [`Wait`](recovery.md#wait)、[`Pending`](recovery.md#pending)、[`WriteReceipt`](recovery.md#writereceipt)、[`Checkpoint`](recovery.md#checkpoint) |
-| [团队与调度](team.md) | [`Team`](team.md#team)、[`TeamSession`](team.md#teamsession-1)、[`WorkerPool`](team.md#workerpool)、[`ready_tasks`](team.md#ready_tasks)、[`run_team`](team.md#run_team)、[`cancel_and_join`](team.md#cancel_and_join)、[`run_blocking`](team.md#run_blocking) |
+| [团队与调度](team.md) | [`SessionGroup`](team.md#sessiongroup)、[`Team`](team.md#team)、[`TeamSession`](team.md#teamsession-1)、[`WorkerPool`](team.md#workerpool)、[`ready_tasks`](team.md#ready_tasks)、[`run_team`](team.md#run_team)、[`cancel_and_join`](team.md#cancel_and_join)、[`run_blocking`](team.md#run_blocking) |
 | [离散模拟](simulation.md) | [`Simulation`](simulation.md#simulation) |
 | [宿主接入](host.md) | [`RunPlan`](host.md#runplan)、[`unique_json_fields`](host.md#unique_json_fields)、[`parse_arguments`](host.md#parse_arguments)、[`decode_arguments`](host.md#decode_arguments)、[`normalize_arguments`](host.md#normalize_arguments) |
 
@@ -31,13 +31,14 @@
 | 对象 | 方法及独立属性条目 |
 | --- | --- |
 | `Agent` | [`run`](core.md#agentrun)、[`session`](core.md#agentsession) |
-| `AgentSession` | [`recovery`](core.md#agentsessionrecovery)、[`turn`](core.md#agentsessionturn)、[`run`](core.md#agentsessionrun)、[`resume`](core.md#agentsessionresume)、[`snapshot`](core.md#agentsessionsnapshot)、[`reconcile`](core.md#agentsessionreconcile)、[`discard`](core.md#agentsessiondiscard)、[`clear`](core.md#agentsessionclear) |
+| `AgentSession` | [`recovery`](core.md#agentsessionrecovery)、[`turn`](core.md#agentsessionturn)、[`run`](core.md#agentsessionrun)、[`resume`](core.md#agentsessionresume)、[`snapshot`](core.md#agentsessionsnapshot) |
+| `SessionState` | [`reconcile`](core.md#sessionstatereconcile)、[`discard`](core.md#sessionstatediscard)、[`clear`](core.md#sessionstateclear) |
 | `AgentRun` | [`run`](core.md#agentrunrun)、[`resume`](core.md#agentrunresume)、[`discover`](core.md#agentrundiscover)、[`activate`](core.md#agentrunactivate)、[`child`](core.md#agentrunchild)、[`stream`](core.md#agentrunstream)、[`steer`](core.md#agentrunsteer)、[`mark_delivered`](core.md#agentrunmark_delivered) |
 | `Model` | [`complete`](model.md#modelcomplete) |
 | `ToolSpec` | [`parameters`](model.md#toolspecparameters) |
 | `Structured` | [`parse`](model.md#structuredparse) |
-| `Budget` | [`tightened`](runtime.md#budgettightened)、[`remaining`](runtime.md#budgetremaining) |
-| `SharedBudget` | [`snapshot`](runtime.md#sharedbudgetsnapshot)、[`restore`](runtime.md#sharedbudgetrestore)、[`active`](runtime.md#sharedbudgetactive)、[`check`](runtime.md#sharedbudgetcheck)、[`claim`](runtime.md#sharedbudgetclaim)、[`offer`](runtime.md#sharedbudgetoffer)、[`begin`](runtime.md#sharedbudgetbegin)、[`settle`](runtime.md#sharedbudgetsettle) |
+| `Budget` | [`load`](runtime.md#budgetload)、[`tightened`](runtime.md#budgettightened)、[`remaining`](runtime.md#budgetremaining) |
+| `SharedBudget` | [`admission`](runtime.md#sharedbudgetadmission)、[`snapshot`](runtime.md#sharedbudgetsnapshot)、[`restore`](runtime.md#sharedbudgetrestore)、[`active`](runtime.md#sharedbudgetactive)、[`check`](runtime.md#sharedbudgetcheck)、[`claim`](runtime.md#sharedbudgetclaim)、[`offer`](runtime.md#sharedbudgetoffer)、[`begin`](runtime.md#sharedbudgetbegin)、[`settle`](runtime.md#sharedbudgetsettle) |
 | `AgentResult` | [`require`](runtime.md#agentresultrequire)、[`cost`](runtime.md#agentresultcost) |
 | `Receipt` | [`wait`](runtime.md#receiptwait) |
 | `Tool` | [`normalize`](tools.md#toolnormalize)、[`accepts`](tools.md#toolaccepts)、[`restrict`](tools.md#toolrestrict) |
@@ -46,10 +47,11 @@
 | `ContextWindow` | [`fit`](context.md#contextwindowfit) |
 | `Results` | [`current`](context.md#resultscurrent)、[`save`](context.md#resultssave)、[`project`](context.md#resultsproject)、[`query`](context.md#resultsquery)、[`clear`](context.md#resultsclear) |
 | `Pending` | [`respond`](recovery.md#pendingrespond) |
-| `Checkpoint` | [`resolved`](recovery.md#checkpointresolved)、[`dumps`](recovery.md#checkpointdumps)、[`load`](recovery.md#checkpointload) |
+| `Checkpoint` | [`dumps`](recovery.md#checkpointdumps)、[`load`](recovery.md#checkpointload) |
 | `Simulation` | [`observe`](simulation.md#simulationobserve)、[`run`](simulation.md#simulationrun)、[`pause`](simulation.md#simulationpause)、[`stop`](simulation.md#simulationstop)、[`snapshot`](simulation.md#simulationsnapshot)、[`replay`](simulation.md#simulationreplay) |
-| `TeamSession` | [`run`](team.md#teamsessionrun) |
-| `Team` | [`run`](team.md#teamrun)、[`session`](team.md#teamsession)、[`join`](team.md#teamjoin)、[`leave`](team.md#teamleave)、[`tell`](team.md#teamtell)、[`collect`](team.md#teamcollect)、[`snapshot`](team.md#teamsnapshot) |
-| `WorkerPool` | [`slot`](team.md#workerpoolslot) |
+| `WorkerPool` | [`slot`](team.md#workerpoolslot)、[`map`](team.md#workerpoolmap) |
+| `SessionGroup` | [`join`](team.md#sessiongroupjoin)、[`leave`](team.md#sessiongroupleave)、[`tell`](team.md#sessiongrouptell)、[`collect`](team.md#sessiongroupcollect)、[`snapshot`](team.md#sessiongroupsnapshot) |
+| `Team` | [`run`](team.md#teamrun)、[`session`](team.md#teamsession) |
+| `TeamSession` | [`run`](team.md#teamsessionrun)、[`recovery`](team.md#teamsessionrecovery) |
 
 数据记录的属性与运行期派生字段在各自的类型条目内列明。

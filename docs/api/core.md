@@ -1,12 +1,12 @@
 # 核心 API · 定义、会话与运行
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
 
 本页定义标准会话的创建、调用、恢复与结果访问契约。所有公开名称均从 `yawn_agent` 导入。`T` 为定义的默认输出类型，`U` 为单次运行指定的输出类型。
 
 ## Agent
 
-[源码](../../src/yawn_agent/definition.py#L30)
+[源码](../../src/yawn_agent/definition.py#L34)
 
 ```text
 Agent(
@@ -19,18 +19,17 @@ Agent(
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None,
     project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None,
     output: Structured[T] | type[T] | None = None,
-    *, name: str = '', description: str = '', peers: Sequence[str] | None = None,
+    *, name: str = '', description: str = '',
 )
 ```
 
-可复用的执行定义。构造时固定工具序列、生成默认工具目录和指令前缀。重名工具抛出 `ValueError`。不同身份可共享无私有会话状态的定义。
+可复用的执行定义。构造时固定工具序列、生成默认工具目录和指令前缀。重名工具抛出 `ValueError`。不同身份可共享同一份定义。联系范围和各成员可用工具由 [Team](team.md#team) 在协作时授予。模型、工具及回调若持有可变状态，由提供方隔离。
 
 | 参数及同名属性 | 语义 |
 | --- | --- |
 | `model` | 实现异步 [Model](model.md#model) 协议。缺省继承团队模型。单独运行或创建会话时必须已配置。由应用管理连接生命周期 |
 | `name` | 成员在团队内唯一的名称，不能有首尾空白。独立运行时可省略 |
 | `description` | 可公开给获准联系本成员的队友的能力说明。不会自动复制 `instructions` |
-| `peers` | 可主动联系的成员名序列。省略时允许同队其他成员，空序列禁止主动委派。授权有方向，不能指定自己。详见[团队](team.md#team) |
 | `tools` | 有序工具集合。未指定分组的工具默认启用，仍受会话和运行允许名单限制 |
 | `budget` | 新任务默认上限，参见[预算](runtime.md#budget) |
 | `instructions` | 非空时构造固定系统消息，置于模型请求前缀 |
@@ -46,7 +45,7 @@ Agent(
 async Agent.run(message: Message | str) -> AgentResult[T]
 ```
 
-在新会话执行一次独立任务，不继承之前的历史。使用带写入或确认的工具时需保留 `chat = agent.session()` 并调用 `await chat.run(message)`，以便处理取消后的检查点。一次性入口遇到写工具会在执行前抛出 `ValueError`。
+在临时状态上执行一次独立任务，不继承之前的历史。使用带写入或确认的工具时需保留 `chat = agent.session()` 并调用 `await chat.run(message)`，以便处理取消后的检查点。一次性入口遇到写工具会在执行前抛出 `ValueError`。
 
 ### Agent.session
 
@@ -82,36 +81,20 @@ Agent.session(
 | `persist` | 同步保存 `Checkpoint`。成功提交返回 `None`，失败抛出异常 |
 | `on_event` | 同步观察生命周期元数据。异常可能被抑制，禁止依赖它提交业务事务 |
 | `history_chars` | 已提交会话的字符留存上限。要求正整数，省略时不限 |
-| `checkpoint` | 待接管任务，必须匹配权限、作用域、工具和任务配置 |
+| `checkpoint` | 待接管任务。绑定时检查作用域与共享账户，恢复还要匹配授权、工具和任务配置。失权后仅供对账的记录不能恢复 |
 | `snapshot` | 已提交会话的可信记录。与检查点 ID、共享账户、归属或守卫不匹配时抛出 `ValueError` |
 
 ## AgentSession
 
-[源码](../../src/yawn_agent/session.py#L34)
+[源码](../../src/yawn_agent/definition.py#L221)
 
-```text
-AgentSession(
-    messages: list[Message] = [],
-    *,
-    retain_continuations: bool = False,
-    checkpoint: Checkpoint | None = None,
-    history_chars: int | None = None,
-)
-```
+通过 [`agent.session(...)`](#agentsession) 创建，绑定一个定义、一份不可扩大的授权和一个 `scope`。每个用户、可见范围或独立工作流各持有自己的会话。一个会话同一时刻只允许一次执行或预留。需要改变身份时新建会话。
 
-保存单一对话的正式历史。通常由 `Agent.session()` 创建。直接构造只提供独立状态容器，需显式交给 `AgentRun(agent, session)`。未绑定的会话调用 `turn` 会抛出 `ValueError`。
-
-| 属性 | 读写规则 |
-| --- | --- |
-| `messages` | 已提交的 `Message` 列表。仅在空闲且没有待办时人工调整，保持工具提案与结果配对 |
-| `retain_continuations` | 默认提交时移除供应商私有续接状态。仅适合可信、隔离的内存会话显式保留 |
-| `checkpoint` | 当前待办或 `None`。运行接管时会消费原对象 |
-| `history_chars` | 会话留存上限，按完整轮次淘汰 |
-| `uncertain` | 只读 `WriteReceipt \| None`，指向需要核实的最后一次未知写入 |
+会话直接继承 [SessionState](#sessionstate) 的 `messages`、`retain_continuations`、`checkpoint`、`history_chars`、`epoch`、`busy`、`uncertain`、`recovery` 以及 `reconcile`、`discard`、`clear`，只维护一份执行状态。快照与恢复待办需要分别保存。
 
 ### AgentSession.recovery
 
-只读属性，类型为 `Literal["busy", "none", "resume", "redeliver", "reconcile", "discard"]`。按当前会话事实计算，读取不执行回调、不领取任务、不授予权限，不能据此断言可以安全重试。
+只读属性，类型为 `Literal["busy", "none", "resume", "redeliver", "reconcile", "discard", "clear"]`。按当前会话事实计算，读取不执行回调、不领取任务、不授予权限，不能据此断言可以安全重试。
 
 | 值 | 含义及后续操作 |
 | --- | --- |
@@ -120,7 +103,8 @@ AgentSession(
 | `resume` | 有可尝试接管的状态。核实授权和余额，仅提交未答项。没有新答复时可以调用 `await session.resume()` |
 | `redeliver` | 必须用原 `Pending.id` 重交已完成的外部结果，禁止重新执行操作 |
 | `reconcile` | 按 `uncertain.id` 向目标核实，调用 `reconcile` 后重新读取本属性 |
-| `discard` | 撤权后的凭据只供存档与放弃，不得继续推理 |
+| `discard` | 仅供对账的凭据已核实，或此引用已被另一所有者消费。保存所需业务证据后 `discard()`，重读状态 |
+| `clear` | 旧身份已失效且没有待办。先处理宿主侧的授权和存档。保留相同绑定时可 `clear()` 重置代次，改变身份时新建会话 |
 
 ### AgentSession.turn
 
@@ -165,12 +149,38 @@ async AgentSession.resume(
 AgentSession.snapshot() -> dict[str, Any]
 ```
 
-导出独立的可序列化会话记录。运行中、团队草稿待决或已撤权时抛出 `RuntimeError`。未绑定或 `scope` 为空时抛出 `ValueError`。检查点正文和共享账本需要另行保存。
+导出独立的可序列化会话记录。运行中、团队草稿待决、已撤权或仍引用已消费的检查点时抛出 `RuntimeError`。`scope` 为空时抛出 `ValueError`。检查点正文和共享账本需要另行保存。
 
-### AgentSession.reconcile
+## SessionState
+
+[源码](../../src/yawn_agent/session.py#L30)
 
 ```text
-AgentSession.reconcile(
+SessionState(
+    messages: list[Message] = [],
+    *,
+    retain_continuations: bool = False,
+    checkpoint: Checkpoint | None = None,
+    history_chars: int | None = None,
+)
+```
+
+宿主需要手工构造 `AgentRun(agent, state, ...)` 并跨执行保留状态时使用。普通会话直接用 `agent.session()`。此类型没有绑定模型或授权回调，也不提供 `turn` 和 `snapshot`。低层调用者自行传入每次运行的守卫。原生 [RunPlan](host.md#runplan) 由宿主管理上下文，通常省略状态参数。
+
+| 属性 | 读写规则 |
+| --- | --- |
+| `messages` | 已提交的消息。仅在空闲且没有待办时人工调整，保持工具提案与结果配对 |
+| `retain_continuations` | 提交时默认移除供应商的私有续接内容。只在可信、隔离的内存会话中显式保留，禁止跨身份传递 |
+| `checkpoint` | 当前待办或 `None`。接管时消费原对象，禁止自行替换以绕过审批 |
+| `history_chars` | 正整数或 `None`，按完整轮次淘汰已提交历史 |
+| `scope`、`epoch` | 原始状态首次非预览领取时固定作用域。绑定会话使用创建时的作用域。`epoch` 仅标识内存代次，`None` 表示已失效。不得自行赋值 |
+| `busy`、`recovery` | 是否在运行或已预留，以及[下一步动作](#agentsessionrecovery)。读取不占用执行权 |
+| `uncertain` | 只读 `WriteReceipt \| None`，指向需要核实的最后一次未知写入 |
+
+### SessionState.reconcile
+
+```text
+SessionState.reconcile(
     operation_id: str,
     *,
     outcome: Literal['success', 'not_executed', 'unknown'],
@@ -179,67 +189,21 @@ AgentSession.reconcile(
 
 根据目标端证据核实当前未知写入。`operation_id` 必须为 `session.uncertain.id`。`success` 和 `not_executed` 生成核实后的新检查点，`unknown` 保持阻塞。活跃运行、缺少相应凭据或 ID 不匹配时抛出 `ValueError`。不直接调用目标端，不自动保存新检查点。
 
-### AgentSession.discard
+### SessionState.discard
 
 ```text
-AgentSession.discard() -> None
+SessionState.discard() -> None
 ```
 
 消费并移除待办，保留既有历史。存在活跃运行、未决团队草稿或未核实写入时抛出 `RuntimeError`。不会作废已导出的存储副本。
 
-### AgentSession.clear
+### SessionState.clear
 
 ```text
-AgentSession.clear() -> None
+SessionState.clear() -> None
 ```
 
 清空历史，使先前创建的运行失效并尝试中断当前执行。已有未知写入时抛出 `RuntimeError`。若清空发生在写入执行期间，运行结束后仍可能产生仅供对账的检查点。此方法为同步调用，调用方仍须等待在途任务退出。
-
-### 会话与调度器的协作契约
-
-`binding` 为创建时的授权绑定。`epoch` 是当前身份标记，撤销后不可用。以下操作供调度器使用。应用发送通知、收集和接纳结果时优先通过 Team，保持同批资格复核和事务顺序。
-
-```text
-AgentSession.validate(run: AgentRun) -> object | None
-```
-
-校验运行的静态授权，返回身份标记。
-
-```text
-AgentSession.owns(run: AgentRun) -> bool
-```
-
-判断是否为当前独占运行。
-
-```text
-AgentSession.available_to(run: AgentRun) -> bool
-```
-
-检查是否允许该运行发起子任务。
-
-```text
-AgentSession.reserved(kind: type[D]) -> D | None
-```
-
-按类型取得当前预留，缺失或类型不匹配时返回 None。
-
-```text
-AgentSession.check_notice(text: str) -> None
-```
-
-检查当前收件状态和输入限制，不写入历史。
-
-```text
-AgentSession.tell(message: Message) -> Receipt | None
-```
-
-在整组通过检查后投递。运行中的收件人返回回执，空闲者直接提交。
-
-```text
-AgentSession.accept(key: U, result: AgentResult[T], notify: Callable[[U, AgentResult[T]], bool | None] | None = None) -> AgentResult[T]
-```
-
-在有效预留内接纳候选。同步回调拒绝或抛错时回滚候选增量。
 
 ## AgentRun
 
@@ -248,7 +212,7 @@ AgentSession.accept(key: U, result: AgentResult[T], notify: Callable[[U, AgentRe
 ```text
 AgentRun(
     agent: Agent[T] | RunPlan,
-    session: AgentSession = AgentSession(),
+    session: SessionState = SessionState(),
     permit: Callable[[ToolCall], Awaitable[bool]] | None = None,
     allowed_tools: frozenset[str] | None = None,
     current: Callable[[], Awaitable[bool]] | None = None,
@@ -277,7 +241,7 @@ AgentRun(
 | `regenerate` | 非最终轮收到正常文本后调用。返回真值时重新请求，继续消耗原预算 |
 | `reads` | 运行内的重复读策略，参见 [ReadCache](tools.md#readcache) |
 | `dry_run` | 发起真实推理并进行静态预检，跳过工具派发、动态工具许可、审批、回填和正式历史提交 |
-| `task_id: str`、`run_id: str` | 任务和本次执行标识。恢复沿用原任务 ID，每次执行产生新运行 ID |
+| `task_id: str`、`run_id: str` | 构造时创建 `run_id`。`task_id` 在领取前为空字符串，成功领取新任务时创建，恢复沿用原值 |
 | `result: AgentResult[T] \| None` | 运行结束后可用。已取得执行权的异常路径也可能保留失败现场 |
 | `events: list[Event]` | 有界的部分事件记录。完整订阅用 `on_event` 或 `stream` |
 | `calls: int`、`settled_tools: frozenset[str]` | 只读累计调用位置、原生计划中成功派发并完成回填的工具名称 |
@@ -355,7 +319,7 @@ AgentRun.stream(
 ) -> AsyncContextManager[AsyncIterator[Event]]
 ```
 
-用 `async with` 打开流，异步迭代 [Event](runtime.md#event)。指定 `answers` 或 `inference_only` 时走恢复路径，不允许同时提供新消息。提前离开上下文会取消并等待生产任务。完整消费后从 `run.result` 读取最终结果。流中正文和进度在出队时核实可见性。若同时配置 `on_text`，队列满引起的等待结束后也要重新授权。已交付的片段无法收回。
+用 `async with` 打开流，异步迭代 [Event](runtime.md#event)。指定 `answers` 或 `inference_only` 时走恢复路径，不允许同时提供新消息。提前离开上下文会请求中断、排空阻塞的事件队列并等待生产任务清理。完整消费后从 `run.result` 读取最终结果。流中正文和进度在出队时核实可见性。若同时配置 `on_text`，队列满引起的等待结束后也要重新授权。已交付的片段无法收回。
 
 ### AgentRun.steer
 
@@ -375,8 +339,8 @@ AgentRun.steer(
 async AgentRun.mark_delivered(result: AgentResult) -> None
 ```
 
-外部渠道确认最终回答已送达后，将该运行中已处理的输入回执标为送达。检查运行已结束、结果对象身份、`stop`、当前授权和会话代次。不匹配时抛出 `ValueError`。不调用外部渠道。
+外部渠道确认最终回答已送达后，将该运行中已处理的输入回执标为送达。检查运行已结束、结果对象身份、`stop`、原会话绑定、当前授权和会话代次。不匹配时抛出 `ValueError`。不调用外部渠道。
 
 ## 验证依据
 
-[会话快照](../../tests/test_session_snapshot.py) · [运行与绑定](../../tests/test_runs.py) · [权限与提交](../../tests/test_guards.py) · [工具选择](../../tests/test_selection.py)
+[生命周期边界](../../tests/test_lifecycle_boundaries.py) · [会话快照](../../tests/test_session_snapshot.py) · [运行与绑定](../../tests/test_runs.py) · [权限与提交](../../tests/test_guards.py) · [工具选择](../../tests/test_selection.py)

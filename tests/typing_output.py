@@ -8,9 +8,12 @@ from yawn_agent import (
     Agent,
     AgentRun,
     Model,
+    SessionGroup,
+    SessionState,
     Structured,
     Team,
     Tool,
+    WorkerPool,
     WriteReceipt,
     tool,
 )
@@ -48,7 +51,7 @@ if TYPE_CHECKING:
         tool(thread_limit="two")  # pyright: ignore[reportArgumentType]
         Structured(Answer, validate=lambda _: 1)  # pyright: ignore[reportArgumentType]
         assert_type((await direct.run("test", output=Note)).require(), Note)
-        group = Team({"a": direct, "b": other})
+        group = SessionGroup({"a": direct, "b": other})
         votes = await group.collect({"a": "one", "b": "two"}, output=Answer)
         assert_type(votes["b"].require(), Answer)
         output = Structured(Answer)
@@ -59,8 +62,22 @@ if TYPE_CHECKING:
         chat = Agent(model).session()
         assert_type((await chat.run("test", output=output)).require(), Answer)
         assert_type((await chat.turn(output=output).run("test")).value, Answer | None)
-        decisions = await Team({"a": chat}).collect({"a": "vote"}, output=output)
+        decisions = await SessionGroup({"a": chat}).collect(
+            {"a": "vote"}, output=output
+        )
         assert_type(decisions["a"].require(), Answer)
+
+        leader = Agent(model, output=Answer, name="editor")
+        team = Team([leader, Agent(model, output=Note, name="reviewer")], leader=leader)
+        assert_type((await team.run("check")).require(), Answer)
+        assert_type((await team.session().run("check")).require(), Answer)
+        assert_type(AgentRun(agent, SessionState()).session, SessionState)
+
+        async def lookup(text: str) -> int:
+            return len(text)
+
+        pool = WorkerPool(lambda: (1, 1))
+        assert_type(await pool.map(lookup, {"one": "test"}), dict[str, int])
 
         assert_type(session.uncertain, WriteReceipt | None)
         if receipt := session.uncertain:

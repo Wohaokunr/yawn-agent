@@ -5,21 +5,83 @@ from unittest.mock import AsyncMock, patch
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     Budget,
     ContextWindow,
     Message,
     ModelError,
     Reply,
+    SessionGroup,
+    SessionState,
     SharedBudget,
-    Team,
     ToolCall,
     ToolOutput,
     Wait,
+    WorkerPool,
+    ready_tasks,
+    run_team,
     tool,
 )
 from yawn_agent.context import _chars
-from yawn_agent.team import WorkerPool, ready_tasks, run_team
+
+
+class PoolMap(unittest.IsolatedAsyncioTestCase):
+    async def test_bounded_ordered_without_sessions(self):
+        pool = WorkerPool(lambda: (2, 1), max_waiting=0)
+        ready = asyncio.Event()
+        done = []
+        high = 0
+        baseline = len(asyncio.all_tasks())
+
+        async def work(value):
+            nonlocal high
+            high = max(high, len(asyncio.all_tasks()) - baseline)
+            if value == 0:
+                await ready.wait()
+            else:
+                ready.set()
+            done.append(value)
+            return value * 2
+
+        inputs = {str(i): i for i in range(40)}
+        results = await pool.map(work, inputs)
+        self.assertNotEqual(done[0], 0)
+        self.assertEqual(list(results), list(inputs))
+        self.assertEqual(list(results.values()), list(range(0, 80, 2)))
+        self.assertLessEqual(high, 2)
+        self.assertFalse(pool._active or pool._waiting)
+        self.assertEqual(await pool.map(work, {}), {})
+
+    async def test_first_failure_stops_queue_and_joins_cleanup(self):
+        pool = WorkerPool(lambda: (2, 1))
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def work(value):
+            if value == 1:
+                await started.wait()
+                raise LookupError("failed")
+            self.assertEqual(value, 2)
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                stopped.set()
+
+        with self.assertRaisesRegex(LookupError, "failed"):
+            await pool.map(work, dict(enumerate([1, 2, 3])))
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(pool._active or pool._waiting)
+
+    async def test_map_shares_per_key_limit_with_manual_slots(self):
+        pool = WorkerPool(lambda: (2, 1), max_waiting=0)
+        agent = Agent(ReadModel())
+        async with pool.slot("busy"):
+            with self.assertRaises(asyncio.QueueFull):
+                await pool.map(agent.run, {"busy": "wait"})
+            result = await pool.map(agent.run, {"free": "hello"})
+            self.assertEqual(result["free"].text, "hello")
+        self.assertFalse(pool._active or pool._waiting)
 
 
 class ReadModel:
@@ -80,7 +142,7 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
             calls.append("read")
             return "data"
 
-        session = AgentSession()
+        session = SessionState()
         agent = Agent(ReadModel(), (read,))
         shared = SharedBudget(Budget())
         allowed = frozenset({"read"})
@@ -302,7 +364,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 return Reply("ok")
 
         agent = Agent(Reader())
-        team = Team({i: agent.session(scope=i) for i in "AB"})
+        team = SessionGroup({i: agent.session(scope=i) for i in "AB"})
 
         async def decide():
             supplied = versions.copy()
@@ -321,7 +383,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
         first = await decide()
         self.assertEqual((first["A"].reason, first["B"].reason), ("rejected", "stop"))
         self.assertEqual(set(accepted), {"B"})
-        team = Team({i: agent.session(scope=i, snapshot=accepted.get(i)) for i in "AB"})
+        team = SessionGroup(
+            {i: agent.session(scope=i, snapshot=accepted.get(i)) for i in "AB"}
+        )
         team.join("C", agent.session(scope="C"))
         self.assertEqual(set(await decide()), {"A", "C"})
         self.assertCountEqual(
@@ -361,9 +425,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 Reply("done"),
             ]
             session = Agent(model, [tool(save, writes=True)]).session(review=review)
-            result = (await Team({"a": session}).collect({"a": "go"}, timeout=0.03))[
-                "a"
-            ]
+            result = (
+                await SessionGroup({"a": session}).collect({"a": "go"}, timeout=0.03)
+            )["a"]
             self.assertEqual((result.reason, result.tokens), ("timeout", 2))
             self.assertFalse(effects or result.dispatched or session.checkpoint)
 
@@ -379,7 +443,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
         session = Agent(model, [tool(save, writes=True)]).session(
             review=lambda _: Wait("confirm", "ok?", "v1")
         )
-        result = (await Team({"a": session}).collect({"a": "go"}, timeout=2))["a"]
+        result = (await SessionGroup({"a": session}).collect({"a": "go"}, timeout=2))[
+            "a"
+        ]
         (pending,) = result.waiting
         answer = await session.resume({pending.id: True})
         self.assertEqual((answer.text, answer.dispatched), ("done", 1))
@@ -405,7 +471,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 current=current,
                 on_event=lambda e: ended.set() if e.kind == "end" else None,
             )
-            team = Team({"a": session})
+            team = SessionGroup({"a": session})
             replies = await team.collect(
                 {"a": "decision"},
                 timeout=0.1,
@@ -445,7 +511,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             session = Agent(model).session(
                 scope="a", current=current, on_event=event, shared=account
             )
-            team = Team({"a": session})
+            team = SessionGroup({"a": session})
             result = (
                 await team.collect({"a": "decide"}, timeout=0.1, on_result=callback)
             )["a"]
@@ -472,7 +538,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejected_suffix_does_not_recount_unlimited_history(self):
         session = Agent(ReadModel(), window=ContextWindow(24)).session(scope="a")
-        team = Team({"a": session})
+        team = SessionGroup({"a": session})
         session.messages.extend(
             [Message("user", "old"), Message("assistant", "ok")] * 100
         )
@@ -490,7 +556,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
     async def test_commit_abort_and_rejection_restore_evicted_history(self):
         async def check(limit):
             session = Agent(ReadModel()).session(scope="a", history_chars=limit)
-            team = Team({"a": session})
+            team = SessionGroup({"a": session})
             await session.run("old")
             before = team.snapshot()
 
@@ -530,7 +596,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             current=current,
             on_event=lambda e: ended.set() if e.kind == "end" else None,
         )
-        team = Team({"a": session})
+        team = SessionGroup({"a": session})
         task = asyncio.create_task(team.collect({"a": "private"}))
         await asyncio.wait_for(entered.wait(), 1)
         with self.assertRaises(RuntimeError):
@@ -549,7 +615,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
     async def test_departure_releases_waiter_without_waiting_for_the_pool(self):
         pool = WorkerPool(lambda: (1, 1), max_waiting=1)
         agent = Agent(ReadModel())
-        team = Team({k: agent.session() for k in "AB"}, pool=pool)
+        team = SessionGroup({k: agent.session() for k in "AB"}, pool=pool)
         async with pool.slot("other"):
             task = asyncio.create_task(team.collect({"A": "private"}))
             for _ in range(10):
@@ -573,7 +639,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
 
         agent = Agent(ReadModel(), [tool(read, writes=True)])
         session = agent.session(scope="a")
-        team = Team({"a": session})
+        team = SessionGroup({"a": session})
 
         def reject(key, result):
             self.assertEqual(result.writes[-1].status, "success")
@@ -608,7 +674,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
 
             agent = Agent(ReadModel(), [tool(read, writes=True)])
             session = agent.session(scope="a", current=current, on_event=observe)
-            team = Team({"a": session})
+            team = SessionGroup({"a": session})
             await team.tell("private notice")
 
             def settle(key, result):
@@ -654,8 +720,8 @@ class Members(unittest.IsolatedAsyncioTestCase):
             for k in "ABC"
         }
         with self.assertRaises(ValueError):
-            Team({"a": sessions["A"], "b": sessions["A"]})
-        team = Team(sessions)
+            SessionGroup({"a": sessions["A"], "b": sessions["A"]})
+        team = SessionGroup(sessions)
         with self.assertRaises(TypeError):
             await team.tell("private", to="AB")
         await team.tell("public")
@@ -693,7 +759,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         model.complete.side_effect = wait
         pool = WorkerPool(lambda: (1, 1))
         sessions = {k: Agent(model).session() for k in "ABC"}
-        team = Team(sessions, pool=pool)
+        team = SessionGroup(sessions, pool=pool)
         task = asyncio.create_task(team.collect({"A": "a", "B": "b"}))
         await ready.wait()
         team.leave("B")
@@ -723,8 +789,8 @@ class Members(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock()
         model.complete.side_effect = complete
         sessions = {k: Agent(model).session(scope=k) for k in "AB"}
-        team = Team(sessions, pool=WorkerPool(lambda: (1, 1)))
-        other = Team(sessions)
+        team = SessionGroup(sessions, pool=WorkerPool(lambda: (1, 1)))
+        other = SessionGroup(sessions)
         task = asyncio.create_task(team.collect({"A": "slow", "B": "first"}))
         await entered.wait()
         with self.assertRaises(RuntimeError):
@@ -742,7 +808,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         agent = Agent(ReadModel())
-        team = Team({"A": agent.session(), "B": agent.session(history_chars=8)})
+        team = SessionGroup({"A": agent.session(), "B": agent.session(history_chars=8)})
         await team.tell("one note")
         await team.tell("new note")
         with self.assertRaises(ValueError):
@@ -768,7 +834,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock()
         model.complete.return_value = Reply(tool_calls=(ToolCall("w", "save", "{}"),))
         session = Agent(model, [save]).session(current=current, on_event=observe)
-        result = (await Team({"A": session}).collect({"A": "go"}))["A"]
+        result = (await SessionGroup({"A": session}).collect({"A": "go"}))["A"]
         self.assertEqual((result.reason, result.writes), ("revoked", ()))
         assert session.checkpoint
         self.assertEqual(session.checkpoint.writes[0].status, "success")
@@ -788,7 +854,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock()
         model.complete.return_value = Reply("private")
         session = Agent(model).session(history_chars=8, current=current, on_event=event)
-        team = Team({"a": session})
+        team = SessionGroup({"a": session})
         for _ in range(10):
             await team.tell("one note")
         self.assertLessEqual(sum(len(m.text) for m in session.messages), 8)
@@ -819,7 +885,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             return True
 
         agent = Agent(Listener())
-        team = Team({k: agent.session(scope=k) for k in ["idle", "seat"]})
+        team = SessionGroup({k: agent.session(scope=k) for k in ["idle", "seat"]})
         task = asyncio.create_task(team.collect({"seat": "ask"}, on_result=commit))
         await entered.wait()
         with self.assertRaises(RuntimeError):
@@ -846,7 +912,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         model.complete.side_effect = wait
-        team = Team({k: Agent(model).session() for k in ["idle", "active"]})
+        team = SessionGroup({k: Agent(model).session() for k in ["idle", "active"]})
         task = asyncio.create_task(team.collect({"active": "ask"}))
         await entered.wait()
         receipts = await team.tell("queued", to=["active"])
@@ -874,7 +940,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 return Reply(text)
 
         agent = Agent(Peer())
-        team = Team({k: agent.session(scope=str(k)) for k in range(40)}, pool=pool)
+        team = SessionGroup(
+            {k: agent.session(scope=str(k)) for k in range(40)}, pool=pool
+        )
         baseline = len(asyncio.all_tasks())
         task = asyncio.create_task(team.collect({i: str(i) for i in team}))
         await ready.wait()
@@ -905,7 +973,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
             return True
 
         agent = Agent(ReadModel())
-        team = Team({"first": agent.session(), "last": agent.session(current=current)})
+        team = SessionGroup(
+            {"first": agent.session(), "last": agent.session(current=current)}
+        )
         results = await team.collect(
             {"first": "private", "last": "normal"},
             on_result=lambda k, r: committed.append((k, r.text)),
@@ -920,7 +990,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
 
         pool = WorkerPool(lambda: (1, 1))
         model = AsyncMock()
-        team = Team({k: Agent(model).session(current=current) for k in "AB"}, pool=pool)
+        team = SessionGroup(
+            {k: Agent(model).session(current=current) for k in "AB"}, pool=pool
+        )
         results = await asyncio.wait_for(
             team.collect({"A": "a", "B": "b"}, timeout=0.1), 1
         )
@@ -931,7 +1003,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
     async def test_one_restored_account_per_identity_and_tightened_limits(self):
         account = SharedBudget(Budget(rounds=2))
         agent = Agent(ReadModel())
-        team = Team({k: agent.session(scope=k, shared=account) for k in "AB"})
+        team = SessionGroup({k: agent.session(scope=k, shared=account) for k in "AB"})
         await team.tell("private", to=["A"])
         await team.collect({"B": "one"})
         usage, saved = account.snapshot(), team.snapshot()
@@ -940,14 +1012,14 @@ class Members(unittest.IsolatedAsyncioTestCase):
             return SharedBudget.restore(usage, limit=Budget(rounds=10))
 
         with self.assertRaises(ValueError):
-            Team(
+            SessionGroup(
                 {
                     k: agent.session(scope=k, snapshot=s, shared=restore())
                     for k, s in saved.items()
                 }
             )
         restored = restore()
-        fresh = Team(
+        fresh = SessionGroup(
             {
                 k: agent.session(scope=k, snapshot=s, shared=restored)
                 for k, s in saved.items()
@@ -975,7 +1047,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             return True
 
         agent = Agent(ReadModel())
-        team = Team(
+        team = SessionGroup(
             {
                 "slow": agent.session(current=current, on_event=observe),
                 "left": agent.session(),
@@ -1012,7 +1084,9 @@ class Members(unittest.IsolatedAsyncioTestCase):
             return True
 
         agent = Agent(ReadModel())
-        team = Team({"slow": agent.session(current=current), "ok": agent.session()})
+        team = SessionGroup(
+            {"slow": agent.session(current=current), "ok": agent.session()}
+        )
         results = await asyncio.wait_for(
             team.collect(
                 {"slow": "private", "ok": "public"},

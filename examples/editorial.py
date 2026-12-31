@@ -16,18 +16,18 @@ async def edit_notice(model: Model, *, on_event=None):
         checked = True
         return hours
 
-    source = Agent(
-        name="资料员", tools=[lookup], instructions="只报告排班事实。", peers=[]
-    )
-    writer = Agent(
-        name="作者", instructions="撰稿并根据退稿意见修订。", peers=[source.name]
-    )
+    source = Agent(name="资料员", tools=[lookup], instructions="只报告排班事实。")
+    writer = Agent(name="作者", instructions="撰稿并根据退稿意见修订。")
     editor = Agent(
         name="编辑",
         instructions="审稿，时间缺失就退修。交付完整通知。",
-        peers=[writer.name],
     )
-    team = Team(model=model, leader=editor, members=[editor, writer, source])
+    team = Team(
+        model=model,
+        peers={editor.name: [writer.name], writer.name: [source.name]},
+        leader=editor,
+        members=[editor, writer, source],
+    )
     return await team.run(
         "写一条周末开馆通知。",
         on_event=on_event,

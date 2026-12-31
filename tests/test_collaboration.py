@@ -186,9 +186,14 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
         other = AsyncMock()
         other.complete.return_value = Reply("west")
         lead = Agent(name="dispatch", instructions="private dispatch")
-        east = Agent(private, name="甲", description="east desk", peers=[])
-        west = Agent(other, name="乙", peers=[])
-        team = Team(model=Router(), members=[west, lead, east], leader=lead)
+        east = Agent(private, name="甲", description="east desk")
+        west = Agent(other, name="乙")
+        team = Team(
+            model=Router(),
+            members=[west, lead, east],
+            leader=lead,
+            peers={lead.name: [west.name, east.name]},
+        )
         one, two = await asyncio.gather(team.run("甲"), team.run("乙"))
         self.assertEqual((one.text, two.text), ("east", "west"))
         self.assertEqual(
@@ -205,7 +210,12 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
         await team.run("甲")
         self.assertEqual(len(private.complete.call_args.args[0].messages), 1)
         renamed = replace(east, name="East desk")
-        updated = Team(model=Router(), members=[lead, renamed, west], leader=lead)
+        updated = Team(
+            model=Router(),
+            members=[lead, renamed, west],
+            leader=lead,
+            peers={lead.name: [renamed.name, west.name]},
+        )
         self.assertEqual((await updated.run(renamed.name)).text, "east")
         self.assertEqual((await updated.run("甲")).reason, "invalid_calls")
         self.assertEqual((await east.run("alone")).text, "east")
@@ -221,10 +231,12 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
             return "private"
 
         model = AsyncMock()
-        lead = Agent(name="L", peers=["B"])
-        peer = Agent(name="B", peers=[], description="public", instructions="private")
-        owner = Agent(name="C", peers=[], tools=[privileged])
-        team = Team(model=model, leader=lead, members=[lead, peer, owner])
+        lead = Agent(name="L")
+        peer = Agent(name="B", description="public", instructions="private")
+        owner = Agent(name="C", tools=[privileged])
+        team = Team(
+            model=model, leader=lead, members=[lead, peer, owner], peers={"L": ["B"]}
+        )
         for attempt in (
             ask(C="please"),
             ask(B="one", C="two"),
@@ -300,10 +312,11 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
             late = Late()
             model = AsyncMock()
             model.complete.return_value = ask(B="job")
-            a, b = Agent(model, name="A"), Agent(late, name="B", peers=[])
+            a, b = Agent(model, name="A"), Agent(late, name="B")
             session = Team(
                 members=[a, b],
                 leader=a,
+                peers={"A": ["B"]},
                 pool=pool,
                 budget=Budget(seconds=0.12 if timeout else 5),
             ).session()
@@ -376,8 +389,8 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
             propose("save"),
             Reply("verified"),
         ]
-        lead, peer = Agent(name="A"), Agent(name="B", tools=[save], peers=[])
-        team = Team(model=model, members=[lead, peer], leader=lead)
+        lead, peer = Agent(name="A"), Agent(name="B", tools=[save])
+        team = Team(model=model, members=[lead, peer], leader=lead, peers={"A": ["B"]})
         with self.assertRaises(ValueError):
             await team.run("go")
         session = team.session()
@@ -387,6 +400,7 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(effects)
         self.assertEqual(session["B"].recovery, "resume")
+        self.assertEqual(session.recovery, {"B": "resume"})
         with self.assertRaises(RuntimeError):
             await session.run("go")
         state = session["B"].checkpoint
@@ -429,16 +443,85 @@ class Collaboration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(drained.is_set())
         self.assertFalse(session.shared._active or pool._active or pool._waiting)
 
-    def test_malformed_rosters(self):
-        a = Agent(name="A")
-        for members in (
-            [a, a],
-            [a, Agent()],
-            [a, Agent(name="B", peers=["C"])],
-            [Agent(name="A")],
+    async def test_one_definition_two_simultaneous_grants_and_histories(self):
+        @tool
+        def east():
+            return "east record"
+
+        @tool
+        def west():
+            return "west record"
+
+        class Router:
+            async def complete(self, request):
+                tools = {t.name: t for t in request.tools}
+                last = request.messages[-1]
+                await asyncio.sleep(0)
+                if "ask_team" not in tools:
+                    return Reply(last.text)
+                allowed = tools.pop("ask_team").parameters["properties"]["tasks"]
+                (target,) = allowed["items"]["properties"]["to"]["enum"]
+                (self_name,) = tools
+                if last.role == "user":
+                    return propose(last.text)
+                if last.text.endswith(" record"):
+                    return ask(**{target: last.text})
+                return Reply(json.loads(last.text)[target] + "/" + self_name)
+
+        leader = Agent(Router(), name="L", tools=[east, west])
+        members = [leader, Agent(name="A"), Agent(name="B")]
+
+        def bind(target, name):
+            edges, rights = {"L": [target]}, {"L": [name]}
+            team = Team(
+                members,
+                leader=leader,
+                model=leader.model,
+                peers=edges,
+                allowed_tools=rights,
+            )
+            edges["L"].clear()
+            rights["L"].clear()
+            return team.session()
+
+        left, right = bind("A", "east"), bind("B", "west")
+        first, second = await asyncio.gather(left.run("east"), right.run("west"))
+        self.assertEqual(
+            (first.text, second.text), ("east record/east", "west record/west")
+        )
+        self.assertNotEqual(left.shared.id, right.shared.id)
+        self.assertFalse(left["B"].messages or right["A"].messages)
+        self.assertEqual([m.text for m in left["A"].messages], ["east record"] * 2)
+        self.assertEqual([m.text for m in right["B"].messages], ["west record"] * 2)
+        self.assertEqual(
+            [t.name for t in leader.session().turn().discover()], ["east", "west"]
+        )
+        self.assertEqual((await left.run("west")).reason, "invalid_calls")
+        self.assertEqual((await right.run("east")).reason, "invalid_calls")
+        self.assertFalse(left.recovery or right.recovery)
+
+    def test_explicit_grants_reject_unknown_sources_and_targets(self):
+        owner = Agent(AsyncMock(), name="owner")
+        for options in (
+            {"peers": {"unknown": []}},
+            {"allowed_tools": {"owner": ["missing"]}},
+            {"peers": {"owner": ["owner"]}},
         ):
             with self.assertRaises(ValueError):
-                Team(model=AsyncMock(), members=members, leader=a)
+                Team([owner], leader=owner, **options)
+        with self.assertRaises(TypeError):
+            Team([owner], leader=owner, peers={"owner": "other"})
+
+    def test_malformed_rosters(self):
+        a = Agent(name="A")
+        for members, peers in (
+            ([a, a], None),
+            ([a, Agent()], None),
+            ([a, Agent(name="B")], {"B": ["C"]}),
+            ([Agent(name="A")], None),
+        ):
+            with self.assertRaises(ValueError):
+                Team(model=AsyncMock(), members=members, leader=a, peers=peers)
         with self.assertRaises(ValueError):
             Team(members=[a], leader=a)
         with self.assertRaises(ValueError):
@@ -456,8 +539,10 @@ class DelegationBoundaries(unittest.IsolatedAsyncioTestCase):
             model = AsyncMock()
             model.complete.side_effect = [ask(B="private"), Reply("wrong recipient")]
             leader = Agent(name="A")
-            peer = Agent(name="B", peers=[])
-            thread = Team(model=model, leader=leader, members=[leader, peer]).session()
+            peer = Agent(name="B")
+            thread = Team(
+                model=model, leader=leader, members=[leader, peer], peers={"A": ["B"]}
+            ).session()
 
             def observe(event, kind=kind, member=member, thread=thread):
                 if event.kind == kind and event.member == member:
@@ -486,8 +571,10 @@ class DelegationBoundaries(unittest.IsolatedAsyncioTestCase):
             Reply("fabricated"),
         ]
         leader = Agent(name="A")
-        peer = Agent(name="B", peers=[], tools=[lookup])
-        thread = Team(model=model, leader=leader, members=[leader, peer]).session()
+        peer = Agent(name="B", tools=[lookup])
+        thread = Team(
+            model=model, leader=leader, members=[leader, peer], peers={"A": ["B"]}
+        ).session()
         self.assertEqual((await thread["B"].run("manual")).text, "manual")
         self.assertEqual((await thread.run("go")).text, "delivered")
         accepted = thread["B"].messages.copy()

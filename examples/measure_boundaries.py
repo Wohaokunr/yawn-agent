@@ -151,7 +151,7 @@ async def sample(root: Path) -> dict:
     stats["summary"] = metrics(times)
 
     agent = ya.Agent(model)
-    team = ya.Team({str(i): agent.session(scope=str(i)) for i in range(16)})
+    team = ya.SessionGroup({str(i): agent.session(scope=str(i)) for i in range(16)})
     for _ in range(25):
         await team.collect({k: "vote" for k in team})
     for only in (None, ["0"]):
@@ -169,7 +169,9 @@ async def sample(root: Path) -> dict:
     pool = ya.WorkerPool(lambda: (4, 1))
 
     def make_team():
-        return ya.Team({i: agent.session(scope=str(i)) for i in range(1024)}, pool=pool)
+        return ya.SessionGroup(
+            {i: agent.session(scope=str(i)) for i in range(1024)}, pool=pool
+        )
 
     group = make_team()
     start = clock()

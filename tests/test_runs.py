@@ -7,11 +7,11 @@ import weakref
 from yawn_agent import (
     Agent,
     AgentRun,
-    AgentSession,
     Budget,
     Message,
     ModelRequest,
     Reply,
+    SessionState,
     Team,
     Tool,
     ToolCall,
@@ -54,7 +54,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 return Reply(request.messages[-1].text)
 
         agent = Agent(Echo())
-        runs = [AgentRun(agent, AgentSession()) for _ in range(5)]
+        runs = [AgentRun(agent, SessionState()) for _ in range(5)]
         answers = await asyncio.gather(
             *(run.run(Message("user", str(i))) for i, run in enumerate(runs))
         )
@@ -70,7 +70,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 event.set()
                 return await asyncio.Future[Reply]()
 
-        session = AgentSession()
+        session = SessionState()
         task = asyncio.create_task(AgentRun(Agent(Model()), session).run(PROMPT))
         await event.wait()
         task.cancel()
@@ -110,18 +110,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         tool = Tool(ToolSpec("test", "test", {}), execute)
         agent = Agent(Model(), (tool,))
         reply = Reply(tool_calls=(CALL, CALL))
-        outcome = await AgentRun(agent, AgentSession()).run(PROMPT)
+        outcome = await AgentRun(agent, SessionState()).run(PROMPT)
         self.assertEqual(outcome.reason, "invalid_calls")
         reply = Reply(tool_calls=(CALL,))
         self.assertEqual(
-            (await AgentRun(agent, AgentSession(), deny).run(PROMPT)).reason, "stopped"
+            (await AgentRun(agent, SessionState(), deny).run(PROMPT)).reason, "stopped"
         )
         low = Agent(Model(), (tool,), Budget(tokens=2))
         self.assertEqual(
-            (await AgentRun(low, AgentSession()).run(PROMPT)).reason, "usage_missing"
+            (await AgentRun(low, SessionState()).run(PROMPT)).reason, "usage_missing"
         )
         reply = Reply(tool_calls=(CALL,), tokens=3)
         self.assertEqual(
-            (await AgentRun(low, AgentSession()).run(PROMPT)).reason, "budget"
+            (await AgentRun(low, SessionState()).run(PROMPT)).reason, "budget"
         )
         self.assertFalse(calls)

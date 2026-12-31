@@ -2,10 +2,12 @@
 
 [项目文档](../README.md) · [变更日志](../../CHANGELOG.md)
 
-[从 rc5 迁移到自主协作](team-migration.md)介绍当前源码中的新接口。当前规范见[系统架构](../architecture/overview.md)和 [API 参考](../api/README.md)。以下记录按对应候选版本归档。历史代码位置对应报告撰写时的源码，跨仓库证据链接需要原关联项目或本地构建目录。
+从 rc7 或 rc8 升级，先看[本地候选迁移](0.7.0rc9/migration.md)。[早期团队接口](team-migration.md)对应 rc5 至 rc7。当前规范见[系统架构](../architecture/overview.md)和 [API 参考](../api/README.md)。以下记录按对应候选版本归档。历史代码位置对应报告撰写时的源码，跨仓库证据链接需要原关联项目或本地构建目录。
 
 | 版本 | 架构记录 | API 与迁移 | 团队协作 | 验收 |
 | --- | --- | --- | --- | --- |
+| 0.7.0rc9 | [状态边界](../architecture/overview.md) | [接口迁移](0.7.0rc9/migration.md) | [调度与协作](../api/team.md) | [跨对象回归](../../tests/test_lifecycle_boundaries.py) |
+| 0.7.0rc8 | [离散模拟](../api/simulation.md) | [小镇实验](../guide/town.md) | — | — |
 | 0.7.0rc7 | [执行与状态](../architecture/overview.md) | [接口迁移](0.7.0rc7/migration.md) | [领取与封存](../architecture/lifecycle.md) | [恢复授权](../../tests/test_replay_grant.py) |
 | 0.7.0rc6 | [模块与状态所有权](../architecture/overview.md) | [格式 3 与迁移](0.7.0rc6/migration.md) | [成员预留与接纳](../architecture/lifecycle.md#成员的预留与接纳) | [边界回归](../../tests/test_execution_boundaries.py) |
 | 0.7.0rc5 | [再中断与故障注入](0.7.0rc5/interruptions.md) | [迁移说明](0.7.0rc5/migration.md) | [席位、历史及决定](../api/team.md) | [工程验收报告](0.7.0rc5/review.md) |

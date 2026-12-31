@@ -8,49 +8,69 @@ from typing import TYPE_CHECKING, Any
 
 from .engine import StopRun
 from .model import ToolSpec
-from .tools import Tool, ToolOutput, call_key
+from .tools import Tool
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     from .definition import Agent
     from .model import Model
     from .tools import ToolContext
 
 
-def resolve(members: Sequence[Agent], model: Model | None) -> dict[str, Agent]:
-    roster: dict[str, Agent] = {}
-    names = [a.name for a in members]
-    for agent in members:
-        name = agent.name
-        if (
-            not isinstance(name, str)
-            or not name
-            or name.strip() != name
-            or name in roster
-        ):
-            raise ValueError("Use unique nonempty member names")
+def _grant(
+    policy: Mapping[str, Collection[str]] | None, name: str, options: Collection[str]
+) -> tuple[str, ...]:
+    if policy is None:
+        return tuple(options)
+    choices = policy.get(name, ())
+    if isinstance(choices, (str, bytes)):
+        raise TypeError("Pass a collection of names")
+    if any(item not in options for item in choices):
+        raise ValueError(f"Unknown or unavailable grant for {name}")
+    return tuple(dict.fromkeys(choices))
+
+
+def resolve(
+    members: Sequence[Agent],
+    model: Model | None,
+    peers: Mapping[str, Collection[str]] | None,
+    allowed_tools: Mapping[str, Collection[str]] | None,
+) -> dict[str, tuple[Agent, ToolSpec | None]]:
+    """Freeze both grants once per team. Missing rows in explicit grants are empty."""
+    roster = {a.name: a for a in members}
+    if len(roster) != len(members) or any(
+        not isinstance(n, str) or not n or n.strip() != n for n in roster
+    ):
+        raise ValueError("Use unique nonempty member names")
+    for policy in (peers, allowed_tools):
+        if policy is not None and not roster.keys() >= policy.keys():
+            raise ValueError("Unknown member in team grant")
+
+    resolved = {}
+    for name, agent in roster.items():
         selected = model if agent.model is None else agent.model
         if selected is None:
             raise ValueError(f"No model for {name}")
-        peers = agent.peers
-        if peers is None:
-            peers = tuple(n for n in names if n != name)
-        if any(n == name or n not in names for n in peers):
-            raise ValueError(f"Invalid peer for {name}")
-        if any(t.spec.name == "ask_team" for t in agent.tools):
+        tools = {t.spec.name: t for t in agent.tools}
+        if "ask_team" in tools:
             raise ValueError("ask_team is reserved for collaboration")
-        roster[name] = replace(agent, model=selected, peers=peers)
+        if allowed_tools is not None:
+            allowed = _grant(allowed_tools, name, tools.keys())
+            agent = replace(
+                agent,
+                model=selected,
+                tools=[t for n, t in tools.items() if n in allowed],
+            )
+        elif agent.model is None:
+            agent = replace(agent, model=selected)
 
-    return roster
+        targets = _grant(peers, name, [n for n in roster if n != name])
+        resolved[name] = (agent, _spec(targets, roster) if targets else None)
+    return resolved
 
 
-def delegation(
-    agent: Agent,
-    roster: dict[str, Agent],
-    send: Callable[[str, dict[str, str], ToolContext], Awaitable[str]],
-) -> Tool:
-    peers = list(agent.peers or ())
+def _spec(peers: tuple[str, ...], roster: dict[str, Agent]) -> ToolSpec:
     public = {n: roster[n].description for n in peers if roster[n].description}
     description = (
         "Delegate questions, work or revisions to teammates. Submit independent "
@@ -59,7 +79,7 @@ def delegation(
     )
     if public:
         description += " " + json.dumps(public, ensure_ascii=False)
-    spec = ToolSpec(
+    return ToolSpec(
         "ask_team",
         description,
         {
@@ -85,8 +105,13 @@ def delegation(
         },
     )
 
-    name = agent.name
 
+def delegation(
+    name: str,
+    spec: ToolSpec,
+    available: Callable[[str], bool],
+    send: Callable[[str, dict[str, str], ToolContext], Awaitable[str]],
+) -> Tool:
     async def ask(values: dict[str, Any]) -> str:
         tasks = values["tasks"]
         prompts = {item["to"]: item["task"] for item in tasks}
@@ -94,29 +119,4 @@ def delegation(
             raise StopRun("invalid_calls")
         return await send(name, prompts, values["context"])
 
-    return Tool(spec, ask, context="context")
-
-
-def verified(
-    tool: Tool, member: str, failures: Callable[[str], set[str] | None]
-) -> Tool:
-    """An unrelated success cannot clear a failed normalized operation."""
-
-    async def execute(args: dict[str, object]) -> str | ToolOutput:
-        pending = failures(member)
-        if pending is None:
-            return await tool.execute(args)
-        values = (
-            {k: v for k, v in args.items() if k != tool.context}
-            if tool.context
-            else args
-        )
-        key = call_key(tool.spec.name, values)
-        result = await tool.execute(args)
-        if isinstance(result, ToolOutput) and result.status != "success":
-            pending.add(key)
-        else:
-            pending.discard(key)
-        return result
-
-    return replace(tool, execute=execute)
+    return Tool(spec, ask, context="context", _available=available, discoverable=False)

@@ -26,10 +26,10 @@ def batch(*ids):
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_seeded_index_does_not_restore_private_continuations(self):
-        from yawn_agent import AgentSession
+        from yawn_agent import SessionState
 
         for cap in (100, None):
-            session = AgentSession(
+            session = SessionState(
                 [Message("assistant", "old", continuation=object())], history_chars=cap
             )
             self.assertIsNone(session.messages[0].continuation)

@@ -30,7 +30,7 @@ from .engine import AgentResult, AgentRound, Revoked, StopRun, minimum
 from .events import Event, Inbox, InputKind, Receipt, Trace, receive
 from .model import Message, ModelError, Reply
 from .schema import ArgumentError
-from .session import AgentSession
+from .session import SessionState
 from .tools import (
     Invocation,
     ReadCache,
@@ -54,7 +54,7 @@ U = TypeVar("U")
 @dataclass(slots=True)
 class AgentRun(Generic[T]):
     agent: Agent[T] | RunPlan
-    session: AgentSession = field(default_factory=AgentSession)
+    session: SessionState = field(default_factory=SessionState)
     permit: Callable[[ToolCall], Awaitable[bool]] | None = None
     allowed_tools: frozenset[str] | None = None
     current: Callable[[], Awaitable[bool]] | None = None
@@ -77,7 +77,7 @@ class AgentRun(Generic[T]):
     _epoch: object | None = field(init=False, repr=False)
     _deadline: float | None = field(default=None, init=False, repr=False)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
-    task_id: str = field(default_factory=lambda: uuid4().hex, init=False)
+    task_id: str = field(default="", init=False)
     result: AgentResult[T] | None = field(default=None, init=False)
     events: list[Event] = field(default_factory=list, init=False)
     _inbox: Inbox = field(default_factory=Inbox, init=False, repr=False)
@@ -110,7 +110,7 @@ class AgentRun(Generic[T]):
             limit=_limit.tightened(self.agent.budget) if _limit else self.agent.budget,
             shared=shared,
         )
-        self._epoch = self.session.validate(self)
+        self._epoch = self.session._validate(self)
         if isinstance(self.agent, RunPlan):
             self._selection = Selection()
         else:
@@ -145,7 +145,7 @@ class AgentRun(Generic[T]):
             or isinstance(self.agent, RunPlan)
         ):
             raise ValueError("Delegation requires a live shared account")
-        self.session.validate(self)
+        self.session._validate(self)
         allowed_tools = frozenset(allowed_tools)
         tools = {t.spec.name: t for t in agent.tools}
         if any(
@@ -161,7 +161,7 @@ class AgentRun(Generic[T]):
             raise ValueError("A delegated write needs its own durable owner")
         child = AgentRun(
             agent,
-            AgentSession(checkpoint=checkpoint),
+            SessionState(checkpoint=checkpoint),
             shared=self.usage.shared,
             scope=self.scope,
             allowed_tools=allowed_tools,
@@ -228,19 +228,18 @@ class AgentRun(Generic[T]):
         inference_only: bool = False,
     ) -> AsyncIterator[AsyncIterator[Event]]:
         """Own one run. Closing the context early cancels and joins the producer."""
-        if self.session.owns(self) or self.result or self._stream is not None:
+        if self.session._owns(self) or self.result or self._stream is not None:
             raise RuntimeError("Run consumed")
         resume = answers is not None or inference_only
         if resume and message is not None:
             raise ValueError("Cannot submit a new task while resuming")
         queue = self._stream = asyncio.Queue(maxsize=32)
-        trace = self._publisher()
         task = asyncio.create_task(
             self._start(
                 message,
                 answers={} if inference_only and answers is None else answers,
                 inference_only=inference_only,
-                publisher=trace,
+                streaming=True,
             )
         )
         try:
@@ -263,24 +262,36 @@ class AgentRun(Generic[T]):
 
             yield visible()
         finally:
-            # Detach before cancellation so cleanup cannot block publishing 'end'.
-            self._stream = None
-            trace.queue = None
-            if not task.done():
-                self._abort()
-                await cancel_and_join([task])
-            elif not task.cancelled():
-                task.exception()
+            try:
+                if not task.done():
+                    # Continue draining even a terminal event already blocked on put.
+                    # The consumer's cancellation must not cut short provider cleanup.
+                    async def drain() -> None:
+                        async for _ in receive(queue, task):
+                            pass
+
+                    if self.session._owns(self):
+                        self._abort()
+                    elif self.result is None:
+                        task.cancel()  # The producer has not acquired the session yet.
+                    await cancel_and_join((), pending=(asyncio.create_task(drain()),))
+                elif not task.cancelled():
+                    task.exception()
+            finally:
+                self._stream = None
 
     def steer(
         self, text: str = "", *, kind: InputKind = "note", scope: str = ""
     ) -> Receipt:
         """The run object is the destination. Only its authenticated owner may steer."""
         self._check_steer(text, kind, scope)
-        return self._inbox.put(self.run_id, kind, text, interrupt=True)
+        receipt = self._inbox.put(self.run_id, kind, text, interrupt=True)
+        if kind == "revoke" and self.session.epoch is self._epoch:
+            self.session._withdraw()
+        return receipt
 
     def _check_steer(self, text: str, kind: InputKind, scope: str) -> None:
-        if not self.session.owns(self) or scope != self.scope or self.dry_run:
+        if not self.session._owns(self) or scope != self.scope or self.dry_run:
             raise ValueError("No matching active run")
         if kind not in {"note", "member", "correct", "pause", "cancel", "revoke"}:
             raise ValueError("Invalid steering kind")
@@ -294,8 +305,8 @@ class AgentRun(Generic[T]):
             raise asyncio.QueueFull
 
     def _abort(self) -> None:
-        if self.session.owns(self):
-            self._inbox.put(self.run_id, "cancel", "")
+        if self.session._owns(self):
+            self._inbox.put(self.run_id, "cancel", "", interrupt=True)
 
     def _interrupt(self) -> None:
         self._inbox.interrupt()
@@ -303,12 +314,12 @@ class AgentRun(Generic[T]):
     async def mark_delivered(self, result: AgentResult) -> None:
         """Host acknowledgement only after confirmed delivery of this exact result."""
         if (
-            self.session.owns(self)
+            self.session._owns(self)
             or not self.result
             or result is not self.result
             or result.reason != "stop"
             or (self.current is not None and await self.current() is not True)
-            or self.session.epoch is not self._epoch
+            or self.session._validate(self) is not self._epoch
         ):
             raise ValueError("No matching completed delivery")
         self._delivered()
@@ -327,7 +338,7 @@ class AgentRun(Generic[T]):
 
     def _can_delegate(self, *, ancestors: bool = True) -> bool:
         return (
-            self.session.available_to(self)
+            self.session._available_to(self)
             and not self._inbox.redirects()
             and self._live(ancestors=ancestors)
         )
@@ -335,7 +346,7 @@ class AgentRun(Generic[T]):
     def _live(self, *, ancestors: bool = True) -> bool:
         parent = self._parent
         return (
-            (self.result is None or self.session.owns(self))
+            (self.result is None or self.session._owns(self))
             and self._epoch is not None
             and self._epoch is self.session.epoch
             and self._inbox.control() != "revoke"
@@ -371,15 +382,17 @@ class AgentRun(Generic[T]):
             not isinstance(self.agent, RunPlan) and self.agent.project is not None,
         )
 
-    def _save(self, state: Checkpoint) -> None:
-        if self.persist is not None:
-            outcome = self.persist(state)
-            if outcome is not None:
-                if iscoroutine(outcome):
-                    outcome.close()
-                raise ValueError(
-                    "Persistence must commit synchronously and return None"
-                )
+    def _save(self, state: Checkpoint, trace: Trace) -> None:
+        """Leave the trace in persist on error so cleanup never retries the same write."""
+        assert self.persist is not None
+        previous = trace.phase
+        trace.stage("persist")
+        outcome = self.persist(state)
+        if outcome is not None:
+            if iscoroutine(outcome):
+                outcome.close()
+            raise ValueError("Persistence must commit synchronously and return None")
+        trace.stage(previous)
 
     async def resume(
         self,
@@ -398,17 +411,17 @@ class AgentRun(Generic[T]):
             not state
             or self.dry_run
             or isinstance(self.agent, RunPlan)
-            or state.scope != self.scope
             or self.usage.limit.tightened(state.budget) != self.usage.limit
             or state.allowed != self.allowed_tools
-            or state.shared_id != (self.usage.shared.id if self.usage.shared else "")
-            or state.parent_id != (self._parent.run_id if self._parent else "")
             or state.guards != self._guards()
             or state.contract
             != output_binding(self._contract, bool(self._context_rows))
             or self.session.busy
         ):
             raise ValueError("Missing or mismatched checkpoint")
+        state._check_owner(
+            self.scope, self.usage.shared, self._parent.run_id if self._parent else ""
+        )
         if (
             state.groups != self._selection.groups
             or state.selected != self._selection.names
@@ -606,9 +619,8 @@ class AgentRun(Generic[T]):
         request = None
         offered: dict[str, Tool] = {}
         if not isinstance(self.agent, RunPlan):
-            offered = (
-                {} if step.final or step.remaining_calls == 0 else self._selection.tools
-            )
+            if not step.final and step.remaining_calls != 0:
+                offered = self._selection.offer(self.run_id)
             request = self.agent._request(step, messages, offered)
         policy.check()
         if model_deadline is not None and perf_counter() >= model_deadline:
@@ -646,7 +658,7 @@ class AgentRun(Generic[T]):
         await policy.authorize()
         if message is None:
             raise StopRun("unavailable")
-        await trace.emit("budget", tokens=trace.usage.tokens)
+        await trace.emit("budget")
         if message.finish not in {"stop", "tool_calls", "function_call"}:
             raise StopRun(message.finish)
         trace.usage.check(more=bool(message.tool_calls))
@@ -718,10 +730,19 @@ class AgentRun(Generic[T]):
         saved = self._snapshot(log, trace, handoff=bool(waiting))
         self.session._park(saved)
         if self.persist is not None:
-            trace.stage("persist")
-            self._save(saved)
-            trace.stage("waiting")
+            self._save(saved, trace)
             await verify()
+        # The final save is still part of the handoff. It can revoke the grant
+        # or consume the last of its time before the host sees an approval.
+        sealed = self.session._seal(
+            elapsed=perf_counter() - log.started,
+            corrected=self._inbox.correcting(),
+            handoff=True,
+        )
+        if self.persist is not None and sealed:
+            self._save(sealed, trace)
+            if waiting and not self._inbox.redirects():
+                await verify()
         return () if self._inbox.redirects() else waiting
 
     def _snapshot(
@@ -738,7 +759,6 @@ class AgentRun(Generic[T]):
                 claimed = state.waiting if state else ()
             operations, waiting, indices = batch.remaining(
                 trace.usage.calls,
-                state.indices if state else (),
                 claimed=claimed,
                 project=agent.project is not None,
             )
@@ -777,17 +797,6 @@ class AgentRun(Generic[T]):
     async def run(self, message: Message | str | None = None) -> AgentResult[T]:
         return await self._start(message)
 
-    def _publisher(self) -> Trace:
-        return Trace(
-            self.run_id,
-            self.task_id,
-            self._parent.run_id if self._parent else "",
-            self.usage,
-            self.events,
-            self.on_event,
-            self._stream,
-        )
-
     async def _start(
         self,
         message: Message | str | None,
@@ -796,9 +805,9 @@ class AgentRun(Generic[T]):
         team_deadline: float | None = None,
         answers: dict[str, bool | str] | None = None,
         inference_only: bool = False,
-        publisher: Trace | None = None,
+        streaming: bool = False,
     ) -> AgentResult[T]:
-        if self.result or (publisher is None and self._stream is not None):
+        if self.result or (not streaming and self._stream is not None):
             raise RuntimeError("Run consumed")
         session, inbox, usage = self.session, self._inbox, self.usage
         if isinstance(self.agent, RunPlan):
@@ -822,15 +831,25 @@ class AgentRun(Generic[T]):
             log.batch = Batch(
                 Reply(tool_calls=state.operations),
                 self._selection.tools,
-                {p.call.id: p for p in approved},
+                answers={p.call.id: p for p in approved},
+                indices=state.indices,
             )
         session._claim(self, self._epoch, state, decision)
         if state:
             usage.restore(state)
-            self.task_id = state.task_id
-        trace = publisher or self._publisher()
-        trace.task_id, trace.step = self.task_id, usage.rounds
+        self.task_id = state.task_id if state else uuid4().hex
+        trace = Trace(
+            self.run_id,
+            self.task_id,
+            self._parent.run_id if self._parent else "",
+            usage,
+            self.events,
+            self.on_event,
+            self._stream,
+            step=usage.rounds,
+        )
         trace.stage("prepare")
+        inbox.worker = asyncio.current_task()
         try:
             await trace.emit("resumed" if state else "start")
             if message is not None:
@@ -858,12 +877,15 @@ class AgentRun(Generic[T]):
                     plan,
                     project,
                     self.reads,
+                    decision.failures if decision else None,
                 )
                 timer = None if deadline == team_deadline else deadline
                 while True:
                     try:
                         outcome = await by_deadline(
-                            self._advance(log, policy, trace, inference_only), timer
+                            self._advance(log, policy, trace, inference_only),
+                            timer,
+                            control=inbox,
                         )
                     except StopRun as exc:
                         outcome = log.result(trace, exc.reason)
@@ -872,8 +894,7 @@ class AgentRun(Generic[T]):
                         isinstance(outcome, tuple) or outcome.completed or trace.queue
                     ):
                         trace.stage("authorization")
-                        inbox.owner = asyncio.current_task()
-                        await by_deadline(policy.authorize(), timer)
+                        await by_deadline(policy.authorize(), timer, control=inbox)
                     if not isinstance(outcome, tuple) or not inbox.queued:
                         break
             if not self._live():
@@ -890,7 +911,6 @@ class AgentRun(Generic[T]):
                     trace, "stop", final.text, value=value, committed=decision is None
                 )
             self.result = outcome
-            return outcome
         except (Revoked, asyncio.CancelledError) as exc:
             revoked = (
                 isinstance(exc, Revoked)
@@ -898,13 +918,12 @@ class AgentRun(Generic[T]):
                 or self._epoch is not session.epoch
             )
             if revoked and not self.dry_run and self._epoch is session.epoch:
-                session._invalidate()
+                session._withdraw()
             why = "revoked" if revoked else "cancelled"
             self.result = log.result(trace, why)
             await trace.emit(why)
             if not revoked and inbox.control() != "cancel":
                 raise
-            return self.result
         except BaseException as error:
             self.result = log.result(
                 trace,
@@ -912,10 +931,13 @@ class AgentRun(Generic[T]):
                 if isinstance(error, (asyncio.TimeoutError, TimeoutError))
                 else "failed",
             )
+            if trace.phase == "persist":
+                await trace.emit("persist_failed", retain=True)
             await trace.emit("failed")
             raise
         finally:
             await self._finish(log, trace, decision)
+        return self.result
 
     async def _advance(
         self,
@@ -925,7 +947,6 @@ class AgentRun(Generic[T]):
         inference_only: bool,
     ) -> AgentResult[T] | tuple[Message, T | None]:
         inbox, usage, state = self._inbox, trace.usage, log.previous
-        inbox.owner = asyncio.current_task()
         if state:
             trace.stage("authorization")
             await self._verify_history(state, policy)
@@ -1028,15 +1049,13 @@ class AgentRun(Generic[T]):
         policy: Policy,
         trace: Trace,
     ) -> AgentResult[T] | None:
-        state = log.previous if log.batch else None
         checks, reason, width = await batch.prepare(
             policy,
             step,
-            set() if state else log.seen,
+            log.seen,
             trace,
             allowed=self.allowed_tools,
             preview=self.dry_run,
-            indices=state.indices if state else (),
         )
         if self.dry_run:
             for call in batch.reply.tool_calls:
@@ -1055,10 +1074,7 @@ class AgentRun(Generic[T]):
 
         def persist() -> None:
             if self._live():
-                previous = trace.phase
-                trace.stage("persist")
-                self._save(self._snapshot(log, trace))
-                trace.stage(previous)
+                self._save(self._snapshot(log, trace), trace)
 
         terminal, successes = await batch.execute(
             policy,
@@ -1076,7 +1092,7 @@ class AgentRun(Generic[T]):
         if (
             not terminal
             and control == "pause"
-            and (state or batch.outputs or batch.started)
+            and (batch.indices or batch.outputs or batch.started)
             and len(batch.outputs) < len(batch.items)
         ):
             return None
@@ -1099,13 +1115,13 @@ class AgentRun(Generic[T]):
     ) -> None:
         session, inbox = self.session, self._inbox
         reason = self.result.reason if self.result else "interrupted"
-        changed = False
         try:
+            saved = None
             if session.checkpoint:
-                changed = session._seal(
-                    reason,
-                    corrected=inbox.correcting(),
+                saved = session._seal(
                     elapsed=perf_counter() - log.started,
+                    corrected=inbox.correcting(),
+                    interrupted=reason in {"failed", "timeout", "cancelled"},
                 )
             elif log.previous or log.writes:
                 revoked = not self._live()
@@ -1113,35 +1129,33 @@ class AgentRun(Generic[T]):
                     reason != "stop" and (decision or reason != "stopped" or log.batch)
                 ):
                     session._park(self._snapshot(log, trace), revoked=revoked)
-        finally:
-            session._release(self)
-        saved = session.checkpoint
-        inbox.finish(reason, saved is not None and not saved.reconciliation_only)
-        self._context_rows = ()
-        self._contract = None
-        self._selection.sources.clear()
-        try:
+                    saved = session.checkpoint
             if (
                 self.persist is not None
                 and saved
-                and (changed or reason in {"failed", "timeout", "cancelled"})
                 and trace.phase != "persist"
                 and not saved.reconciliation_only
                 and not session.uncertain
             ):
-                trace.stage("persist")
-                self._save(saved)
+                self._save(saved, trace)
+                if not self._live():
+                    reason = "revoked"
+                    self.result = log.result(trace, reason)
         except Exception as error:
-            if changed and reason in {"paused", "waiting"}:
-                reason = "failed"
-                self.result = log.result(trace, reason)
-            await trace.emit("persist_failed", retain=True)
+            if trace.phase == "persist":
+                await trace.emit("persist_failed", retain=True)
             if isinstance(error.__context__, asyncio.CancelledError):
                 raise error.__context__ from error
             raise
         finally:
+            session._release(self)
+            state = session.checkpoint
+            inbox.finish(reason, state is not None and not state.reconciliation_only)
+            self._context_rows = ()
+            self._contract = None
+            self._selection.sources.clear()
             trace.stage(trace.phase)
-            await trace.emit("end", status=reason, tokens=trace.usage.tokens)
+            await trace.emit("end", status=reason)
 
 
 @dataclass(slots=True)

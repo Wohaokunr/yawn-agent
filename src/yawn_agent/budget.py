@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .checkpoint import Checkpoint, Pending
 
 COUNTERS = tuple(f.name for f in fields(Totals))
+MODEL_COUNTS = ("tokens", "input_tokens", "output_tokens", "attempts")
 
 
 def is_count(value: object) -> TypeGuard[int]:
@@ -117,26 +118,21 @@ class Budget:
         if cap.seconds is not None and seconds >= cap.seconds:
             raise asyncio.TimeoutError
         try:
-            left, calls = cap._balance(rounds, tool_calls, tokens)
+            left = token_balance(cap.tokens, tokens)
+            if rounds >= cap.rounds:
+                raise Exhausted
         except Exhausted:
             return cap, None
         return cap, replace(
             cap,
             rounds=cap.rounds - rounds,
-            tool_calls=calls,
+            tool_calls=cap._calls_left(tool_calls),
             seconds=cap.seconds - seconds if cap.seconds is not None else None,
             tokens=left,
         )
 
-    def _balance(
-        self, rounds: int, calls: int, tokens: int | None
-    ) -> tuple[int | None, int | None]:
-        left = token_balance(self.tokens, tokens)
-        if rounds >= self.rounds:
-            raise Exhausted
-        return left, None if self.tool_calls is None else max(
-            0, self.tool_calls - calls
-        )
+    def _calls_left(self, used: int) -> int | None:
+        return None if self.tool_calls is None else max(0, self.tool_calls - used)
 
     def __post_init__(self) -> None:
         for name, value, lower in (
@@ -155,23 +151,56 @@ class Budget:
 
 
 @dataclass(slots=True)
-class _Usage:
-    """Cumulative task counters. Both checkpoint and result take the same snapshot."""
+class _Meter:
+    """One set of accounting rules for a task and its shared account."""
 
-    rounds: int = 0
-    calls: int = 0
-    attempts: int | None = 0
-    repairs: int = 0
-    reported_tokens: int = 0
-    proposals: int = 0
-    dispatched: int = 0
-    reused: int = 0
-    tokens: int | None = 0
-    input_tokens: int | None = 0
-    output_tokens: int | None = 0
+    limit: Budget
+    rounds: int = field(default=0, init=False)
+    calls: int = field(default=0, init=False)
+    attempts: int | None = field(default=0, init=False)
+    reported_tokens: int = field(default=0, init=False)
+    tokens: int | None = field(default=0, init=False)
+    input_tokens: int | None = field(default=0, init=False)
+    output_tokens: int | None = field(default=0, init=False)
 
-    limit: Budget = field(kw_only=True)
+    def _require(self, *, more: bool = True, needs_round: bool = False) -> int | None:
+        left = token_balance(self.limit.tokens, self.tokens, more=more)
+        if needs_round and self.rounds >= self.limit.rounds:
+            raise Exhausted
+        return left
+
+    def _bounds(
+        self, tokens: int | None, preview: bool
+    ) -> tuple[bool, int | None, int | None]:
+        limit = self.limit
+        final = not preview and self.rounds + 1 == limit.rounds
+        calls = limit._calls_left(self.calls) if limit.batch.calls else 0
+        return final, calls, minimum(tokens, limit.max_output_tokens)
+
+    def _record(self, reply: Reply | ModelError | None) -> None:
+        self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
+        tokens = reply.tokens if reply else None
+        known = reply.reported_tokens if reply and tokens is None else tokens
+        if is_count(known):
+            self.reported_tokens += known
+        self.tokens = accumulate(self.tokens, tokens)
+        self.input_tokens = accumulate(
+            self.input_tokens, reply.input_tokens if reply else None
+        )
+        self.output_tokens = accumulate(
+            self.output_tokens, reply.output_tokens if reply else None
+        )
+
+
+@dataclass(slots=True)
+class _Usage(_Meter):
+    """A task adds tool settlement and repair counts to the model meter."""
+
     shared: SharedBudget | None = field(kw_only=True)
+    repairs: int = field(default=0, init=False)
+    proposals: int = field(default=0, init=False)
+    dispatched: int = field(default=0, init=False)
+    reused: int = field(default=0, init=False)
 
     def restore(self, state: Checkpoint) -> None:
         for name in COUNTERS:
@@ -234,18 +263,7 @@ class _Usage:
     def settle(self, reply: Reply | ModelError | None) -> None:
         if self.shared:
             self.shared.settle(reply)
-        self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
-        tokens = reply.tokens if reply else None
-        known = reply.reported_tokens if reply and tokens is None else tokens
-        if is_count(known):
-            self.reported_tokens += known
-        self.tokens = accumulate(self.tokens, tokens)
-        self.input_tokens = accumulate(
-            self.input_tokens, reply.input_tokens if reply else None
-        )
-        self.output_tokens = accumulate(
-            self.output_tokens, reply.output_tokens if reply else None
-        )
+        self._record(reply)
         if isinstance(reply, Reply):
             self.proposals += len(reply.tool_calls)
 
@@ -257,21 +275,15 @@ class _Usage:
         preview: bool = False,
         resuming: bool = False,
     ) -> AgentRound:
-        limit = self.limit
-        tokens, calls = limit._balance(self.rounds, self.calls, self.tokens)
+        tokens = self._require(needs_round=True)
+        last, calls, output = self._bounds(tokens, preview)
         return AgentRound(
             self.rounds - int(resuming),
-            not resuming
-            and (
-                final
-                or stopped
-                or self.repairs > 0
-                or (not preview and self.rounds + 1 == limit.rounds)
-            ),
+            not resuming and (final or stopped or self.repairs > 0 or last),
             stopped,
             tokens,
-            calls if limit.batch.calls else 0,
-            max_output_tokens=minimum(tokens, limit.max_output_tokens),
+            calls,
+            max_output_tokens=output,
         )
 
     def preflight(
@@ -295,7 +307,7 @@ class _Usage:
         return step, limits
 
     def check(self, *, more: bool) -> None:
-        token_balance(self.limit.tokens, self.tokens, more=more)
+        self._require(more=more)
         if self.shared:
             self.shared.check(more=more)
 
@@ -304,12 +316,7 @@ def validate_usage(data: dict[str, Any]) -> None:
     """Reject incomplete or invalid accounting before the host claims a snapshot."""
     for counter in COUNTERS:
         value = data.get(counter, -1)
-        if value is None and counter in {
-            "tokens",
-            "input_tokens",
-            "output_tokens",
-            "attempts",
-        }:
+        if value is None and counter in MODEL_COUNTS:
             continue
         if not is_count(value):
             raise ValueError("Invalid checkpoint counter")
@@ -320,14 +327,10 @@ def validate_usage(data: dict[str, Any]) -> None:
 
 
 @dataclass(slots=True)
-class SharedBudget:
+class SharedBudget(_Meter):
     """One live task account. A token cap serializes metering, never tool execution."""
 
-    limit: Budget
     id: str = field(default_factory=lambda: uuid4().hex, init=False)
-    rounds: int = field(default=0, init=False)
-    calls: int = field(default=0, init=False)
-    tokens: int | None = field(default=0, init=False)
     elapsed: float = field(default=0, init=False)
     _started: float = field(default=0, init=False, repr=False)
     _active: int = field(default=0, init=False, repr=False)
@@ -341,6 +344,18 @@ class SharedBudget:
             minimum(limit.model_seconds, self.limit.model_seconds),
         )
 
+    def _totals(self) -> dict[str, Any]:
+        """Only shared counters. A model still in flight has unknown usage."""
+        return {
+            "rounds": self.rounds,
+            "calls": self.calls,
+            "reported_tokens": self.reported_tokens,
+            **{
+                name: None if self._inflight else getattr(self, name)
+                for name in MODEL_COUNTS
+            },
+        }
+
     def snapshot(self) -> dict[str, Any]:
         """Capture a private account for a host-owned atomic transaction.
 
@@ -353,9 +368,7 @@ class SharedBudget:
             "format": 1,
             "id": self.id,
             "limit": asdict(self.limit),
-            "rounds": self.rounds,
-            "calls": self.calls,
-            "tokens": None if self._inflight else self.tokens,
+            **self._totals(),
             "elapsed": self.elapsed
             + (perf_counter() - self._started if self._active else 0),
         }
@@ -369,14 +382,26 @@ class SharedBudget:
             or not isinstance(data.get("id"), str)
             or not data["id"]
             or any(not is_count(data[k]) for k in ("calls", "rounds"))
-            or (data["tokens"] is not None and not is_count(data["tokens"]))
+            or "tokens" not in data
+            or any(
+                data.get(k) is not None and not is_count(data[k]) for k in MODEL_COUNTS
+            )
             or not is_duration(data["elapsed"])
         ):
             raise ValueError("Invalid shared account")
         account = cls(limit.tightened(Budget.load(data["limit"])))
         account.id = data["id"]
         account.rounds, account.calls = data["rounds"], data["calls"]
-        account.tokens, account.elapsed = data["tokens"], data["elapsed"]
+        account.elapsed = data["elapsed"]
+        # Older accounts know only the total. Unknown breakdowns stay unknown.
+        for name in MODEL_COUNTS:
+            setattr(account, name, data.get(name))
+        known = data.get("reported_tokens", account.tokens or 0)
+        if not is_count(known) or (
+            account.tokens is not None and known != account.tokens
+        ):
+            raise ValueError("Invalid shared token usage")
+        account.reported_tokens = known
         return account
 
     @contextmanager
@@ -399,11 +424,7 @@ class SharedBudget:
 
     @property
     def remaining_calls(self) -> int | None:
-        return (
-            None
-            if self.limit.tool_calls is None
-            else max(0, self.limit.tool_calls - self.calls)
-        )
+        return self.limit._calls_left(self.calls)
 
     @property
     def remaining_tokens(self) -> int | None:
@@ -414,9 +435,7 @@ class SharedBudget:
         return max(self.limit.tokens - self.tokens, 0)
 
     def check(self, *, more: bool = True, needs_round: bool = False) -> int | None:
-        remaining = token_balance(self.limit.tokens, self.tokens, more=more)
-        if needs_round and self.rounds >= self.limit.rounds:
-            raise Exhausted
+        remaining = self._require(more=more, needs_round=needs_round)
         if (
             self.limit.seconds is not None
             and self._active
@@ -436,16 +455,23 @@ class SharedBudget:
 
     def offer(self, step: AgentRound, *, preview: bool) -> AgentRound:
         remaining = minimum(step.remaining_tokens, self.check(needs_round=True))
+        final, calls, output = self._bounds(remaining, preview)
+        final = step.final or final
+        calls = minimum(step.remaining_calls, calls)
+        output = minimum(step.max_output_tokens, output)
+        if (
+            step.final == final
+            and step.remaining_tokens == remaining
+            and step.remaining_calls == calls
+            and step.max_output_tokens == output
+        ):
+            return step
         return replace(
             step,
-            final=step.final or (not preview and self.rounds + 1 == self.limit.rounds),
+            final=final,
             remaining_tokens=remaining,
-            remaining_calls=minimum(step.remaining_calls, self.remaining_calls)
-            if self.limit.batch.calls
-            else 0,
-            max_output_tokens=minimum(
-                minimum(step.max_output_tokens, remaining), self.limit.max_output_tokens
-            ),
+            remaining_calls=calls,
+            max_output_tokens=output,
         )
 
     def begin(self) -> None:
@@ -455,4 +481,4 @@ class SharedBudget:
 
     def settle(self, message: Reply | ModelError | None) -> None:
         self._inflight -= 1
-        self.tokens = accumulate(self.tokens, message.tokens if message else None)
+        self._record(message)

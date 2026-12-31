@@ -44,10 +44,13 @@ class Ownership(unittest.IsolatedAsyncioTestCase):
             ) as model:
                 lead, reviewer = (
                     Agent(name="Lead"),
-                    Agent(name="Reviewer", peers=[]),
+                    Agent(name="Reviewer"),
                 )
                 result = await Team(
-                    model=model, members=[lead, reviewer], leader=lead
+                    model=model,
+                    members=[lead, reviewer],
+                    leader=lead,
+                    peers={"Lead": ["Reviewer"]},
                 ).run("draft")
                 self.assertEqual(result.text, "reviewed")
                 self.assertEqual((await Agent(model).run("again")).text, "reviewed")

@@ -106,7 +106,7 @@ async def sample(root: Path) -> dict:
     async def wave(group):
         account = ya.SharedBudget(limits)
         peers = {k: peer.session(scope=k, shared=account) for k in prompts}
-        team = ya.Team(peers, pool=pool) if group else None
+        team = ya.SessionGroup(peers, pool=pool) if group else None
 
         async def decide(name):
             async with pool.slot(name):
@@ -124,7 +124,7 @@ async def sample(root: Path) -> dict:
         return account, peers
 
     await wave(False)
-    if hasattr(ya, "Team"):
+    if hasattr(ya, "SessionGroup"):
         account, peers = await wave(True)
         start = perf_counter()
         data = json.dumps(

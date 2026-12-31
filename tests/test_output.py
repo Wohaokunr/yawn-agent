@@ -152,7 +152,7 @@ class TypedDelivery(IsolatedAsyncioTestCase):
         self.assertFalse(model.complete.await_args.args[0].tools)
 
     async def test_dataclass_shorthand_uses_the_same_contract_and_repairs(self):
-        from yawn_agent import Team
+        from yawn_agent import SessionGroup
 
         model = AsyncMock()
         model.complete.side_effect = [
@@ -165,7 +165,7 @@ class TypedDelivery(IsolatedAsyncioTestCase):
         self.assertEqual((await s.run("line")).require(), Evidence(3))
         self.assertEqual((await s.run("next", output=Report)).require(), Report([]))
         self.assertEqual(
-            (await Team({"a": s}).collect({"a": "vote"}, output=Evidence))[
+            (await SessionGroup({"a": s}).collect({"a": "vote"}, output=Evidence))[
                 "a"
             ].require(),
             Evidence(5),

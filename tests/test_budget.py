@@ -49,6 +49,66 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             await run.run("failed")
         self.assertEqual((run.result.tokens, run.result.reported_tokens), (None, 4))
 
+    async def test_shared_partial_meter_matches_result_end_and_snapshot(self):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply("first", tokens=5, input_tokens=3, output_tokens=2, attempts=2),
+            ModelError("busy", reported_tokens=2, input_tokens=1, attempts=1),
+        ]
+        events = []
+        shared = SharedBudget(Budget(tokens=20))
+        session = Agent(model).session(shared=shared, on_event=events.append)
+        await session.run("start")
+        turn = session.turn()
+        with self.assertRaises(ModelError):
+            await turn.run("finish")
+        self.assertEqual(events[-1].kind, "end")
+        for observation in (turn.result, events[-1]):
+            self.assertEqual(
+                (
+                    observation.tokens,
+                    observation.reported_tokens,
+                    observation.input_tokens,
+                    observation.output_tokens,
+                    observation.attempts,
+                ),
+                (None, 2, 1, None, 1),
+            )
+        restored = SharedBudget.restore(shared.snapshot(), limit=Budget())
+        for account in (shared, restored):
+            self.assertEqual(
+                (
+                    account.tokens,
+                    account.reported_tokens,
+                    account.input_tokens,
+                    account.output_tokens,
+                    account.attempts,
+                ),
+                (None, 7, 4, None, 3),
+            )
+            self.assertEqual(account.remaining_tokens, 0)
+        self.assertEqual((await session.run("retry")).reason, "usage_missing")
+        self.assertEqual(model.complete.await_count, 2)
+
+    def test_shared_legacy_and_malformed_usage(self):
+        account = SharedBudget(Budget())
+        original = account.snapshot()
+        for key in ("input_tokens", "output_tokens", "reported_tokens", "attempts"):
+            original.pop(key)
+        original["tokens"] = 3
+        restored = SharedBudget.restore(original, limit=Budget())
+        self.assertEqual(
+            (restored.reported_tokens, restored.output_tokens, restored.attempts),
+            (3, None, None),
+        )
+        for key, value in (
+            ("output_tokens", True),
+            ("reported_tokens", 2),
+            ("attempts", -1),
+        ):
+            with self.assertRaises(ValueError):
+                SharedBudget.restore({**original, key: value}, limit=Budget())
+
     async def test_failed_preparation_does_not_take_the_last_round(self):
         model = AsyncMock()
         model.complete.return_value = Reply("done", tokens=1, attempts=1)

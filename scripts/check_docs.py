@@ -216,7 +216,9 @@ def check_archive(path):
         "examples/*.py",
         "scripts/*.py",
         "integrations/*/README.md",
-        "integrations/yawn-agent-inference/**/*.py",
+        "integrations/yawn-agent-inference/examples/*.py",
+        "integrations/yawn-agent-inference/src/**/*.py",
+        "integrations/yawn-agent-inference/tests/*.py",
         "tests/*.py",
         "docs/**/*.md",
         "docs/**/*.json",
@@ -239,6 +241,8 @@ def run_examples(guide):
     """Only execute the reviewed offline guide chapters, never the provider setup."""
     offline = {
         "第一次对话",
+        "独立并发",
+        "第一支团队",
         "管理会话和上下文",
         "让模型调用工具",
         "结构化回答和自动纠错",
@@ -250,8 +254,6 @@ def run_examples(guide):
         "接入已有应用",
         "排查未完成的任务",
     }
-    if "## 第一支团队" in guide:
-        offline.add("第一支团队")
     count = 0
     with tempfile.TemporaryDirectory() as directory:
         for section in re.split(r"(?m)^## ", guide)[1:]:

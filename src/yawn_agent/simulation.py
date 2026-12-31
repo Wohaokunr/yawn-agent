@@ -11,9 +11,10 @@ from random import Random
 from typing import Any, Literal, Protocol
 
 from .budget import Budget, SharedBudget
+from .concurrency import WorkerPool
 from .definition import Agent
 from .model import Model
-from .team import Team, WorkerPool
+from .team import SessionGroup
 from .tools import Structured
 
 Row = dict[str, Any]
@@ -172,7 +173,7 @@ class Simulation:
             name: self._agents[name].session(scope=name, shared=self._meter)
             for name in order
         }
-        results = await Team(sessions, pool=self._pool).collect(
+        results = await SessionGroup(sessions, pool=self._pool).collect(
             {
                 name: json.dumps(views[name], ensure_ascii=False, separators=(",", ":"))
                 for name in order

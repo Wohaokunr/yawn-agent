@@ -1,7 +1,16 @@
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
-from yawn_agent import Agent, AgentRun, AgentSession, Reply, Team, ToolCall, Wait, tool
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    Reply,
+    SessionGroup,
+    SessionState,
+    ToolCall,
+    Wait,
+    tool,
+)
 
 
 class SessionOwnership(IsolatedAsyncioTestCase):
@@ -14,7 +23,7 @@ class SessionOwnership(IsolatedAsyncioTestCase):
             return "read"
 
         session = Agent(model, [confidential]).session()
-        first, second = Team({"a": session}), Team({"a": session})
+        first, second = SessionGroup({"a": session}), SessionGroup({"a": session})
         await session.run("private")
 
         first.leave("a")
@@ -54,7 +63,7 @@ class SessionOwnership(IsolatedAsyncioTestCase):
             if event.kind == "resumed":
                 resumed.steer(kind="pause")
 
-        agent, session = Agent(model, [save]), AgentSession()
+        agent, session = Agent(model, [save]), SessionState()
         first = await AgentRun(agent, session, review=review, persist=persist).run(
             "private"
         )

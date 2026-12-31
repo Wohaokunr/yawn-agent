@@ -36,7 +36,7 @@ async def review(model_name, api_key, members, lead, goal):
 
 ## Streaming
 
-Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. YawnInference collects and closes the stream. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `AgentSession(retain_continuations=True)` also preserves final text turns. Keep the default for durable or shared history.
+Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. YawnInference collects and closes the stream. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `SessionState(retain_continuations=True)` passed to `AgentRun` also preserves final text turns on rc9. With the published rc7 core this state was created with `AgentSession(retain_continuations=True)`. Keep the default for durable or shared history.
 
 ## Local build
 

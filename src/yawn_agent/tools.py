@@ -81,6 +81,11 @@ class Tool:
         default=None, kw_only=True, repr=False, compare=False
     )
     context: str = field(default="", kw_only=True, repr=False)
+    # A registered capability may be borrowed for one execution. Keep its
+    # binding available to verify history even after the loan expires.
+    _available: Callable[[str], bool] | None = field(
+        default=None, kw_only=True, repr=False
+    )
     binding: str = field(init=False, repr=False, compare=False)
     _parameters: dict[str, Any] = field(init=False, repr=False, compare=False)
 

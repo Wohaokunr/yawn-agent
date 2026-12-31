@@ -85,7 +85,9 @@ class Batch:
 
     reply: Reply
     tools: dict[str, Tool] = field(repr=False)
-    answers: dict[str, Pending] = field(default_factory=dict)
+    # Restored calls retain their original positions even before revalidation.
+    indices: tuple[int, ...] = field(default=(), kw_only=True)
+    answers: dict[str, Pending] = field(default_factory=dict, kw_only=True)
     items: Entries = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
 
@@ -101,7 +103,6 @@ class Batch:
         *,
         allowed: AbstractSet[str] | None,
         preview: bool,
-        indices: tuple[int, ...],
     ) -> tuple[tuple[CallCheck, ...], str, int]:
         """Publish validation only after the entire proposal is bound."""
         trace.stage("preflight")
@@ -114,7 +115,6 @@ class Batch:
             limits,
             trace.usage.calls,
             preview,
-            indices,
         )
         for check in checks:
             if check.reason in {"unavailable", "invalid_args"}:
@@ -143,33 +143,29 @@ class Batch:
         limits: ToolLimits,
         offset: int,
         preview: bool,
-        indices: tuple[int, ...],
     ) -> tuple[tuple[CallCheck, ...], str]:
         reply = self.reply
         calls = reply.tool_calls
         controls = plan.control_tools if plan else frozenset()
         capacity = len(calls) if step.remaining_calls is None else step.remaining_calls
-        checks = [
-            CallCheck(
-                c,
-                visible=None
-                if allowed is None
-                else isinstance(c.name, str) and c.name in allowed,
-            )
+        visible = [
+            None if allowed is None else isinstance(c.name, str) and c.name in allowed
             for c in calls
         ]
-        issue = validate_calls(calls, seen, limits)
+        # A resumed suffix already owns its call IDs in the task transcript.
+        issue = validate_calls(calls, set() if self.indices else seen, limits)
         if not issue and len(calls) > capacity and not controls:
             issue = "budget"
-        if issue:
-            return tuple(replace(c, reason=issue) for c in checks), issue
-        if any(c.visible is False for c in checks):
+        if issue or False in visible:
             return tuple(
-                replace(
-                    c, reason="unavailable" if c.visible is False else "batch_rejected"
+                CallCheck(
+                    call,
+                    visible=shown,
+                    reason=issue
+                    or ("unavailable" if shown is False else "batch_rejected"),
                 )
-                for c in checks
-            ), "invalid_calls"
+                for call, shown in zip(calls, visible, strict=True)
+            ), issue or "invalid_calls"
 
         # Decode the entire proposal before any host preflight sees a valid prefix.
         arguments = []
@@ -177,10 +173,12 @@ class Batch:
             values = decode_arguments(call.arguments)
             if values is None:
                 rejected = tuple(
-                    replace(
-                        check, reason="invalid_args" if j == i else "batch_rejected"
+                    CallCheck(
+                        c,
+                        visible=visible[j],
+                        reason="invalid_args" if j == i else "batch_rejected",
                     )
-                    for j, check in enumerate(checks)
+                    for j, c in enumerate(calls)
                 )
                 if preview or plan is None or plan.repair is None:
                     return rejected, "invalid_calls"
@@ -193,52 +191,62 @@ class Batch:
                 return rejected, ""
             arguments.append(values)
 
-        issue = ""
+        checks = []
         rejected_preview = False
-        for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
-            call = check.call
+        for i, (call, values) in enumerate(zip(calls, arguments, strict=True)):
+            # Native preflight sees the raw invocation. Library tools can normalize
+            # before construction, so the ordinary path creates each value once.
+            normalized = (
+                self.tools[call.name].normalize(values) if plan is None else values
+            )
             item = Invocation(
                 call,
-                values,
+                values if normalized is False else normalized,
                 step,
-                indices[i] if indices else i,
+                self.indices[i] if self.indices else i,
                 offset + i + 1,
                 reply.content,
                 values,
             )
             if plan is None:
-                decision = self.tools[call.name].normalize(values)
+                decision = normalized is not False
             else:
                 decision = plan.preflight(item) if plan.preflight is not None else None
-            if isinstance(decision, dict):
-                item = replace(item, arguments=decision)
-                decision = True
+                if isinstance(decision, dict):
+                    item = replace(item, arguments=decision)
+                    decision = True
             rejection = None
             if decision is True:
-                checks[i] = replace(
-                    check, arguments=item.arguments, schema="valid", reason="ready"
+                check = CallCheck(
+                    call, item.arguments, visible[i], schema="valid", reason="ready"
                 )
             elif isinstance(decision, ToolOutput):
                 rejection = decision
                 denied = decision.status != "invalid"
-                checks[i] = replace(
-                    check,
+                check = CallCheck(
+                    call,
+                    visible=visible[i],
                     rejection=decision,
                     permission="denied" if denied else "unchecked",
                     schema="unchecked" if denied else "invalid",
                     reason="denied" if denied else "invalid_args",
                 )
                 rejected_preview = preview
-            elif decision is not None or not preview:
-                checks[i] = replace(check, reason="invalid_args", schema="invalid")
+            elif decision is None and preview:
+                check = CallCheck(call, visible=visible[i])
+            else:
+                check = CallCheck(
+                    call, visible=visible[i], reason="invalid_args", schema="invalid"
+                )
                 issue = issue or "invalid_calls"
             if i >= capacity and call.name not in controls:
-                checks[i] = replace(checks[i], reason="budget")
+                check = replace(check, reason="budget")
                 if preview:
                     issue = "budget"
                 elif rejection is None:
                     assert plan and plan.repair is not None
                     rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
+            checks.append(check)
             self.items.append((item, rejection))
         if issue:
             checks = [
@@ -273,22 +281,26 @@ class Batch:
     def remaining(
         self,
         calls: int,
-        indices: tuple[int, ...],
         *,
         claimed: tuple[Pending, ...] | None,
         project: bool,
     ) -> tuple[tuple[ToolCall, ...], tuple[Pending, ...], tuple[int, ...]]:
-        operations = self.reply.tool_calls
-        # Calls already charged include the current dispatch even if its
-        # handler or projection failed before it could append a result.
-        # A restored batch owns its answers even before preflight runs.
+        # The charged position can be ahead of replay during dispatch or projection.
+        # Parallel readers may instead have started out of order.
+        calls_in_batch = self.reply.tool_calls
+        positions = self.indices or tuple(range(len(calls_in_batch)))
         if self.started is not None:
-            operations = tuple(
-                c for c in operations[len(self.outputs) :] if c.id not in self.started
-            )
-        elif self.items:
-            offset = self.items[0][0].number - 1
-            operations = operations[calls - offset :]
+            pending_indices = [
+                i
+                for i in range(len(self.outputs), len(calls_in_batch))
+                if calls_in_batch[i].id not in self.started
+            ]
+            operations = tuple(calls_in_batch[i] for i in pending_indices)
+            indices = tuple(positions[i] for i in pending_indices)
+        else:
+            start = calls - self.items[0][0].number + 1 if self.items else 0
+            operations = calls_in_batch[start:]
+            indices = positions[start:]
         waiting = []
         for call in operations:
             pending = self.answers.get(call.id)
@@ -302,9 +314,6 @@ class Batch:
                 if project and isinstance(pending.answer, str):
                     pending = replace(pending, answer=None, redeliver=True)
             waiting.append(pending)
-        if self.items:
-            positions = {item.call.id: item.index for item, _ in self.items}
-            indices = tuple(positions[call.id] for call in operations)
         return operations, tuple(waiting), indices
 
     def settle(
@@ -358,11 +367,7 @@ class Batch:
             item, self.tools.get(item.call.name), policy.review
         )
         await policy.authorize(item.call, dispatch=True)
-        if (
-            decision != wait
-            or (key is not None and key != binding)
-            or not policy.available(item.call.name)
-        ):
+        if decision != wait or (key is not None and key != binding):
             raise Revoked
 
     async def execute(
@@ -411,13 +416,11 @@ class Batch:
                     if call.id in self.answers:
                         raise Revoked
                     return "stopped", successes
-                closed = policy.closed()
+                # A stop callback may revoke access. Conversely, a slow access
+                # check may outlive the window for starting tools.
+                closed = policy.current is not None and policy.closed()
                 await policy.authorize()
-                if (
-                    closed
-                    or policy.inbox.redirects()
-                    or not policy.available(call.name)
-                ):
+                if closed or policy.inbox.redirects() or not policy.accepts(call):
                     break
                 dispatched = usage.dispatched
                 try:
@@ -468,7 +471,12 @@ class Batch:
         save: Callable[[], None] | None,
     ) -> ToolOutput | None:
         call = item.call
-        wait, key = review_call(item, self.tools.get(call.name), policy.review)
+        tool = self.tools.get(call.name)
+        if tool and tool._available is not None and not tool._available(trace.run_id):
+            # A resumed suffix can contain work owned by a prior reservation.
+            await trace.emit("denied", call, retain=True)
+            return ToolOutput("This operation is no longer active.", status="denied")
+        wait, key = review_call(item, tool, policy.review)
         approval = self.answers.get(call.id)
         policy.check()
         if approval and (approval.call != call or approval.wait != wait):
@@ -492,7 +500,7 @@ class Batch:
             await trace.emit("denied", call)
             return ToolOutput("Request declined.", status="denied")
         if approval and isinstance(approval.answer, str):
-            await policy.authorize(call)
+            await policy.authorize(call, dispatch=True)
             result = ToolOutput(approval.answer)
             if key:
                 policy.selection.sources.clear()
@@ -683,6 +691,10 @@ async def invoke(
     tool: Tool, item: Invocation, policy: Policy, trace: Trace
 ) -> ToolOutput:
     args = item.arguments
+    # Track only this assignment. A handler may mutate its inputs or receive
+    # a private ToolContext, neither of which belongs to the operation identity.
+    failures = policy.failures
+    key = call_key(item.call.name, args) if failures is not None else ""
     if not tool.context:
         value = await tool.execute(args)
     else:
@@ -720,11 +732,7 @@ async def invoke(
                 await access.authorize(invocation.call, dispatch=True)
             except Revoked:
                 return False
-            return (
-                active is not None
-                and not access.inbox.redirects()
-                and access.available(invocation.call.name)
-            )
+            return active is not None and not access.inbox.redirects()
 
         context = ToolContext(
             trace.task_id,
@@ -739,7 +747,13 @@ async def invoke(
             value = await tool.execute({**args, tool.context: context})
         finally:
             active = None
-    return value if isinstance(value, ToolOutput) else ToolOutput(value)
+    result = value if isinstance(value, ToolOutput) else ToolOutput(value)
+    if failures is not None:
+        if result.status == "success":
+            failures.discard(key)
+        else:
+            failures.add(key)
+    return result
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -803,6 +817,16 @@ class Selection:
     tools: dict[str, Tool] = field(default_factory=dict)
     sources: dict[str, tuple[str, int]] = field(default_factory=dict)
 
+    def offer(self, run_id: str) -> dict[str, Tool]:
+        """Keep the registered bindings, advertise only this execution's capabilities."""
+        tools = self.tools
+        for name, tool in self.tools.items():
+            if tool._available is not None and not tool._available(run_id):
+                if tools is self.tools:
+                    tools = tools.copy()
+                del tools[name]
+        return tools
+
     def select(
         self, groups: frozenset[str], names: frozenset[str], tools: dict[str, Tool]
     ) -> None:
@@ -831,6 +855,7 @@ class Policy:
     plan: RunPlan | None
     project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None
     reads: ReadCache | None
+    failures: set[str] | None
 
     @property
     def guarded(self) -> bool:
@@ -840,8 +865,11 @@ class Policy:
             or self.stop_tools is not None
         )
 
-    def available(self, name: str) -> bool:
-        return self.plan is not None or name in self.selection.tools
+    def accepts(self, call: ToolCall) -> bool:
+        """Consult the live directory and the host stop switch after any waits."""
+        return not self.closed() and (
+            self.plan is not None or call.name in self.selection.tools
+        )
 
     def closed(self) -> bool:
         return self.stop_tools is not None and self.stop_tools()
@@ -855,9 +883,9 @@ class Policy:
             and await self.permit(call) is not True
         ):
             raise Revoked
-        if dispatch and self.closed():
-            raise Revoked
         if self.current is not None and await self.current() is not True:
+            raise Revoked
+        if dispatch and call is not None and not self.accepts(call):
             raise Revoked
         self.check()
 

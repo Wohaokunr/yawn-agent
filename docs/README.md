@@ -1,10 +1,10 @@
 # YawnAgent 中文项目文档
 
-**本地候选** `0.7.0rc8`　　**公开预发布版** [`0.7.0rc7`](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
+**本地候选** `0.7.0rc9`　　**公开预发布版** [`0.7.0rc7`](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
 
 YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记忆、审批恢复和多成员协作能力。应用通过模型协议连接推理实现，并负责业务身份、持久化和最终交付。
 
-先运行[第一支团队](guide/README.md#第一支团队)，再看[自主协作迁移](releases/team-migration.md)。核心 wheel 已包含团队接口，配套示例位于仓库的 `examples/` 目录。
+先运行[第一次对话](guide/README.md#第一次对话)。多个输入按需求选[独立并发](guide/README.md#独立并发)、[显式收集](guide/README.md#多成员协作)或[自主协作](guide/README.md#第一支团队)。核心 wheel 已包含团队接口，配套示例位于仓库的 `examples/` 目录。
 
 ## 使用与设计
 
@@ -15,7 +15,7 @@ YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记�
 | [系统架构](architecture/overview.md) | 组件关系、模块职责、设计目标、对象所有权与系统边界 |
 | [运行生命周期](architecture/lifecycle.md) | 执行时序、方法调用、状态转换、预算判定、失败与提交语义 |
 | [API 参考与符号索引](api/README.md) | 构造签名、参数类型、对象属性、方法、返回值、异常和副作用 |
-| [版本迁移](releases/0.7.0rc7/migration.md) | 从 rc6 升级至 rc7 的行为与接口变化 |
+| [版本迁移](releases/0.7.0rc9/migration.md) | 从 rc7 或 rc8 升级至 rc9 的行为与接口变化 |
 
 rc5 的[工程验收](releases/0.7.0rc5/review.md)、[故障注入矩阵](releases/0.7.0rc5/interruptions.md)、[执行成本](performance/performance-rc5.md)和[恢复设计研究](research/recovery-rc5.md)分别记录结论、验证边界、原始样本及来源。
 
@@ -23,13 +23,13 @@ rc5 的[工程验收](releases/0.7.0rc5/review.md)、[故障注入矩阵](releas
 
 | 领域 | 主要接口 |
 | --- | --- |
-| [定义与会话](api/core.md) | `Agent`、`AgentSession`、`AgentRun` |
+| [定义与会话](api/core.md) | `Agent`、`AgentSession`、`AgentRun`、`SessionState` |
 | [模型与类型](api/model.md) | `Model`、`ModelRequest`、`Message`、`Reply`、`Structured` |
 | [预算、结果与事件](api/runtime.md) | `Budget`、`SharedBudget`、`AgentRound`、`AgentResult`、`Event`、`Receipt` |
 | [工具执行](api/tools.md) | `tool`、`Tool`、`Invocation`、`ToolContext`、`ToolOutput`、`ReadCache` |
 | [上下文与存储](api/context.md) | `ContextWindow`、`Results`、`anchored_window`、`compact_tools` |
 | [审批与恢复](api/recovery.md) | `Wait`、`Pending`、`WriteReceipt`、`Checkpoint` |
-| [协作与并发](api/team.md) | `Team`、`TeamSession`、`WorkerPool`、`ready_tasks`、`run_team` |
+| [协作与并发](api/team.md) | `WorkerPool`、`SessionGroup`、`Team`、`TeamSession`、`ready_tasks`、`run_team` |
 | [宿主扩展](api/host.md) | `RunPlan`、原生消息回填、参数解析与规范化 |
 
 ## 可选集成

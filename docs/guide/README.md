@@ -2,13 +2,14 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-本文使用 [0.7.0rc7 预发布版](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)。从 rc5 升级时，请先阅读[团队迁移说明](../releases/team-migration.md)。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+本文对应本地候选 `0.7.0rc9`。从 rc7 或 rc8 升级先看[接口迁移](../releases/0.7.0rc9/migration.md)。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
-**第一次用**，从[安装](#安装)和[第一支团队](#第一支团队)开始。需要了解单个成员的执行方式时再看[第一次对话](#第一次对话)。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
+**第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。独立的多份输入看[独立并发](#独立并发)，已有会话需要接纳决定看[多成员协作](#多成员协作)，负责人自主委派看[第一支团队](#第一支团队)。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
 | 我想做什么 | 从哪里开始 |
 | --- | --- |
-| 把目标交给成员，自主分工、退修并复核 | [第一支团队](#第一支团队) · [从旧代码迁移](../releases/team-migration.md) |
+| 同一份定义同时服务多个用户 | [第一次对话](#第一次对话) · [独立并发](#独立并发) |
+| 把目标交给成员，自主分工、退修并复核 | [第一支团队](#第一支团队) · [从旧代码迁移](../releases/0.7.0rc9/migration.md) |
 | 让助手记住上次对话，临时附上资料 | [管理会话和上下文](#管理会话和上下文) |
 | 让模型查库存，限制能查的商品 | [让模型调用工具](#让模型调用工具) |
 | 取得可以直接交给 Python 使用的对象 | [结构化回答和自动纠错](#结构化回答和自动纠错) |
@@ -30,8 +31,68 @@
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
 uv pip install --python $python .
-& $python -I -c "import yawn_agent as y; print(y.__file__, y.Team.run)"
+& $python -I -c "import yawn_agent as y; print(y.__file__, y.Agent.run)"
 ```
+
+## 第一次对话
+
+把下面的代码保存为 `demo.py`，执行 `& $python -I -X utf8 .\demo.py`。
+
+```python
+import asyncio
+from yawn_agent import Agent, ModelRequest, Reply
+
+class Echo:
+    async def complete(self, request: ModelRequest) -> Reply:
+        return Reply("收到：" + request.messages[-1].text)
+
+async def main():
+    agent = Agent(Echo())
+    answer = await agent.run("你好")
+    print(answer.text)
+    print(answer.reason, answer.committed, answer.rounds)
+
+asyncio.run(main())
+```
+
+```text
+收到：你好
+stop True 1
+```
+
+`Echo.complete` 收到一组消息，返回一条 `Reply`。这里的“收到”由示例自己拼接，换成真正的模型后，调用会话的方式相同。脚本用 `asyncio.run` 启动事件循环。在已有异步应用中直接 `await agent.run(...)` 即可。
+
+| 对象 | 生命周期 | 什么时候需要它 |
+| --- | --- | --- |
+| `Agent` | 一份可复用的定义 | 配置模型、指令、工具和默认预算 |
+| `AgentSession` | 同一身份、同一可见范围内的一段对话 | 连续追问、保留历史、处理待审批任务 |
+| `AgentRun` | 一次执行，用完即结束 | 需要流式输出、纠偏或异常现场时，先取 `run = chat.turn()` |
+| `AgentResult` | 一次执行的结果 | 看正文、校验后的值、结束原因、提交情况和累计消耗 |
+
+一次独立问答用 `await agent.run(text)`。追问、审批或写入先保留 `chat = agent.session()`，每轮用 `await chat.run(text)`。结构化约束可只传给一轮，例如 `await chat.run(text, output=Order)`。需要持有执行对象时，改用 `run = chat.turn()` 和 `await run.run(text)`。同一会话一次只能执行一个任务。并发服务多个用户时，为各自的身份和可见范围创建独立会话。
+
+## 独立并发
+
+独立输入需要限流并按输入顺序返回时，用 `WorkerPool.map`。每个键对应一次 `work(value)`，键也用于该池的并发限制。下面复用同一个定义，两次执行各有自己的临时历史。
+
+```python
+import asyncio
+from yawn_agent import Agent, Reply, WorkerPool
+
+class Echo:
+    async def complete(self, request):
+        return Reply(request.messages[-1].text)
+
+async def main():
+    agent = Agent(Echo())
+    pool = WorkerPool(lambda: (2, 1))
+    replies = await pool.map(agent.run, {"甲": "苹果", "乙": "梨"})
+    assert [(k, r.text) for k, r in replies.items()] == [("甲", "苹果"), ("乙", "梨")]
+
+asyncio.run(main())
+```
+
+若任务抛出异常，`map` 会清理其余工作后向上抛出。正常返回的 `AgentResult` 即使未完成也是一个值。需要保存追问、审批或写入记录时，每个用户应保留自己的 `chat = agent.session(scope=...)`。若要独立保留各席位的失败、接纳或撤回某份决定，用 [SessionGroup](#多成员协作)。
 
 ## 第一支团队
 
@@ -47,10 +108,13 @@ def lookup() -> str:
     """查询本馆周末排班。"""
     return "9:00 至 17:00"
 
-source = Agent(name="资料员", instructions="只报告排班事实。", tools=[lookup], peers=[])
-writer = Agent(name="作者", instructions="撰稿并根据退稿意见修订。", peers=[source.name])
-editor = Agent(name="编辑", instructions="审稿，时间缺失就退修。", peers=[writer.name])
-team = Team(model=EditorialModel(), members=[editor, writer, source], leader=editor)
+source = Agent(name="资料员", instructions="只报告排班事实。", tools=[lookup])
+writer = Agent(name="作者", instructions="撰稿并根据退稿意见修订。")
+editor = Agent(name="编辑", instructions="审稿，时间缺失就退修。")
+team = Team(
+    [editor, writer, source], leader=editor, model=EditorialModel(),
+    peers={editor.name: [writer.name], writer.name: [source.name]},
+)
 
 def trace(event):
     if event.kind == "request":
@@ -67,7 +131,7 @@ print(result.reason, result.text)
 stop 周末开放时间为9:00 至 17:00。
 ```
 
-`peers` 只规定可以联系谁。空列表禁止主动求助，省略时可以联系同队其他人。添加一位成员时，将它加入 `members`，并将它的名字加入需要联系它的成员的 `peers`。可用 `description` 公开说明能力，私有指令留在 `instructions`。模型根据工具目录决定何时向谁提问。离线模型的决策是预设的，换成自己的 `Model` 即可尝试其他任务。给个别成员指定 `model=` 可以覆盖默认模型。
+`Team(..., peers=...)`按发起者列出可以主动联系的人。上例中编辑能找作者，作者能找资料员，资料员没有出边。省略整份映射时每人可联系同队其他人。显式提供映射时缺少的行等同于空列表。`allowed_tools` 对成员的工具也使用这一规则。两份授权相互独立。可用 `description` 公开说明能力，私有指令留在 `instructions`。模型根据工具目录决定何时向谁提问。离线模型的决策是预设的，换成自己的 `Model` 即可尝试其他任务。给个别成员指定 `model=` 可以覆盖默认模型。
 
 每次 `team.run` 从空白会话开始。连续追问同一项目时保留 `thread = team.session()`，再调用 `await thread.run(...)`。写工具也使用显式会话，方便审批和对账。只要答复时读 `result.text`，正式交付前检查 `result.completed` 和 `result.committed`。可选 `check` 接收负责人候选结果，返回 `None` 通过，返回非空原因则得到 `blocked`。出现执行错误时查看 `reason` 和 [事件](../api/team.md#teamsessionrun)。普通模型回复不能证明业务条件已满足。
 
@@ -77,44 +141,6 @@ stop 周末开放时间为9:00 至 17:00。
 ```
 
 [通知示例](../../examples/editorial.py)要求真实查询排班后才能验收。[潮闸示例](../../examples/level.py)让程序和试玩并行评估，工期缩短后程序自行向美术核验资源。尝试把 `asset` 设为空字符串，或调整 `reuse`。最终结果会核对实际报价、试玩结论和工期。使用 `Structured` 限制美术只能交付布尔结论，资源编号保留在美术会话中。
-
-## 第一次对话
-
-把下面的代码保存为 `demo.py`，执行 `& $python -I -X utf8 .\demo.py`。
-
-```python
-import asyncio
-from yawn_agent import Agent, ModelRequest, Reply
-
-class Echo:
-    async def complete(self, request: ModelRequest) -> Reply:
-        return Reply("收到：" + request.messages[-1].text)
-
-async def main():
-    agent = Agent(Echo())
-    chat = agent.session()
-    answer = await chat.run("你好")
-    print(answer.text)
-    print(answer.reason, answer.committed, answer.rounds)
-
-asyncio.run(main())
-```
-
-```text
-收到：你好
-stop True 1
-```
-
-`Echo.complete` 收到一组消息，返回一条 `Reply`。这里的“收到”由示例自己拼接，换成真正的模型后，调用会话的方式相同。脚本用 `asyncio.run` 启动事件循环。在已有异步应用中直接 `await chat.run(...)` 即可。
-
-| 对象 | 生命周期 | 什么时候需要它 |
-| --- | --- | --- |
-| `Agent` | 一份可复用的定义 | 配置模型、指令、工具和默认预算 |
-| `AgentSession` | 同一身份、同一可见范围内的一段对话 | 连续追问、保留历史、处理待审批任务 |
-| `AgentRun` | 一次执行，用完即结束 | 需要流式输出、纠偏或异常现场时，先取 `run = chat.turn()` |
-| `AgentResult` | 一次执行的结果 | 看正文、校验后的值、结束原因、提交情况和累计消耗 |
-
-日常对话用 `await chat.run(text)`。需要持有执行对象时，改用 `run = chat.turn()` 和 `await run.run(text)`。同一会话一次只能执行一个任务。并发服务多个用户时，为各自的身份和可见范围创建独立会话。
 
 ## 接入模型服务
 
@@ -151,7 +177,7 @@ async def main():
 asyncio.run(main())
 ```
 
-团队接入时，在同一个上下文内将第一节的 `EditorialModel()` 换成 `model`，在 `async main()` 内用 `await team.run(...)`。外部传入的模型由其创建者负责关闭。长期运行的应用可以在启动时创建客户端，在应用关闭时退出上下文。复用客户端和 Agent，每段对话单独创建会话。客户端必须在所有使用它的任务结束后再关闭。
+团队接入时，在同一个上下文内将[第一支团队](#第一支团队)里的 `EditorialModel()` 换成 `model`，在 `async main()` 内用 `await team.run(...)`。外部传入的模型由其创建者负责关闭。长期运行的应用可以在启动时创建客户端，在应用关闭时退出上下文。复用客户端和 Agent，每段对话单独创建会话。客户端必须在所有使用它的任务结束后再关闭。
 
 已有自己的模型客户端时，只需实现第一节的 `complete` 接口。按照 `request.messages` 的顺序发送消息，使用本次 `request.tools`，遵守输出上限。排队后和每次重试前重新检查可选的 `await request.current()`，失去授权就停止发送。通过 `Reply` 或 `ModelError` 上报本次调用中所有尝试的实际用量。未获得的计数保留 `None`。完整的翻译示例见[推理适配器](../../integrations/yawn-agent-inference/README.md)。
 
@@ -449,7 +475,7 @@ unknown 1
 
 ## 保存和恢复
 
-当前检查点使用格式 3。请先用原版本完成或对账旧待办。恢复后按 `session.recovery` 确定下一步，参见[迁移说明](../releases/0.7.0rc7/migration.md)。
+当前检查点使用格式 3。请先用原版本完成或对账旧待办。恢复后按 `session.recovery` 确定下一步，参见[迁移说明](../releases/0.7.0rc9/migration.md)。
 
 先分清两种数据。`chat.snapshot()` 保存已提交会话和待办的标识。`chat.checkpoint` 保存未完成任务的执行位置、审批项、已用额度和写入凭据。只有会话快照时，无法继续一个待审批任务。
 
@@ -564,11 +590,11 @@ asyncio.run(main())
 
 ## 多成员协作
 
-如果业务明确要求收集指定席位的决定，使用 `Team(sessions)` 直接编排。下面让仓库和客服各自审核一笔预订。假设客服拿到的报价版本已经过期，应用只接受仓库的决定。两次推理都应计费。
+如果业务明确要求收集指定席位的决定，使用 `SessionGroup(sessions)` 直接编排。下面让仓库和客服各自审核一笔预订。假设客服拿到的报价版本已经过期，应用只接受仓库的决定。两次推理都应计费。
 
 ```python
 import asyncio
-from yawn_agent import Agent, Budget, Message, Reply, SharedBudget, Team, WorkerPool
+from yawn_agent import Agent, Budget, Message, Reply, SharedBudget, SessionGroup, WorkerPool
 
 class Reviewer:
     async def complete(self, request):
@@ -580,13 +606,13 @@ class Reviewer:
 async def main():
     account = SharedBudget(Budget(rounds=4, tokens=20))
     agent = Agent(Reviewer())
-    team = Team(
+    group = SessionGroup(
         {name: agent.session(scope=f"shop:{name}", shared=account)
          for name in ("仓库", "客服")},
         pool=WorkerPool(lambda: (2, 1), max_waiting=8),
     )
-    await team.tell("订单 42，蓝色笔 2 支")
-    await team.tell("内部库存 12 支", to=["仓库"])
+    await group.tell("订单 42，蓝色笔 2 支")
+    await group.tell("内部库存 12 支", to=["仓库"])
 
     views = {"仓库": (5, "库存表第 5 版"), "客服": (2, "报价表第 2 版")}
     latest = {"仓库": 5, "客服": 3}
@@ -598,7 +624,7 @@ async def main():
         accepted[name] = result.text
         return None
 
-    results = await team.collect(
+    results = await group.collect(
         {"仓库": "能发货吗？", "客服": "报价有效吗？"},
         context=lambda name: (Message("user", views[name][1]),),
         on_result=accept,
@@ -607,7 +633,7 @@ async def main():
     for name, result in results.items():
         print(name, result.reason, result.committed)
     print(accepted, account.tokens)
-    assert [m.text for m in team["客服"].messages] == ["订单 42，蓝色笔 2 支"]
+    assert [m.text for m in group["客服"].messages] == ["订单 42，蓝色笔 2 支"]
 
 asyncio.run(main())
 ```
@@ -620,13 +646,13 @@ asyncio.run(main())
 
 客服仍持有之前收到的公共订单。过期的决定没有写入它的记忆。下一步只需更新客服的资料并单独向它提问。
 
-**传递信息。** `tell` 默认广播给当前成员。定向发送用 `to=["仓库"]`。空闲成员直接记入历史，运行中的成员收到补充消息，返回字典只包含后者的回执。对频繁更新的资料，使用 `context` 按成员生成获准查看的临时内容。`team.join(name, session)` 添加空闲会话，`team.leave(name)` 让成员退出。同名重入要重新绑定授权与资料。
+**传递信息。** `tell` 默认广播给当前成员。定向发送用 `to=["仓库"]`。空闲成员直接记入历史，运行中的成员收到补充消息，返回字典只包含后者的回执。对频繁更新的资料，使用 `context` 按成员生成获准查看的临时内容。`group.join(name, session)` 添加空闲会话，`group.leave(name)` 让成员退出。同名重入要重新绑定授权与资料。
 
 **接受决定。** 无需逐份提交时可以省略 `on_result`，框架在汇总复核后提交通过的回答。提供回调时，先判断 `reason`，回调也会收到失败结果。对成功回答，同步返回 `None` 表示接受，`False` 表示拒绝并撤销本轮记忆，`True` 表示接受且已经实际交付。不能用 `async def` 实现这个回调。拒绝回答不会退还模型费用，也不会撤销写工具的外部操作。
 
 **控制并发。** 示例的池允许总共 2 个任务、同一键 1 个任务，最多另排队 8 个。对同一成员的任务应顺序提交。带 token 总额的共享账户会串行核算模型请求，以免并发花掉同一份余额。`timeout` 覆盖排队、执行和回调前复核，汇总复核另有一个等长窗口。同步回调和取消清理可能让实际等待更久。
 
-**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`team.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `team.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](../api/team.md)。
+**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`group.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `group.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](../api/team.md)。
 
 ## 接入已有应用
 
@@ -675,6 +701,8 @@ asyncio.run(main())
 
 | 看到的现象 | 建议操作 |
 | --- | --- |
+| `recovery == "discard"` | 确认已无未知写入，放弃旧引用或只供对账的凭据，重读状态 |
+| `recovery == "clear"` | 会话代次已失效。核对宿主权限后清空，身份改变时另建会话 |
 | `stop` | 普通会话检查 `committed`，结构化任务取 `require()`。平台送达另行确认 |
 | `stopped` | 工具要求停止。核实工具结果和业务状态，可能没有最终助手消息 |
 | `waiting` 或 `paused` | 检查 `waiting` 和检查点，用新一次执行恢复同一任务 |
@@ -726,4 +754,4 @@ asyncio.run(main())
 | 多轮讨论与定向交接 | [roundtable.py](../../examples/roundtable.py) |
 | 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../../examples/werewolf.py) |
 
-狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc7 迁移说明](../releases/0.7.0rc7/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。
+狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc9 迁移说明](../releases/0.7.0rc9/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。

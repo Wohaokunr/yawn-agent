@@ -107,7 +107,7 @@ async def measure(root):
 
     peer = Peer()
     peers = {k: ya.Agent(peer).session(scope=k, history_chars=700) for k in "ABCDE"}
-    team = ya.Team(peers)
+    team = ya.SessionGroup(peers)
     samples = []
     for i in range(100):
         start = clock()

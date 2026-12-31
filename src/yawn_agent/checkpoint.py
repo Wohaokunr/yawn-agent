@@ -17,6 +17,7 @@ from .tools import unique_json_fields
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
+    from .budget import SharedBudget
     from .tools import Structured, Tool
 
 
@@ -228,6 +229,32 @@ class Checkpoint(Totals):
     reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
 
+    def _check_owner(
+        self, scope: str, shared: SharedBudget | None, parent_id: str = ""
+    ) -> None:
+        """Reject a different owner or an account older than this task's own spend."""
+        if (
+            self._spent
+            or self.reconciliation_only
+            or self.scope != scope
+            or self.shared_id != (shared.id if shared else "")
+            or self.parent_id != parent_id
+        ):
+            raise ValueError("Missing or mismatched checkpoint")
+        if shared is None:
+            return
+        # Denials and cache hits occupy local positions without a shared charge.
+        reserved = sum(p.wait.kind == "external" for p in self.waiting)
+        if (
+            shared.rounds < self.rounds
+            or shared.calls < self.dispatched + reserved
+            or (
+                shared.tokens is not None
+                and (self.tokens is None or shared.tokens < self.reported_tokens)
+            )
+        ):
+            raise ValueError("Shared account predates the checkpoint")
+
     def _detach(self, external_writes: frozenset[str]) -> Checkpoint | None:
         """Withdraw the transcript and grant, retaining only host operation IDs and costs."""
         if self._spent:
@@ -276,7 +303,7 @@ class Checkpoint(Totals):
             raise ValueError("Stale checkpoint")
         object.__setattr__(self, "_spent", True)
 
-    def resolved(self, outcome: Literal["success", "not_executed"]) -> Checkpoint:
+    def _resolved(self, outcome: Literal["success", "not_executed"]) -> Checkpoint:
         last = self.writes[-1]
         if last.status != "unknown" or outcome not in ("success", "not_executed"):
             raise ValueError("Expected a verified outcome")
@@ -307,8 +334,6 @@ class Checkpoint(Totals):
         self, answers: Mapping[str, bool | str], cap: Budget, inference_only: bool
     ) -> tuple[Pending, ...]:
         """Check outstanding obligations before changing ownership."""
-        if self._spent or self.reconciliation_only:
-            raise ValueError("Missing or mismatched checkpoint")
         if cap.seconds is not None and self.elapsed >= cap.seconds:
             raise asyncio.TimeoutError
         external = any(p.wait.kind == "external" for p in self.waiting)

@@ -31,9 +31,9 @@ from yawn_agent import (
     ModelError,
     ModelRequest,
     Reply,
+    SessionGroup,
     SharedBudget,
     Structured,
-    Team,
 )
 
 ROLES = ("狼人", "狼人", "预言家", "守卫", "村民", "村民", "村民")
@@ -216,7 +216,7 @@ class Village:
                 and (not live or save is None or save.current())
             )
 
-        self.team = Team(
+        self.team = SessionGroup(
             {
                 i: Agent(
                     self if save else model,

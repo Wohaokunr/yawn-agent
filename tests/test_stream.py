@@ -80,6 +80,22 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((run.result.reason, run.result.committed), ("cancelled", False))
         self.assertEqual((await session.run("retry")).text, "complete")
 
+    async def test_disconnecting_while_terminal_event_waits_for_capacity(self):
+        model = Flood()
+        session = Agent(model).session()
+        run = session.turn()
+
+        async def disconnect():
+            async with run.stream("start"):
+                await model.busy.wait()
+                self.assertTrue(run._stream.full())
+                run.steer(kind="cancel")
+                await model.released.wait()
+
+        await asyncio.wait_for(disconnect(), 1)
+        self.assertEqual(run.result.reason, "cancelled")
+        self.assertFalse(session.busy or session.messages)
+
     async def test_early_disconnect_after_write_preserves_receipt(self):
         effects = []
 

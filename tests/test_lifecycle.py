@@ -262,7 +262,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(model.requests[-1].tools)
 
     async def test_partial_batch_resume_once_bound_and_no_private_continuation(self):
-        from yawn_agent import AgentSession, Checkpoint, Wait
+        from yawn_agent import Checkpoint, SessionState, Wait
 
         effects = []
 
@@ -278,7 +278,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         agent = Agent(
             model, (tool(write, writes=True),), Budget(rounds=2, tokens=6, tool_calls=4)
         )
-        session = AgentSession()
+        session = SessionState()
 
         def review(item):
             if n := item.arguments["n"]:
@@ -311,7 +311,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                 return True
             return False
 
-        session = AgentSession(checkpoint=Checkpoint.load(exported, claim))
+        session = SessionState(checkpoint=Checkpoint.load(exported, claim))
         with self.assertRaises(ValueError):
             Checkpoint.load(exported, claim)
         remaining = await run().resume({c.id: "received"})
@@ -330,7 +330,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             await run().resume({a.id: True})
 
     async def test_resource_change_invalidates_confirmation_and_clear_revokes(self):
-        from yawn_agent import AgentSession, Wait
+        from yawn_agent import SessionState, Wait
 
         @tool
         def save():
@@ -338,7 +338,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
         call = Reply(tool_calls=(ToolCall("x", "save", "{}"),))
         agent = Agent(Model(call, call, call, Reply("refused")), (save,))
-        session = AgentSession()
+        session = SessionState()
 
         def run(version):
             return AgentRun(
@@ -355,7 +355,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await run("v2").resume({pending.id: False})).text, "refused")
 
     async def test_pause_at_dispatch_does_not_run_stale_action(self):
-        from yawn_agent import AgentSession
+        from yawn_agent import SessionState
 
         @tool
         def save():
@@ -369,7 +369,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             (save,),
             Budget(rounds=2, tokens=5),
         )
-        session = AgentSession()
+        session = SessionState()
 
         async def permit(call):
             run.steer(kind="pause")
@@ -506,7 +506,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_after_write_dispatch_requires_reconciliation(self):
         import asyncio
 
-        from yawn_agent import AgentSession
+        from yawn_agent import SessionState
 
         entered = asyncio.Event()
 
@@ -518,7 +518,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             Reply(tool_calls=(ToolCall("op", "write", "{}"),)), Reply("verified")
         )
         agent = Agent(model, (tool(write, writes=True),))
-        session = AgentSession()
+        session = SessionState()
         task = asyncio.create_task(AgentRun(agent, session).run("write"))
         await entered.wait()
         task.cancel()
@@ -602,7 +602,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_clear_cancels_queued_request_before_send(self):
         import asyncio
 
-        from yawn_agent import AgentSession
+        from yawn_agent import SessionState
 
         queued, release = asyncio.Event(), asyncio.Event()
         sent = []
@@ -615,7 +615,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                     sent.append(True)
                 return Reply("ok")
 
-        session = AgentSession()
+        session = SessionState()
         run = AgentRun(Agent(Queued()), session, current=AsyncMock(return_value=True))
         task = asyncio.create_task(run.run("private"))
         await queued.wait()
@@ -672,7 +672,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((effects, result.reason), ([], "revoked"))
 
     async def test_fresh_call_id_does_not_repeat_a_settled_write_after_resume(self):
-        from yawn_agent import AgentSession, Checkpoint, Wait
+        from yawn_agent import Checkpoint, SessionState, Wait
 
         effects = []
 
@@ -699,7 +699,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         (request,) = (await run.run("save")).waiting
         assert run.session.checkpoint is not None
         data = run.session.checkpoint.dumps(lambda _: True)
-        session = AgentSession(checkpoint=Checkpoint.load(data, lambda *_: True))
+        session = SessionState(checkpoint=Checkpoint.load(data, lambda *_: True))
         resumed = AgentRun(agent, session, review=review)
         self.assertEqual((await resumed.resume({request.id: True})).text, "done")
         self.assertEqual(effects, [1, 2])

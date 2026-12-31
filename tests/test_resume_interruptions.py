@@ -457,7 +457,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         self.assertEqual(account.calls, 1)
 
     async def test_leave_with_prior_unknown_and_answered_later_external(self):
-        from yawn_agent import Team, ToolOutput
+        from yawn_agent import SessionGroup, ToolOutput
 
         model = AsyncMock()
         model.complete.return_value = Reply(
@@ -473,7 +473,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
             )
 
         session = Agent(model, [tool(write, writes=True)]).session(review=review)
-        team = Team({"member": session})
+        team = SessionGroup({"member": session})
         a, b = (await session.run("go")).waiting
         result = await session.resume({a.id: True, b.id: "private"})
         operation = result.writes[-1].id

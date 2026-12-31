@@ -24,8 +24,8 @@ from yawn_agent import (
     ModelError,
     ModelRequest,
     Reply,
+    SessionGroup,
     SharedBudget,
-    Team,
     ToolCall,
     WorkerPool,
     tool,
@@ -44,7 +44,7 @@ SPEAKERS = {
 }
 
 
-async def discuss(team: Team[str], requirement: str) -> None:
+async def discuss(team: SessionGroup[str], requirement: str) -> None:
     """两人独立评审，只有策划收到两份意见。"""
 
     def prompt(step: str, **facts: str) -> str:
@@ -74,7 +74,7 @@ async def workshop(model: Model, requirement: str, *, once: bool) -> None:
         prompt = f"你是游戏{name}。{role}结合之前的讨论，用中文发言，不超过100字。"
         agent = Agent(model, instructions=prompt, budget=Budget(rounds=1, seconds=90))
         sessions[name] = agent.session(scope=name)
-    team = Team(sessions)
+    team = SessionGroup(sessions)
 
     focus = "防守"
     while requirement:

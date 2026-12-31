@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from yawn_agent import Agent, AgentRun, AgentSession, Message, ModelRequest, ToolCall
+from yawn_agent import Agent, AgentRun, Message, ModelRequest, SessionState, ToolCall
 from yawn_inference import Client, Delta, Endpoint, Request
 
 from yawn_agent_inference import InferenceModel, provider_reply, translate
@@ -66,7 +66,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         class Transport:
             complete = send
 
-        session = AgentSession()
+        session = SessionState()
         async with Client(
             {"default": Route("m", "https://example.invalid", "key")},
             transport=Transport(),
@@ -87,7 +87,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         async def record(text):
             seen.append(text)
 
-        run = AgentRun(Agent(InferenceModel(client)), AgentSession(), on_text=record)
+        run = AgentRun(Agent(InferenceModel(client)), SessionState(), on_text=record)
         result = await run.run("hello")
         self.assertEqual(seen, ["hello", " world"])
         self.assertEqual((result.text, result.tokens), ("hello world", 7))
@@ -103,7 +103,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         async def current():
             return not seen
 
-        session = AgentSession()
+        session = SessionState()
         run = AgentRun(
             Agent(InferenceModel(client)), session, current=current, on_text=record
         )
@@ -161,7 +161,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             ToolSpec("read", "read", {"type": "object"}), AsyncMock(return_value="ok")
         )
         agent = Agent(model, (tool,))
-        session = AgentSession(retain_continuations=True)
+        session = SessionState(retain_continuations=True)
         await AgentRun(agent, session).run("query")
         await AgentRun(agent, session).run("more")
         assert create.await_args is not None
