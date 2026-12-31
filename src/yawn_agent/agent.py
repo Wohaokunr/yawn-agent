@@ -515,7 +515,7 @@ class AgentRun(Generic[T]):
         )
         return sha256(repr(signature).encode()).hexdigest()
 
-    def _snapshot(self) -> Checkpoint:
+    def _snapshot(self, *, handoff: bool = False) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
         operations = batch.remaining(self.calls) if batch else ()
@@ -524,6 +524,12 @@ class AgentRun(Generic[T]):
             if batch
             else ()
         )
+        if waiting and self.shared and not handoff:
+            # Until claim succeeds, a new external proposal is not a handoff.
+            claimed = {p.id for p in self._resume.waiting} if self._resume else set()
+            waiting = tuple(
+                p for p in waiting if p.wait.kind != "external" or p.id in claimed
+            )
         if waiting and isinstance(self.agent, Agent) and self.agent.project:
             # An interrupted authorization cannot run the projector or persist
             # its raw input. The host already owns the result under this ID.
@@ -605,12 +611,6 @@ class AgentRun(Generic[T]):
         if self._control() == "cancel":
             return self._result("cancelled")
         if self._redirect():
-            # Requests hidden by steering have not been handed to the host.
-            # Regenerate them under live policy on the next resume.
-            if batch and self.shared:
-                for p in waiting:
-                    if not self._resume or p not in self._resume.waiting:
-                        batch.answers.pop(p.call.id)
             waiting = ()
         self._check_time()
         if self.shared and waiting:
@@ -620,7 +620,7 @@ class AgentRun(Generic[T]):
                     self._resume and p in self._resume.waiting
                 ):
                     self.shared.claim(1)
-        state = self._snapshot()
+        state = self._snapshot(handoff=bool(waiting))
         self.session.checkpoint = state
         if self.persist:
             self._stage("persist")

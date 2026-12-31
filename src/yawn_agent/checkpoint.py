@@ -173,7 +173,7 @@ class Checkpoint:
             replace(w, call=ToolCall(w.id, "", "{}"), key="", reference="")
             for w in self.writes
         )
-        writes += tuple(
+        received = tuple(
             WriteReceipt(
                 ToolCall(p.id, "", "{}"), self.rounds - 1, "", "success", id=p.id
             )
@@ -182,6 +182,10 @@ class Checkpoint:
             and p.wait.kind == "external"
             and (p.redeliver or isinstance(p.answer, str))
         )
+        # Reconciliation always addresses the single trailing unknown.
+        if received:
+            at = len(writes) - int(bool(writes) and writes[-1].status == "unknown")
+            writes = (*writes[:at], *received, *writes[at:])
         return replace(
             self,
             id=uuid4().hex,

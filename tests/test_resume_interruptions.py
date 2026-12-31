@@ -221,3 +221,60 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         self.assertEqual(session.checkpoint.history[0].text, "keep")
         self.assertEqual((await session.resume()).text, "ok")
         model.complete.assert_awaited_once()
+
+    async def test_pause_before_external_handoff_does_not_forge_a_paid_slot(self):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "write", "{}"),)),
+            Reply("ok"),
+        ]
+        account = SharedBudget(Budget(tool_calls=1))
+
+        def write():
+            self.fail()
+
+        def review(_):
+            if not run.result:
+                run.steer(kind="pause")
+            return Wait("external", "result", "1")
+
+        session = Agent(model, [tool(write, writes=True)]).session(
+            shared=account, review=review
+        )
+        run = session.turn()
+        self.assertEqual((await run.run("go")).reason, "paused")
+        self.assertFalse(session.checkpoint.waiting or account.calls)
+        (p,) = (await session.resume()).waiting
+        self.assertEqual(account.calls, 1)
+        await session.resume({p.id: "saved"})
+        self.assertEqual(account.calls, 1)
+
+    async def test_leave_with_prior_unknown_and_answered_later_external(self):
+        from yawn_agent import Team, ToolOutput
+
+        model = AsyncMock()
+        model.complete.return_value = Reply(
+            tool_calls=tuple(ToolCall(k, "write", "{}") for k in "ab")
+        )
+
+        def write():
+            return ToolOutput("verify", status="interrupted")
+
+        def review(i):
+            return Wait(
+                "confirm" if i.call.id == "a" else "external", "result", i.call.id
+            )
+
+        session = Agent(model, [tool(write, writes=True)]).session(review=review)
+        team = Team({"member": session})
+        a, b = (await session.run("go")).waiting
+        result = await session.resume({a.id: True, b.id: "private"})
+        operation = result.writes[-1].id
+        team.leave("member")
+        body = session.checkpoint.dumps(lambda _: True)
+        self.assertNotIn("private", body)
+        session.checkpoint = Checkpoint.load(body, lambda *_: True)
+        self.assertEqual(session.uncertain.id, operation)
+        self.assertEqual(session.checkpoint.writes[0].id, b.id)
+        session.reconcile(operation, outcome="success")
+        self.assertIsNone(session.uncertain)
