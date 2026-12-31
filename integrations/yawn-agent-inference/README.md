@@ -14,6 +14,8 @@ A local rejection before the first attempt consumes one agent round and zero mod
 
 When only some attempts reported a total, `Reply.tokens` or `ModelError.tokens` remains `None`. The adapter forwards their known subtotal in `reported_tokens`. A missing total still prevents further inference under a token cap. The agent adds the exact count when available, otherwise the lower bound, to the task's cumulative `AgentResult.reported_tokens`.
 
+One protocol exception applies without a token cap. If the endpoint retries an unsupported `tool_choice`, both sends count toward `attempts`, while usage comes from the accepted response. Any separate charge for the protocol rejection requires verification with the provider. A token cap disables this fallback.
+
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
 ## Streaming
