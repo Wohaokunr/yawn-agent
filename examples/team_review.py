@@ -271,13 +271,10 @@ class Project:
                 report = self.expected()
                 if not report:
                     return role, None
-                output = (
-                    Structured(Report, repairs=0)
-                    if role == "writer"
-                    else Structured(Review, repairs=0)
-                )
-                member = self.lead.child(Agent(model, output=output))
                 if role == "writer":
+                    member = self.lead.child(
+                        Agent(model, output=Structured(Report, repairs=0))
+                    )
                     text = json.dumps(
                         {
                             "goal": goal,
@@ -287,6 +284,9 @@ class Project:
                         }
                     )
                 else:
+                    member = self.lead.child(
+                        Agent(model, output=Structured(Review, repairs=0))
+                    )
                     draft = done["writer"]
                     text = json.dumps(
                         {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0rc5 — local candidate
+
+- Claim submitted answers before any interruptible recovery work. Checkpoint format 2 retains the unprocessed batch, protects raw external results and accounts for noncontiguous parallel starts.
+- Report live recovery actions, cumulative known usage, structured validation failures and run IDs. Share repeat handling across serial and parallel tools.
+- Support configured tool decorators and asynchronous result projections. Join file writers on cancellation. Recheck delayed stream delivery.
+- Reserve queued members across teams, protect current notices and fence replaced Werewolf saves with format v4. Bound formatting of native chat windows.
+- Use adapter 0.7.0rc3 and yawn-inference 0.1.14 for partial retry accounting. See [migration](docs/releases/0.7.0rc5/migration.md) and [engineering review](docs/releases/0.7.0rc5/review.md).
+
 ## 0.7.0rc4 — local candidate
 
 - Recheck local and shared offers at model and tool admission. Settle known costs even on a late refusal. Time spent in validation and approval counts.
