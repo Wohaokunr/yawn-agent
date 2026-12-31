@@ -19,10 +19,26 @@ from yawn_agent_inference import (
     replay_batch,
     reply,
     translate,
+    usage_fields,
 )
 
 
 class MappingTests(unittest.TestCase):
+    def test_attempts_distinguish_not_sent_from_missing_usage(self):
+        self.assertEqual(usage_fields({}, attempts=0)["tokens"], 0)
+        self.assertIsNone(usage_fields({})["tokens"])
+        partial = usage_fields({"reported_tokens": 3, "prompt_tokens": 2}, attempts=2)
+        self.assertEqual(
+            partial,
+            dict(
+                attempts=2,
+                tokens=None,
+                reported_tokens=3,
+                input_tokens=2,
+                output_tokens=None,
+            ),
+        )
+
     def test_output_limit_and_reported_token_categories_are_independent(self):
         messages = (Message("user", "question"),)
         for remaining, limit, expected in (

@@ -135,16 +135,19 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
     )
 
 
-class _Counts(TypedDict):
+class UsageFields(TypedDict):
+    attempts: int | None
     tokens: int | None
     reported_tokens: int
     input_tokens: int | None
     output_tokens: int | None
 
 
-def _counts(usage: dict[str, int], *, attempts: int | None = None) -> _Counts:
+def usage_fields(usage: dict[str, int], *, attempts: int | None = None) -> UsageFields:
+    """Map a transport report without treating missing measurements as zero."""
     missing = 0 if attempts == 0 and not usage else None
     return {
+        "attempts": attempts,
         "tokens": usage.get("total_tokens", missing),
         "reported_tokens": usage.get("reported_tokens", 0),
         "input_tokens": usage.get("prompt_tokens", missing),
@@ -158,7 +161,7 @@ def reply(value: Completion) -> Reply:
         tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls),
         value.finish,
         continuation=value.continuation,
-        **_counts(value.usage),
+        **usage_fields(value.usage),
     )
 
 
@@ -209,10 +212,10 @@ class InferenceModel:
                 result = await collect_stream(stream, on_text=on_text)
             return replace(reply(result), attempts=attempts)
         except InferenceError as exc:
-            counts = _counts(exc.usage, attempts=attempts)
+            counts = usage_fields(exc.usage, attempts=attempts)
             if exc.kind in {"budget", "usage_missing"}:
-                return Reply("", (), finish=exc.kind, attempts=attempts, **counts)
-            raise ModelError(exc.kind, attempts=attempts, **counts) from exc
+                return Reply("", (), finish=exc.kind, **counts)
+            raise ModelError(exc.kind, **counts) from exc
         except ModelError as exc:
             exc.attempts = attempts
             if not attempts and all(
@@ -229,8 +232,7 @@ class InferenceModel:
                 raise
             raise ModelError(
                 "timeout",
-                attempts=attempts,
-                **_counts(self.client.usage, attempts=attempts),
+                **usage_fields(self.client.usage, attempts=attempts),
             ) from None
 
 
@@ -241,4 +243,6 @@ __all__ = [
     "replay_batch",
     "reply",
     "translate",
+    "UsageFields",
+    "usage_fields",
 ]
