@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from yawn_agent import (
     Agent,
@@ -60,7 +61,7 @@ class Move:
 
 
 LIMIT = Budget(rounds=120)
-SAVE_VERSION = 3
+SAVE_VERSION = 4
 RULE_HINTS = {
     "candidate": ("$.target", "请从当前候选中选择一个座位号。"),
     "silent": ("$.speech", "当前阶段不能公开发言，请将 speech 留空。"),
@@ -86,14 +87,14 @@ class Save:
     """裁判独占私有存档。账本、规则、进度和变化的席位同事务提交。"""
 
     def __init__(self, path: Path, *, resume: bool = False):
-        self.path, self.revision = path, 0
+        self.path, self.revision = path, ""
         if resume and not path.is_file():
             raise ValueError("找不到存档")
         if not resume:
             path.touch(exist_ok=False)
             with closing(sqlite3.connect(path)) as db:
                 db.execute(
-                    "CREATE TABLE game(revision INTEGER PRIMARY KEY, state TEXT, usage TEXT)"
+                    "CREATE TABLE game(id INTEGER PRIMARY KEY, revision TEXT, state TEXT, usage TEXT)"
                 )
                 db.execute("CREATE TABLE seats(id INTEGER PRIMARY KEY, session TEXT)")
 
@@ -133,12 +134,16 @@ class Save:
             body = encode(
                 {k: v for k, v in state.items() if k not in {"seats", "partial"}}
             )
+        # 同路径重建游戏或恢复早期备份时，自增版本会与旧裁判持有的值重合。
+        revision = uuid4().hex
         with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
             if not self.revision:
-                db.execute("INSERT INTO game VALUES (1, ?, ?)", (body, usage))
+                db.execute(
+                    "INSERT INTO game VALUES (1, ?, ?, ?)", (revision, body, usage)
+                )
             elif not db.execute(
-                "UPDATE game SET revision=revision+1, state=coalesce(?,state), usage=? WHERE revision=?",
-                (body, usage, self.revision),
+                "UPDATE game SET revision=?, state=coalesce(?,state), usage=? WHERE revision=?",
+                (revision, body, usage, self.revision),
             ).rowcount:
                 raise ModelError("存档已被其他裁判接管")
             if state:
@@ -148,7 +153,7 @@ class Save:
                     "INSERT OR REPLACE INTO seats VALUES (?,?)",
                     ((i, encode(s)) for i, s in state["seats"].items()),
                 )
-        self.revision += 1
+        self.revision = revision
 
 
 class Village:
@@ -226,7 +231,11 @@ class Village:
                 for i in sorted(saved if resume else self.roles)
             }
         )
-        self.commit()  # 接管时推进版本，旧进程不能再提交。
+        if resume:
+            assert save
+            save.write(self.budget)  # 接管只推进版本和账本，席位内容未变。
+        else:
+            self.commit()
 
     @property
     def alive(self) -> set[int]:
@@ -295,7 +304,7 @@ class Village:
         if result.reason != "stop":
             return
         move = self.moves[seat] = result.require()
-        revision = self.save.revision if self.save else 0
+        revision = self.save.revision if self.save else ""
         if move.speech:
             self.public.append(f"{seat} 号质疑 {move.target} 号　{move.speech}")
         try:
@@ -370,8 +379,9 @@ class Village:
                 if not replay:
                     self.emit(self.public[-1])
 
-        self.phase = "投票"
-        self.commit()
+        if self.phase != "投票":
+            self.phase = "投票"
+            self.commit()
         votes = await self.team.collect(
             {i: f"第{self.day}天投票" for i in seats if i not in self.moves},
             output=lambda i: contract("投票", self.alive - {i}),
@@ -408,12 +418,13 @@ class Village:
             if not self.winner():
                 await self.council()
         winner = self.winner() or "平局"
-        if self.phase != "结束":
-            self.phase = "结束"
-            line = "五日未决，平局" if winner == "平局" else f"{winner}获胜"
-            self.public.append(line)
-            self.commit()
-            self.emit(line)
+        if self.phase == "结束":
+            return winner
+        self.phase = "结束"
+        line = "五日未决，平局" if winner == "平局" else f"{winner}获胜"
+        self.public.append(line)
+        self.commit()
+        self.emit(line)
         self.emit(
             "亮牌　" + "　".join(f"{i} 号{role}" for i, role in self.roles.items())
         )
@@ -551,7 +562,9 @@ async def main() -> None:
             destination=destination,
             timeout=args.timeout,
         )
-        if await game.play(args.pause_after) == "暂停":
+        if game.phase == "结束":
+            print(f"本局已结束，{game.public[-1]}")
+        elif await game.play(args.pause_after) == "暂停":
             print("已暂停，请用 --resume 续做。")
 
     if not args.live:

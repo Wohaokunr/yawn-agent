@@ -2,6 +2,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,54 @@ from examples.werewolf import Offline, Save, Village
 from yawn_agent import Message, ModelError, ModelRequest, Reply
 
 
+class AuditedGame(Village):
+    """Private synthetic audit of provider input and accepted decisions."""
+
+    def __init__(self, path: Path, stop: int = 0):
+        self.log = path.with_suffix(".jsonl")
+        self.stop = stop
+        resume = path.exists()
+        super().__init__(
+            Offline(7),
+            7,
+            lambda line: self.audit("emit", line),
+            save=Save(path, resume=resume),
+            resume=resume,
+        )
+
+    def audit(self, *row):
+        with self.log.open("a", encoding="utf-8") as out:
+            print(json.dumps(row), file=out)
+
+    async def complete(self, request):
+        reply = await super().complete(request)
+        self.audit("request", [(m.role, m.text) for m in request.messages])
+        return Reply(reply.content, tokens=3)
+
+    def record(self, seat, result):
+        super().record(seat, result)
+        self.audit("accepted", seat, self.team[seat].snapshot()["messages"])
+        if self.stop and self.phase == "投票" and len(self.moves) == self.stop:
+            print("ready", flush=True)
+            threading.Event().wait()
+
+
 class Werewolf(unittest.IsolatedAsyncioTestCase):
+    def test_recreated_path_does_not_restore_a_stale_owner(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "game.db"
+            first = Save(path)
+            stale = Village(Offline(1), 1, save=first)
+            path.rename(path.with_suffix(".old"))
+            second = Save(path)
+            current = Village(Offline(7), 7, save=second)
+            self.assertFalse(first.current())
+            with self.assertRaisesRegex(ModelError, "其他裁判"):
+                stale.commit()
+            self.assertTrue(second.current())
+            _, account = Save(path, resume=True).load()
+            self.assertEqual(account["id"], current.budget.id)
+
     async def test_interruption_on_either_side_of_first_speech_commit(self):
         reference = Village(Offline(7), 7, lambda _: None)
         await reference.play()
@@ -178,30 +226,43 @@ class Werewolf(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("狼队", str(history))
 
     async def test_process_loss_during_secret_ballot_and_stale_owner(self):
-        # Exit a disposable interpreter after five actual commits. No finally runs.
         script = """
-import asyncio, os, sys
+import asyncio, sys
 from pathlib import Path
-from examples.werewolf import Save, Village, Offline
-class Interrupt(Save):
-    def write(self, account, state=None):
-        super().write(account, state)
-        if state and state["phase"]=="投票" and len(state["moves"])==5:
-            os._exit(23)
-asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
+from tests.test_werewolf import AuditedGame
+asyncio.run(AuditedGame(Path(sys.argv[1]), int(sys.argv[2])).play())
 """
         with TemporaryDirectory() as folder:
             path = Path(folder) / "game.db"
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [sys.executable, "-c", script, str(path)],
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                timeout=15,
-            )
-            self.assertEqual(proc.returncode, 23, proc.stderr)
-            saved, account = Save(path, resume=True).load()
-            self.assertEqual((account["rounds"], len(saved["moves"])), (16, 5))
+            previous = {}
+            pending = []
+            for stop, expected in [(2, 16), (5, 20)]:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    script,
+                    str(path),
+                    str(stop),
+                    cwd=Path(__file__).resolve().parents[1],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                try:
+                    assert proc.stdout
+                    marker = await asyncio.wait_for(proc.stdout.readline(), 15)
+                    self.assertEqual(marker.strip(), b"ready")
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.wait()
+                saved, account = Save(path, resume=True).load()
+                self.assertEqual(account["rounds"], expected)
+                self.assertEqual(account["tokens"], 3 * expected)
+                self.assertEqual(len(saved["moves"]), stop)
+                self.assertTrue(previous.items() <= saved["moves"].items())
+                previous = saved["moves"]
+                pending.extend(set(saved["seats"]) - set(previous))
             self.assertFalse(any(line.startswith("投票") for line in saved["public"]))
             for seat, session in saved["seats"].items():
                 self.assertEqual(session["scope"], f"{account['id']}/seat/{seat}")
@@ -210,31 +271,15 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                 self.assertNotIn('"身份"', str(session))
                 self.assertNotIn("continuation", str(session))
 
-            class Resume(Offline):
-                async def complete(self, request):
-                    view = json.loads(request.messages[-1].text)
-                    if view["阶段"] == "投票" and view["第几天"] == 1:
-                        assert str(view["座位"]) not in saved["moves"]
-                    return await super().complete(request)
-
-            def restore():
-                return Village(
-                    Resume(7),
-                    7,
-                    lambda _: None,
-                    save=Save(path, resume=True),
-                    resume=True,
-                )
-
             with self.assertRaisesRegex(ValueError, "模型目标"):
                 Village(
-                    Resume(7),
+                    Offline(7),
                     7,
                     save=Save(path, resume=True),
                     resume=True,
                     destination="other",
                 )
-            stale, game = restore(), restore()
+            stale, game = AuditedGame(path), AuditedGame(path)
             assert stale.save
             with self.assertRaisesRegex(ValueError, "不可刷新"):
                 stale.save.load()
@@ -242,14 +287,46 @@ asyncio.run(Village(Offline(7),7,save=Interrupt(Path(sys.argv[1]))).play())
                 Village(Offline(7), 7, save=stale.save)
             with self.assertRaisesRegex(ModelError, "其他裁判"):
                 stale.commit()
-            reference = Village(Offline(7), 7, lambda _: None)
+            reference = AuditedGame(path.with_name("reference.db"))
             self.assertEqual(await game.play(), await reference.play())
             self.assertEqual(game.public, reference.public)
-            self.assertEqual(game.budget.rounds, reference.budget.rounds + 1)
-            finished = restore()
+            self.assertEqual(game.alive, reference.alive)
+            for seat in game.team:
+                self.assertEqual(
+                    game.team[seat].messages, reference.team[seat].messages
+                )
+
+            def records(game, kind):
+                return [
+                    line
+                    for line in game.log.read_text(encoding="utf-8").splitlines()
+                    if json.loads(line)[0] == kind
+                ]
+
+            self.assertCountEqual(
+                records(game, "accepted"), records(reference, "accepted")
+            )
+            # Six simultaneous votes. Four then one unaccepted replies must be recomputed.
+            sent = records(game, "request")
+            original = records(reference, "request")
+            votes = {}
+            for row in original:
+                view = json.loads(json.loads(row)[1][-1][1])
+                if view["第几天"] == 1 and view["阶段"] == "投票":
+                    votes[str(view["座位"])] = row
+            self.assertCountEqual(sent, original + [votes[seat] for seat in pending])
+            self.assertEqual(len(sent), reference.budget.rounds + 5)
+            self.assertEqual(
+                (game.budget.rounds, game.budget.tokens), (len(sent), 3 * len(sent))
+            )
+            lines = records(game, "emit")
+            self.assertEqual(lines[:-1], records(reference, "emit")[:-1])
+            self.assertEqual(json.loads(lines[-1])[1], f"共 {len(sent)} 次推理，含修正")
+            finished = AuditedGame(path)
             await finished.play()
             self.assertEqual(finished.budget.rounds, game.budget.rounds)
             self.assertEqual(finished.public, game.public)
+            self.assertEqual(records(finished, "emit"), lines)
 
     async def test_timeout_and_cancellation_preserve_completed_decisions(self):
         class Block(Offline):
