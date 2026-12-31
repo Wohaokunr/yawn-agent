@@ -322,16 +322,20 @@ class AgentRun(Generic[T]):
         try:
 
             async def visible() -> AsyncIterator[Event]:
+                permitted = True
                 async for event in receive(queue, task):
-                    if event.kind not in {"text", "progress"} or (
-                        self.session._epoch == self._epoch
-                        and self._control() not in {"revoke", "cancel"}
-                        and not (
-                            self.result
+                    if event.kind in {"text", "progress"}:
+                        if permitted and self.current is not None:
+                            permitted = await self.current() is True
+                        if (
+                            not permitted
+                            or self.session._epoch != self._epoch
+                            or self._control() in {"revoke", "cancel"}
+                            or self.result
                             and self.result.reason in {"cancelled", "revoked"}
-                        )
-                    ):
-                        yield event
+                        ):
+                            continue
+                    yield event
 
             yield visible()
         finally:
@@ -820,7 +824,6 @@ class AgentRun(Generic[T]):
         self, inference_only: bool
     ) -> AgentResult[T] | tuple[Message, T | None]:
         self._owner = asyncio.current_task()
-        budget = self._budget
         if self._resume:
             self._stage("authorization")
             self._offered = self._tools
@@ -846,7 +849,7 @@ class AgentRun(Generic[T]):
                     if control == "pause"
                     else self._result("cancelled")
                 )
-            remaining, calls_left = self._usage.offer(budget)
+            remaining, calls_left = self._usage.offer(self._budget)
             if self._batch:
                 self._offered = self._tools
                 step = AgentRound(
@@ -887,7 +890,7 @@ class AgentRun(Generic[T]):
                 and self._contract is None
                 else None,
                 self.current,
-                minimum(remaining, budget.max_output_tokens),
+                minimum(remaining, self._budget.max_output_tokens),
                 settled_tools=self._settled,
             )
             try:
@@ -905,7 +908,7 @@ class AgentRun(Generic[T]):
             await self._emit("budget", tokens=self._usage.tokens)
             if message.finish not in {"stop", "tool_calls", "function_call"}:
                 return self._result(message.finish)
-            self._usage.check(budget, self.shared, more=bool(message.tool_calls))
+            self._usage.check(self._budget, self.shared, more=bool(message.tool_calls))
             if not message.tool_calls and (
                 message.finish != "stop" or not message.content.strip()
             ):
@@ -1452,7 +1455,6 @@ class AgentRun(Generic[T]):
                 and self.agent.project
             ):
                 result = replace(result, content=self.agent.project(item, result))
-            await self._emit("tool_done", call, approval.wait.kind)
         else:
             result = await self._invoke(item, key, request)
         return result
@@ -1534,9 +1536,7 @@ class AgentRun(Generic[T]):
                     and call.id in batch.answers
                 ):
                     break
-                batch.answers.pop(call.id, None)
                 self._usage.calls = item.number
-                await self._authorize()
                 if (
                     isinstance(self.agent, RunPlan)
                     and result.status == "success"
@@ -1549,6 +1549,11 @@ class AgentRun(Generic[T]):
                 native=isinstance(self.agent, RunPlan),
                 reused=self._usage.reused > reused,
             )
+            if rejection is None:
+                answer = batch.answers.pop(call.id, None)
+                if answer and isinstance(answer.answer, str):
+                    await self._emit("tool_done", call, answer.wait.kind)
+                await self._authorize()
             if terminal:
                 break
         return terminal, successes
@@ -1726,7 +1731,16 @@ class AgentRun(Generic[T]):
                     "cancel": "cancelled",
                     "revoke": "revoked",
                 }.get(item.kind)
-                item.receipt._settle("processed" if final == reason else "unconsumed")
+                if (
+                    item.receipt.status == "in_context"
+                    and self.session.checkpoint
+                    and not self.session.checkpoint.reconciliation_only
+                ):
+                    item.receipt._settle("checkpointed")
+                else:
+                    item.receipt._settle(
+                        "processed" if final == reason else "unconsumed"
+                    )
             self._inputs.clear()
             self.session._running = None
             self._resume = None
@@ -1739,18 +1753,22 @@ class AgentRun(Generic[T]):
             self._writes.clear()
             if reason != "stop":
                 self._processed.clear()
-            if (
-                self.persist
-                and self.session.checkpoint
-                and reason in {"failed", "timeout", "cancelled"}
-                and self._phase != "persist"
-                and not self.session.checkpoint.reconciliation_only
-                and not self.session.uncertain
-            ):
-                self._save(self.session.checkpoint)
-            self._stage(self._phase)
-            await self._emit(
-                "end",
-                status=reason,
-                tokens=self._usage.tokens,
-            )
+            try:
+                if (
+                    self.persist
+                    and self.session.checkpoint
+                    and reason in {"failed", "timeout", "cancelled"}
+                    and self._phase != "persist"
+                    and not self.session.checkpoint.reconciliation_only
+                    and not self.session.uncertain
+                ):
+                    self._stage("persist")
+                    self._save(self.session.checkpoint)
+            except Exception as error:
+                await self._emit("persist_failed", retain=True)
+                if isinstance(error.__context__, asyncio.CancelledError):
+                    raise error.__context__ from error
+                raise
+            finally:
+                self._stage(self._phase)
+                await self._emit("end", status=reason, tokens=self._usage.tokens)

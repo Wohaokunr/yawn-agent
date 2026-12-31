@@ -27,6 +27,24 @@ def batch(*names):
 
 
 class Plans(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_extends_the_actual_next_round_offer(self):
+        async def complete(step):
+            if step.index == 2:
+                return Reply("done")
+            return Reply(tool_calls=(ToolCall(str(step.index), "read", "{}"),))
+
+        plan = RunPlan(
+            complete=complete,
+            budget=Budget(rounds=2),
+            preflight=lambda _: True,
+            execute=AsyncMock(return_value=ToolOutput("ok")),
+            replay=AsyncMock(return_value=3),
+        )
+        result = await AgentRun(plan).run()
+        self.assertEqual(
+            (result.reason, result.rounds, result.text), ("stop", 3, "done")
+        )
+
     def test_claimant_owns_release_and_settled_snapshots(self):
         ledger = WriteLedger()
         items = [1]

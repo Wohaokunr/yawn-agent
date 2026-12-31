@@ -278,3 +278,87 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         self.assertEqual(session.checkpoint.writes[0].id, b.id)
         session.reconcile(operation, outcome="success")
         self.assertIsNone(session.uncertain)
+
+    async def test_external_output_precedes_next_authorization_await(self):
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "write", "{}"),)),
+            Reply("done"),
+        ]
+
+        def write():
+            self.fail()
+
+        timeout = False
+
+        def observe(event):
+            nonlocal timeout
+            timeout = event.kind == "tool_done"
+
+        async def current():
+            if timeout:
+                raise asyncio.TimeoutError
+            return True
+
+        session = Agent(model, [tool(write, writes=True)]).session(
+            current=current,
+            on_event=observe,
+            review=lambda _: Wait("external", "result", "1"),
+        )
+        (p,) = (await session.run("go")).waiting
+        with self.assertRaises(asyncio.TimeoutError):
+            await session.resume({p.id: "evidence"})
+        self.assertEqual(session.checkpoint.history[-1].text, "evidence")
+        self.assertFalse(session.checkpoint.waiting or session.checkpoint.operations)
+        self.assertEqual((await session.resume()).reason, "stop")
+        self.assertEqual(
+            model.complete.await_args.args[0].messages[-1].text, "evidence"
+        )
+
+    async def test_checkpointed_input_is_not_a_redelivery_request(self):
+        receipts = []
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "write", "{}"),)),
+            asyncio.TimeoutError,
+            Reply("done"),
+        ]
+
+        def write():
+            receipts.append(run.steer("new instruction"))
+            return "ok"
+
+        session = Agent(model, [tool(write, writes=True)]).session()
+        run = session.turn()
+        with self.assertRaises(asyncio.TimeoutError):
+            await run.run("go")
+        self.assertEqual(await receipts[0].wait(), "checkpointed")
+        await session.resume()
+        self.assertEqual([m.text for m in session.messages].count("new instruction"), 1)
+
+    async def test_cleanup_persistence_failure_still_emits_terminal_and_releases_owner(
+        self,
+    ):
+        events = []
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "write", "{}"),)),
+            asyncio.CancelledError,
+        ]
+
+        def write():
+            return "done"
+
+        def persist(state):
+            if state.rounds == 2:
+                raise OSError("disk")
+
+        session = Agent(model, [tool(write, writes=True)]).session(
+            persist=persist, on_event=events.append
+        )
+        with self.assertRaises(asyncio.CancelledError) as cancelled:
+            await session.run("go")
+        self.assertIsInstance(cancelled.exception.__cause__, OSError)
+        self.assertEqual([e.kind for e in events[-2:]], ["persist_failed", "end"])
+        self.assertIsNone(session._running)
+        self.assertEqual(session.checkpoint.writes[0].status, "success")

@@ -130,6 +130,7 @@ class Streams(unittest.IsolatedAsyncioTestCase):
             allowed = False
             seen = [event async for event in events]
         self.assertEqual(seen[-1].status, "revoked")
+        self.assertFalse([e for e in seen if e.kind in {"text", "progress"}])
         self.assertFalse(run.session.messages)
         self.assertFalse(wrote)
 
