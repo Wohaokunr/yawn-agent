@@ -1,12 +1,12 @@
 # 团队协作、并发与任务调度
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 `Team` 协调具备独立会话的长期成员。`WorkerPool` 控制运行容量。已有任务表和业务依赖的宿主可单独使用 `ready_tasks` 与 `run_team`。本页的 `K` 表示可哈希的成员或作业键。
 
 ## Team
 
-[源码](../../src/yawn_agent/team.py#L304)
+[源码](../../src/yawn_agent/team.py#L305)
 
 ```text
 Team(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None)
@@ -15,6 +15,8 @@ Team(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None)
 `sessions` 是名称到独立绑定会话的映射。重复使用同一会话、未绑定会话或同一共享账户 ID 的不同实例会抛出 `ValueError`。`pool` 可选，不配置时宿主应限制批量规模。
 
 `team[name]` 返回成员会话，`iter(team)` 按当前映射顺序遍历名称。成员名仅在当前团队中标识席位。访问权限和恢复所有者应以受信任的会话归属及业务记录为准。
+
+`collect` 从排队开始即预留会话。同一会话的直接执行、另一团队的并发收集均不能越过该预留。待裁决状态不可导出。成员身份按会话实例和代次核对，离开后的同名加入不继承原席位。宿主需要串行积压时应使用有界队列。
 
 ### Team.join
 
@@ -40,7 +42,7 @@ async Team.tell(text: str, *, to: Iterable[K] | None = None) -> dict[K, Receipt]
 
 `to=None` 表示当前全体成员，定向传递须提供名称集合，单个字符串或字节串会抛出 `TypeError`。逐一验证访问权，并在发布前检查所有收件人的归属、待办及输入容量。
 
-- 空闲成员直接提交一条用户消息。活跃成员通过 `note` 接收，返回字典只包含活跃成员的回执。
+- 空闲成员直接提交一条用户消息。若该通知本身超过任一空闲收件人的 `history_chars`，发布前抛出 `ValueError`。连续通知淘汰时保留本次通知。活跃成员通过 `note` 接收，返回字典只包含活跃成员的回执。
 - 存在待审批、未决草稿或已退出收件人时发布可能失败。权限失效、队列已满分别可引发 `ModelError`、`asyncio.QueueFull`。
 - 回执表示进程内处理状态。业务消息 ID、重复投递与消费游标由宿主维护。
 
@@ -159,7 +161,7 @@ async cancel_and_join(
 
 ## run_blocking
 
-[源码](../../src/yawn_agent/tools.py#L146)
+[源码](../../src/yawn_agent/tools.py#L147)
 
 ```text
 async run_blocking(function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T

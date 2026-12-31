@@ -1,16 +1,16 @@
 # 工具声明、派发与结果处理
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 工具子系统将模型提案转换为已校验的调用，执行宿主提供的函数并按提案顺序回填。批次预检、运行时许可、用户审批、外部操作是相互独立的步骤。批次内已发生的外部写入不会因后续工具失败而回滚。
 
 ## tool 函数
 
-[源码](../../src/yawn_agent/tools.py#L166)
+[源码](../../src/yawn_agent/tools.py#L195)
 
 ```text
 tool(
-    function: Callable[..., Any],
+    function: Callable[..., object] | None = None,
     *,
     group: str = '',
     version: str | None = None,
@@ -19,10 +19,10 @@ tool(
     discoverable: bool = True,
     confirm: Callable[[Invocation], Wait] | None = None,
     thread_limit: int | None = None,
-) -> Tool
+) -> Tool | Callable[[Callable[..., object]], Tool]
 ```
 
-将可信同步或异步函数绑定为 `Tool`。默认配置可使用 `@tool`。其他配置使用 `tool(fn, ...)`。函数名和说明文档分别生成工具名称和描述。
+将可信同步或异步函数绑定为 `Tool`。默认配置可使用 `@tool`。有配置时可用 `@tool(writes=True, version="1")`。提供函数时直接返回 `Tool`，省略函数时返回装饰器。装饰后名称指向工具对象。需要保留业务函数时另用 `definition = tool(fn, ...)`，原函数不变。函数名和说明文档分别生成工具名称和描述。
 
 | 参数 | 契约 |
 | --- | --- |
@@ -38,7 +38,7 @@ tool(
 
 ## Tool
 
-[源码](../../src/yawn_agent/tools.py#L65)
+[源码](../../src/yawn_agent/tools.py#L67)
 
 ```text
 Tool(
@@ -85,7 +85,7 @@ Tool.restrict(**choices: list[object]) -> Tool
 
 ## Invocation
 
-[源码](../../src/yawn_agent/tools.py#L416)
+[源码](../../src/yawn_agent/tools.py#L457)
 
 ```text
 Invocation(
@@ -104,7 +104,7 @@ Invocation(
 
 ## CallCheck
 
-[源码](../../src/yawn_agent/tools.py#L430)
+[源码](../../src/yawn_agent/tools.py#L471)
 
 ```text
 CallCheck(
@@ -122,7 +122,7 @@ CallCheck(
 
 ## ToolContext
 
-[源码](../../src/yawn_agent/tools.py#L38)
+[源码](../../src/yawn_agent/tools.py#L40)
 
 ```text
 ToolContext(
@@ -145,7 +145,7 @@ async ToolContext.progress(done: int, total: int, stage: str) -> None
 
 ## ToolOutput
 
-[源码](../../src/yawn_agent/tools.py#L446)
+[源码](../../src/yawn_agent/tools.py#L487)
 
 ```text
 ToolOutput(
@@ -171,15 +171,19 @@ ToolOutput(
 ## 批次处理
 
 1. [预检](../../src/yawn_agent/batch.py)检查调用 ID、额度、目录、JSON 和参数模式。标准模式中，非法参数会拒绝整批。预览只生成计划和检查记录。
-2. [执行](../../src/yawn_agent/agent.py#L1448)按序检查授权、审批和停止条件。相邻安全读只在标准运行且没有动态许可、当前身份守卫、提前停止回调、读缓存、会话审查、已有审批答复或输出投影时尝试并发。宽度受本地和共享限制。并发结果按提案顺序归并。
-3. [派发](../../src/yawn_agent/agent.py#L1146)在线程排队、流阻塞或观察者运行后复核绑定，认领共享额度，必要时保存写前意图，再进入工具函数。
-4. [回填](../../src/yawn_agent/agent.py#L1092)仅提交已完成前缀。裁短提案时移除原供应商续接状态。审批或未知写入通过检查点保留后缀，避免重复回填。
+2. [执行](../../src/yawn_agent/agent.py#L1488)按序检查授权、审批和停止条件。相邻安全读只在标准运行且没有动态许可、当前身份守卫、提前停止回调、读缓存、会话审查、已有审批答复或输出投影时尝试并发。宽度受本地和共享限制。并发结果按提案顺序归并。
+3. [派发](../../src/yawn_agent/agent.py#L1189)在线程排队、流阻塞或观察者运行后复核绑定，认领共享额度，必要时保存写前意图，再进入工具函数。
+4. [回填](../../src/yawn_agent/agent.py#L1135)仅提交已完成前缀。裁短提案时移除原供应商续接状态。审批或未知写入通过检查点保留后缀，避免重复回填。
 
-完整的批次只有一个输出顺序。若写入已派发而结果转换失败，已生成文本条数可能少于执行位置。恢复时用调用编号定位未执行后缀，通过写入凭据补齐已生效操作的中性结果。详见[故障恢复](recovery.md)。
+完整的批次只有一个输出顺序。若写入已派发而结果转换失败，已生成文本条数可能少于执行位置。串行按记账位置保存后缀，并行中断按实际开始的提案 ID 保留尚未派发的项。没有形成连续前缀的已开始读不保证带回正文。通过写入凭据补齐已生效操作的中性结果。详见[故障恢复](recovery.md)。
+
+串行与并行按提案顺序统计连续的同键非重试失败或复用。第二次标准工具结果附带纠偏提示，达到三次后停止新派发并尝试收尾。已启动的并行组允许完成。新成功、可重试结果或新纠偏会重置连续统计。该统计限本次推理循环，跨恢复防失控仍依赖累计预算。不同无效 JSON 可以在整批解析时直接终止。
+
+写入指纹包括工具名、规范化参数、审批种类及引用。保留同一提案批内不同位置的意图。后续轮次以较早轮次最近的同键凭据为准。成功时复用，已证实未执行时允许新的合法提案，未知时必须先对账。开启或关闭 `persist` 都记录明确失败的写入。`dispatched=True` 表示进入工具执行器，参数对象构造失败时可能尚未进入业务函数。跨任务去重仍需可信业务键。
 
 ## ReadCache
 
-[源码](../../src/yawn_agent/tools.py#L475)
+[源码](../../src/yawn_agent/tools.py#L516)
 
 ```text
 ReadCache(key: Callable[[str, dict[str, object]], str | None], duplicate: Callable[[int], str])
@@ -191,7 +195,7 @@ ReadCache(key: Callable[[str, dict[str, object]], str | None], duplicate: Callab
 
 ## call_key
 
-[源码](../../src/yawn_agent/tools.py#L466)
+[源码](../../src/yawn_agent/tools.py#L506)
 
 ```text
 call_key(name: str, arguments: dict[str, object]) -> str
@@ -201,7 +205,7 @@ call_key(name: str, arguments: dict[str, object]) -> str
 
 ## WriteLedger
 
-[源码](../../src/yawn_agent/tools.py#L487)
+[源码](../../src/yawn_agent/tools.py#L528)
 
 ```text
 WriteLedger()
@@ -235,7 +239,7 @@ WriteLedger.release(key: str) -> None
 
 ## WriteInProgress
 
-[源码](../../src/yawn_agent/tools.py#L483)
+[源码](../../src/yawn_agent/tools.py#L523)
 
 `RuntimeError` 子类，表示同一登记表内相同键的操作尚未释放。
 

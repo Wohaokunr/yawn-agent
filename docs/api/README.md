@@ -1,6 +1,6 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / 0.7.0rc4
+[项目文档](../README.md) / 0.7.0rc5
 
 本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 52 个顶层导出。按职责划分为八个领域。适配器和第三方客户端的接口由各自的包定义。
 
@@ -16,7 +16,7 @@
 
 | 分类 | 公开类型、协议与函数 |
 | --- | --- |
-| [定义与会话](core.md) | [`Agent`](core.md#agent)、[`AgentSession`](core.md#agentsession)、[`AgentRun`](core.md#agentrun) |
+| [定义与会话](core.md) | [`Agent`](core.md#agent)、[`AgentSession`](core.md#agentsession-1)、[`AgentRun`](core.md#agentrun) |
 | [模型协议与结构化输出](model.md) | [`Model`](model.md#model)、[`ModelRequest`](model.md#modelrequest)、[`Message`](model.md#message)、[`Media`](model.md#media)、[`ToolSpec`](model.md#toolspec)、[`ToolCall`](model.md#toolcall)、[`Reply`](model.md#reply)、[`ModelError`](model.md#modelerror)、[`Structured`](model.md#structured)、[`ArgumentError`](model.md#argumenterror) |
 | [运行条件、预算及事件](runtime.md) | [`Budget`](runtime.md#budget)、[`ToolLimits`](runtime.md#toollimits)、[`SharedBudget`](runtime.md#sharedbudget)、[`AgentRound`](runtime.md#agentround)、[`AgentResult`](runtime.md#agentresult)、[`Event`](runtime.md#event)、[`Receipt`](runtime.md#receipt) |
 | [工具执行](tools.md) | [`tool`](tools.md#tool-函数)、[`Tool`](tools.md#tool)、[`Invocation`](tools.md#invocation)、[`CallCheck`](tools.md#callcheck)、[`ToolContext`](tools.md#toolcontext)、[`ToolOutput`](tools.md#tooloutput)、[`ReadCache`](tools.md#readcache)、[`call_key`](tools.md#call_key)、[`WriteLedger`](tools.md#writeledger)、[`WriteInProgress`](tools.md#writeinprogress) |
@@ -30,7 +30,7 @@
 | 对象 | 方法及独立属性条目 |
 | --- | --- |
 | `Agent` | [`session`](core.md#agentsession) |
-| `AgentSession` | [`turn`](core.md#agentsessionturn)、[`run`](core.md#agentsessionrun)、[`resume`](core.md#agentsessionresume)、[`snapshot`](core.md#agentsessionsnapshot)、[`reconcile`](core.md#agentsessionreconcile)、[`discard`](core.md#agentsessiondiscard)、[`clear`](core.md#agentsessionclear) |
+| `AgentSession` | [`recovery`](core.md#agentsessionrecovery)、[`turn`](core.md#agentsessionturn)、[`run`](core.md#agentsessionrun)、[`resume`](core.md#agentsessionresume)、[`snapshot`](core.md#agentsessionsnapshot)、[`reconcile`](core.md#agentsessionreconcile)、[`discard`](core.md#agentsessiondiscard)、[`clear`](core.md#agentsessionclear) |
 | `AgentRun` | [`run`](core.md#agentrunrun)、[`resume`](core.md#agentrunresume)、[`discover`](core.md#agentrundiscover)、[`activate`](core.md#agentrunactivate)、[`child`](core.md#agentrunchild)、[`stream`](core.md#agentrunstream)、[`steer`](core.md#agentrunsteer)、[`mark_delivered`](core.md#agentrunmark_delivered) |
 | `Model` | [`complete`](model.md#modelcomplete) |
 | `ToolSpec` | [`parameters`](model.md#toolspecparameters) |

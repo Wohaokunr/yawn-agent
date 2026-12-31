@@ -1,12 +1,12 @@
 # 模型协议与结构化输出
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 本规范定义核心与模型实现之间的消息格式、工具提案、用量上报及结构化结果校验。核心包不依赖供应商 SDK。
 
 ## Model
 
-[源码](../../src/yawn_agent/model.py#L92)
+[源码](../../src/yawn_agent/model.py#L93)
 
 结构化子类型协议 `typing.Protocol`。实现以下异步方法即可作为 `Agent.model` 使用。实例可由多个会话共享，实现方须隔离各请求的消息、授权回调和续接状态。
 
@@ -20,7 +20,7 @@ async Model.complete(request: ModelRequest) -> Reply
 
 ## ModelRequest
 
-[源码](../../src/yawn_agent/model.py#L65)
+[源码](../../src/yawn_agent/model.py#L66)
 
 ```text
 ModelRequest(
@@ -46,7 +46,7 @@ ModelRequest(
 
 ## Message
 
-[源码](../../src/yawn_agent/model.py#L25)
+[源码](../../src/yawn_agent/model.py#L26)
 
 ```text
 Message(
@@ -65,7 +65,7 @@ Message(
 
 ## Media
 
-[源码](../../src/yawn_agent/model.py#L11)
+[源码](../../src/yawn_agent/model.py#L12)
 
 ```text
 Media(kind: Literal['image', 'audio', 'file'], source: str, format: str = '')
@@ -75,7 +75,7 @@ Media(kind: Literal['image', 'audio', 'file'], source: str, format: str = '')
 
 ## ToolSpec
 
-[源码](../../src/yawn_agent/model.py#L43)
+[源码](../../src/yawn_agent/model.py#L44)
 
 ```text
 ToolSpec(name: str, description: str, parameters: Mapping[str, object])
@@ -89,7 +89,7 @@ ToolSpec(name: str, description: str, parameters: Mapping[str, object])
 
 ## ToolCall
 
-[源码](../../src/yawn_agent/model.py#L18)
+[源码](../../src/yawn_agent/model.py#L19)
 
 ```text
 ToolCall(id: str, name: str, arguments: str)
@@ -99,7 +99,7 @@ ToolCall(id: str, name: str, arguments: str)
 
 ## Reply
 
-[源码](../../src/yawn_agent/model.py#L80)
+[源码](../../src/yawn_agent/model.py#L81)
 
 ```text
 Reply(
@@ -111,10 +111,14 @@ Reply(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     attempts: int | None = None,
+    *,
+    reported_tokens: int = 0,
 )
 ```
 
-`content` 保存完整正文，`tool_calls` 保存有序提案，`continuation` 用于当前协议回放。`tokens`、`input_tokens`、`output_tokens` 和 `attempts` 分别为本次端口调用的总量、输入量、输出量和传输尝试次数，含实际发生的重试。缺失计量保留 `None`。
+`content` 保存完整正文，`tool_calls` 保存有序提案，`continuation` 用于当前协议回放。`tokens`、`input_tokens`、`output_tokens` 和 `attempts` 分别为本次端口调用的总量、输入量、输出量和传输尝试次数，含实际发生的重试。缺失计量保留 `None`。仅关键字参数 `reported_tokens` 用于总量缺失时的已报告部分。整轮完整时只结算 `tokens`，不会叠加下界。只接受非负整数作为有效计量。
+
+适配器 0.7.0rc3 使用 yawn-inference 0.1.14。明确未发送的路由失败可计零，已发送但未获报告的尝试保留未知量。总量限额下不得以缺报为零重试。无总量限额时若服务明确拒绝协议选项，回退会记录尝试次数，拒绝请求是否收费须核对供应商账单。详见[适配契约](../../integrations/yawn-agent-inference/README.md)。
 
 | `finish` 与内容 | 执行行为 |
 | --- | --- |
@@ -125,7 +129,7 @@ Reply(
 
 ## ModelError
 
-[源码](../../src/yawn_agent/model.py#L96)
+[源码](../../src/yawn_agent/model.py#L97)
 
 ```text
 ModelError(
@@ -135,14 +139,15 @@ ModelError(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     attempts: int | None = None,
+    reported_tokens: int = 0,
 )
 ```
 
-模型端口异常，继承 `Exception`。原因通过 `str(exc)` 读取，另有四个同名计量属性。调用失败也会进入计量结算。`ModelError("revoked")` 在推理路径转为撤权处理。其余异常通常向调用方传播。异常正文应使用可公开的稳定分类码。
+模型端口异常，继承 `Exception`。原因通过 `str(exc)` 读取，另有五个同名计量属性，`reported_tokens` 与 `Reply` 的口径相同。调用失败也会进入计量结算。`ModelError("revoked")` 在推理路径转为撤权处理。其余异常通常向调用方传播。异常正文应使用可公开的稳定分类码。
 
 ## Structured
 
-[源码](../../src/yawn_agent/tools.py#L319)
+[源码](../../src/yawn_agent/tools.py#L360)
 
 ```text
 Structured(

@@ -214,6 +214,9 @@ def check_archive(path):
     for pattern in (
         "src/yawn_agent/**/*.py",
         "examples/*.py",
+        "scripts/*.py",
+        "integrations/*/README.md",
+        "integrations/yawn-agent-inference/**/*.py",
         "tests/*.py",
         "docs/**/*.md",
         "docs/**/*.json",
@@ -247,6 +250,7 @@ def run_examples(guide):
         "接入已有应用",
         "排查未完成的任务",
     }
+    count = 0
     with tempfile.TemporaryDirectory() as directory:
         for section in re.split(r"(?m)^## ", guide)[1:]:
             title = section.splitlines()[0]
@@ -262,7 +266,9 @@ def run_examples(guide):
                     cwd=directory,
                     timeout=20,
                 )
+                count += 1
                 offline.discard(title)
+    print(f"{count} offline guide scripts passed")
     if offline:
         raise SystemExit(f"Missing offline guide scripts: {sorted(offline)}")
 

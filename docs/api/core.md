@@ -1,12 +1,12 @@
 # 核心 API · 定义、会话与运行
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 本页定义标准会话的创建、调用、恢复与结果访问契约。所有公开名称均从 `yawn_agent` 导入。`T` 为定义的默认输出类型，`U` 为单次运行指定的输出类型。
 
 ## Agent
 
-[源码](../../src/yawn_agent/session.py#L32)
+[源码](../../src/yawn_agent/session.py#L34)
 
 ```text
 Agent(
@@ -17,7 +17,7 @@ Agent(
     window: ContextWindow | None = None,
     estimate_input: Callable[[ModelRequest], int] | None = None,
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None,
-    project: Callable[[Invocation, ToolOutput], str] | None = None,
+    project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None,
     output: Structured[T] | type[T] | None = None,
 )
 ```
@@ -33,7 +33,7 @@ Agent(
 | `window` | [ContextWindow](context.md#contextwindow) 实例。缺省发送完整历史 |
 | `estimate_input` | 同步估算输入 token。存在总 token 余额时调用，须返回非负整数，否则抛 `ValueError` |
 | `context` | 每轮异步获取附加消息。接收当轮条件，返回消息元组 |
-| `project` | 同步决定工具输出回填文本。接收规范化调用和工具结果，返回字符串。投影失败不撤销已成功的写入 |
+| `project` | 接收规范化调用和工具结果，返回文本或产生文本的可等待对象。支持本地与外部结果。异步等待后重新检查授权。投影失败不撤销已成功的写入 |
 | `output` | 可信 dataclass 类型或 `Structured`。指定类型时自动构造对应约束 |
 
 ### Agent.session
@@ -75,7 +75,7 @@ Agent.session(
 
 ## AgentSession
 
-[源码](../../src/yawn_agent/session.py#L150)
+[源码](../../src/yawn_agent/session.py#L152)
 
 ```text
 AgentSession(
@@ -97,6 +97,19 @@ AgentSession(
 | `history_chars` | 会话留存上限，按完整轮次淘汰 |
 | `uncertain` | 只读 `WriteReceipt \| None`，指向需要核实的最后一次未知写入 |
 
+### AgentSession.recovery
+
+只读属性，类型为 `Literal["busy", "none", "resume", "redeliver", "reconcile", "discard"]`。按当前会话事实计算，读取不执行回调、不领取任务、不授予权限，不能据此断言可以安全重试。
+
+| 值 | 含义及后续操作 |
+| --- | --- |
+| `busy` | 正在执行、被团队预留或有未裁决草稿。等待当前所有者退出 |
+| `none` | 无本地检查点。另查宿主的持久记录、写入和交付 |
+| `resume` | 有可尝试接管的状态。核实授权和余额，仅提交未答项。没有新答复时可以调用 `await session.resume()` |
+| `redeliver` | 必须用原 `Pending.id` 重交已完成的外部结果，禁止重新执行操作 |
+| `reconcile` | 按 `uncertain.id` 向目标核实，调用 `reconcile` 后重新读取本属性 |
+| `discard` | 撤权后的凭据只供存档与放弃，不得继续推理 |
+
 ### AgentSession.turn
 
 ```text
@@ -107,7 +120,7 @@ AgentSession.turn(
 ) -> AgentRun[U]  # 未指定 output 时为 AgentRun[T]
 ```
 
-创建一次可寻址的运行，尚未取得会话独占权。`output` 替换本次输出约束，`context` 在每次请求中附加到定义级动态上下文之后。`budget` 和 `allowed_tools` 仅可收紧已有授权。恢复时须重新传入所需的临时上下文和动态约束。
+创建一次可寻址的运行，尚未取得会话独占权。通过此方法收窄工具集合。直接改写运行字段可能造成目录与授权不符，获取独占权时目录越权会抛出 `ValueError`。`output` 替换本次输出约束，`context` 在每次请求中附加到定义级动态上下文之后。`budget` 和 `allowed_tools` 仅可收紧已有授权。恢复时须重新传入所需的临时上下文和动态约束。
 
 ### AgentSession.run
 
@@ -132,7 +145,7 @@ async AgentSession.resume(
 ) -> AgentResult[T]
 ```
 
-使用会话默认配置创建新运行，调用其 `resume`。需要重绑本次任务的额外配置时使用 `session.turn(...).resume(...)`。成功接管后沿用原任务标识和累计消耗。
+使用会话默认配置创建新运行，调用其 `resume`。需要重绑本次任务的额外配置时使用 `session.turn(...).resume(...)`。成功接管后沿用原任务标识和累计消耗。一次恢复消耗一个版本。无论返回或抛出，都应重读本会话的 `recovery` 与 `checkpoint`。
 
 ### AgentSession.snapshot
 
@@ -172,7 +185,7 @@ AgentSession.clear() -> None
 
 ## AgentRun
 
-[源码](../../src/yawn_agent/agent.py#L59)
+[源码](../../src/yawn_agent/agent.py#L61)
 
 ```text
 AgentRun(
@@ -235,6 +248,8 @@ async AgentRun.resume(
 
 `answers` 按 `Pending.id` 提供布尔确认或字符串答复，可部分提交。`inference_only=True` 禁用本次工具派发，适用于只剩模型总结的已核实任务，可能舍弃未执行的本地后缀。仍有外部结果待回填时不能使用该模式。
 
+`inference_only=True` 不能同时提交非空答复。已回答项不可覆盖。承接中再次中断以当时未结算操作和已收到的答复生成后继版本。写操作可能已经完成，禁止直接重用旧副本。
+
 检查点已消费、仅供对账、绑定不符、扩大额度或答复不合法时抛出 `ValueError`。已用时间达到收紧后的上限时抛出 `asyncio.TimeoutError`。约束详见[恢复协议](recovery.md)。
 
 ### AgentRun.discover
@@ -282,7 +297,7 @@ AgentRun.stream(
 ) -> AsyncContextManager[AsyncIterator[Event]]
 ```
 
-用 `async with` 打开流，异步迭代 [Event](runtime.md#event)。指定 `answers` 或 `inference_only` 时走恢复路径，不允许同时提供新消息。提前离开上下文会取消并等待生产任务。完整消费后从 `run.result` 读取最终结果。
+用 `async with` 打开流，异步迭代 [Event](runtime.md#event)。指定 `answers` 或 `inference_only` 时走恢复路径，不允许同时提供新消息。提前离开上下文会取消并等待生产任务。完整消费后从 `run.result` 读取最终结果。流中正文和进度在出队时核实可见性。若同时配置 `on_text`，队列满引起的等待结束后也要重新授权。已交付的片段无法收回。
 
 ### AgentRun.steer
 

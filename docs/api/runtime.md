@@ -1,12 +1,12 @@
 # 运行条件、资源计量与事件
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 本页区分执行前的预算约束、运行期间的累计计量和返回给调用方的结果记录。模型请求次数、传输尝试次数、工具提案数与实际派发数分别统计。
 
 ## Budget
 
-[源码](../../src/yawn_agent/engine.py#L94)
+[源码](../../src/yawn_agent/engine.py#L104)
 
 ```text
 Budget(
@@ -38,7 +38,7 @@ Budget(
 Budget.tightened(original: Budget) -> Budget
 ```
 
-逐维取当前规则与原上限的较小值，返回新的 `Budget`。可选字段为 `None` 时表示该侧没有附加上限。显式构造的预算对象的默认字段也参与比较。
+逐维取当前规则与原上限的较小值，返回新的 `Budget`。可选字段为 `None` 时表示该侧没有附加上限。显式构造的预算对象的默认字段也参与比较。例如在 `rounds=20` 的定义上传 `Budget(tokens=100)`，本次轮次上限会收紧到默认 8。需要只调整一维时用 `dataclasses.replace(agent.budget, tokens=100)`。当次执行还会与会话及共享账户原有限制相交。不会通过猜测参数是否显式提供来扩大授权。
 
 ### Budget.remaining
 
@@ -61,7 +61,7 @@ Budget.remaining(
 
 ## ToolLimits
 
-[源码](../../src/yawn_agent/tools.py#L252)
+[源码](../../src/yawn_agent/tools.py#L293)
 
 ```text
 ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
@@ -71,7 +71,7 @@ ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
 
 ## SharedBudget
 
-[源码](../../src/yawn_agent/budget.py#L91)
+[源码](../../src/yawn_agent/budget.py#L98)
 
 ```text
 SharedBudget(limit: Budget)
@@ -151,7 +151,7 @@ SharedBudget.claim(count: int, *, final: bool = False) -> None
 
 ## AgentRound
 
-[源码](../../src/yawn_agent/engine.py#L30)
+[源码](../../src/yawn_agent/engine.py#L31)
 
 ```text
 AgentRound(
@@ -174,7 +174,7 @@ AgentRound(
 
 ## AgentResult
 
-[源码](../../src/yawn_agent/engine.py#L50)
+[源码](../../src/yawn_agent/engine.py#L51)
 
 冻结的单次执行结果，泛型参数为结构化值类型。恢复后计量字段包含同一任务此前的消耗。多次执行结果不能直接相加。
 
@@ -184,11 +184,16 @@ AgentRound(
 | `value` | `T \| None` | 通过结构和业务校验的输出对象 |
 | `reason`、`phase` | `str` | 结束原因、生成结果时的运行阶段，见[状态表](../architecture/lifecycle.md) |
 | `committed` | `bool` | 对应会话增量是否已接受，不能证明外部投递 |
+| `completed` | `bool` | 只读。仅当 `reason == "stop"` 为真。业务接纳和平台送达另行确认 |
+| `run_id` | `str` | 本次执行 ID，默认空字符串。不同恢复运行的 ID 不同 |
+| `reported_tokens` | `int` | 默认 0。总量完整时等于 `tokens`。有缺报时仅累计明确上报的部分，不能推断免费或可用余额 |
+| `repairs` | `int` | 默认 0。逻辑任务累计使用的结构纠错次数 |
+| `issue` | `tuple[str, str] \| None` | 默认 `None`。`invalid_output` 的字段路径及规则码，隐藏决定时清除。不得在规则中嵌入私密内容 |
 | `task_id` | `str` | 关联同一任务的多次执行。未入场的团队任务可能为空 |
 | `rounds`、`attempts` | `int`、`int \| None` | 模型端口调用轮次及端口报告的传输尝试次数 |
 | `tokens`、`input_tokens`、`output_tokens` | `int \| None` | 三个独立累计值。未知量不按零折算，超额保留真实数值 |
 | `elapsed` | `float` | 本任务已记录的累计活跃秒数 |
-| `proposals`、`calls` | `int` | 模型提案数、累计推进的工具调用位置。静态拒绝和动态处理的计数时点不同 |
+| `proposals`、`calls` | `int` | 模型提案数、累计记账的工具调用数。静态拒绝和动态处理的计数时点不同 |
 | `dispatched`、`reused` | `int` | 实际进入工具执行的次数、读复用或已完成写入复用次数 |
 | `planned`、`checks` | `tuple[ToolCall, ...]`、`tuple[CallCheck, ...]` | 预览提案与静态检查结果 |
 | `waiting`、`writes` | `tuple[Pending, ...]`、`tuple[WriteReceipt, ...]` | 未答复的等待项与可见写入凭据。失败或撤权时凭据可能只存在于会话检查点 |
@@ -212,7 +217,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 ## Event
 
-[源码](../../src/yawn_agent/events.py#L12)
+[源码](../../src/yawn_agent/events.py#L13)
 
 冻结的运行事件。`on_event` 同步接收生命周期元数据，`AgentRun.stream` 还能接收临时正文。`run.events` 只保留选定事件，达到 256 条后先删除最早 64 条。
 
@@ -224,19 +229,19 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 | `tokens`、`attempts`、`calls`、`proposals`、`dispatched`、`reused` | 事件发生时的计量快照。部分事件没有总量数据 |
 | `text` | 流式正文片段。正式发布以最终结果为准 |
 | `completed`、`total`、`cancellable` | 工具进度和是否支持中断的提示 |
-| `timings` | 结束事件的阶段耗时元组，按阶段累加，单位为秒 |
+| `timings` | 结束事件的阶段耗时元组，按本次执行的阶段累加，单位为秒。使用 `perf_counter`，不含先前执行 |
 
 | 事件类别 | `kind` |
 | --- | --- |
-| 执行边界 | `start`、`resumed`、`waiting`、`paused`、`cancelled`、`revoked`、`failed`、`end` |
+| 执行边界 | `start`、`resumed`、`waiting`、`paused`、`cancelled`、`revoked`、`failed`、`persist_failed`、`end` |
 | 推理与上下文 | `context`、`compressed`、`model`、`model_done`、`budget`、`text` |
 | 工具交互 | `proposed`、`validated`、`invalid`、`denied`、`permission`、`planned`、`tool`、`progress`、`tool_done`、`reused` |
 
-`model` 可能先于排队和最终授权，`tool` 可能先于派发前复核。实际计量应读取结果。流队列容量为 32。慢消费者会对生产任务施加背压，提前退出上下文将触发取消和清理。
+`model` 可能先于排队和最终授权，`tool` 可能先于派发前复核。实际计量应读取结果。清理期间的补存异常产生 `persist_failed`，之后仍尝试发出 `end`。同步观察回调的普通异常被隔离，不能用观察者承担持久化。流队列容量为 32。慢消费者会对生产任务施加背压，提前退出上下文将触发取消和清理。
 
 ## Receipt
 
-[源码](../../src/yawn_agent/events.py#L54)
+[源码](../../src/yawn_agent/events.py#L55)
 
 ```text
 Receipt(run_id: str)
@@ -259,7 +264,7 @@ Receipt(run_id: str)
 async Receipt.wait() -> str
 ```
 
-异步等待处理终态。文本从 `pending` 到 `in_context`，收到可处理模型回复后为 `processed`。控制请求生效也记为 `processed`。运行结束仍未消费时为 `unconsumed`。此方法不等待外部送达。业务消息持久化和重投由宿主处理。
+异步等待处理终态。文本从 `pending` 到 `in_context`，收到可处理模型回复后为 `processed`。控制请求生效也记为 `processed`。已进入可恢复上下文、尚未获得可处理回复时为 `checkpointed`，接续该检查点无需再投递正文。其余未消费输入为 `unconsumed`，由宿主按消息 ID 核实是否重投。此方法不等待外部送达。业务消息持久化和重投由宿主处理。
 
 ## 验证依据
 

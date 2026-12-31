@@ -1,6 +1,6 @@
 # 运行生命周期与状态约束
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / YawnAgent 0.7.0rc5
 
 本规范说明 `AgentRun` 的执行顺序、状态变更和异常退出契约。下划线方法为实现定位信息，不属于宿主扩展接口。
 
@@ -62,17 +62,17 @@ sequenceDiagram
 
 | 阶段 | 主要实现 | 进入条件及状态变化 |
 | --- | --- | --- |
-| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L318)、[`_start`](../../src/yawn_agent/agent.py#L1585) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
-| `prepare` | [`_run`](../../src/yawn_agent/agent.py#L807)、[`_context`](../../src/yawn_agent/agent.py#L975) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
-| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L709) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
-| `preflight` | [`_tools_reply`](../../src/yawn_agent/agent.py#L930)、[`_prepare`](../../src/yawn_agent/agent.py#L1312) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
-| `authorization` | [`_execute`](../../src/yawn_agent/agent.py#L1448)、[`_reviewed_call`](../../src/yawn_agent/agent.py#L1386) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
-| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L567)、[`_snapshot`](../../src/yawn_agent/agent.py#L517) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
-| `execute`、`project` | [`_dispatch`](../../src/yawn_agent/agent.py#L1146)、[`_settle_write`](../../src/yawn_agent/agent.py#L1263) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
-| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L1092) | 按原始提案顺序回填已结算的输出前缀 |
-| `validate` | [`Structured.parse`](../../src/yawn_agent/tools.py#L352) | 验证最终输出。允许纠错时只追加最近一次诊断并关闭工具 |
-| `commit` | [`_commit`](../../src/yawn_agent/session.py#L337)、[`_accept`](../../src/yawn_agent/team.py#L269) | 普通会话提交完整增量，团队保留候选记录等待接受，原生计划由宿主提交 |
-| 退出 | [`_start` 清理段](../../src/yawn_agent/agent.py#L1695) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
+| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L322)、[`_start`](../../src/yawn_agent/agent.py#L1651) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
+| `prepare` | [`_run`](../../src/yawn_agent/agent.py#L817)、[`_context`](../../src/yawn_agent/agent.py#L1018) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
+| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L715) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
+| `preflight` | [`_tools_reply`](../../src/yawn_agent/agent.py#L952)、[`_prepare`](../../src/yawn_agent/agent.py#L1354) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
+| `authorization` | [`_execute`](../../src/yawn_agent/agent.py#L1488)、[`_reviewed_call`](../../src/yawn_agent/agent.py#L1432) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
+| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L613)、[`_snapshot`](../../src/yawn_agent/agent.py#L554) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
+| `execute`、`project` | [`_dispatch`](../../src/yawn_agent/agent.py#L1189)、[`_settle_write`](../../src/yawn_agent/agent.py#L1316) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
+| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L1135) | 按原始提案顺序回填已结算的输出前缀 |
+| `validate` | [`Structured.parse`](../../src/yawn_agent/tools.py#L392) | 验证最终输出。允许纠错时只追加最近一次诊断并关闭工具 |
+| `commit` | [`_commit`](../../src/yawn_agent/session.py#L357)、[`_accept`](../../src/yawn_agent/team.py#L270) | 普通会话提交完整增量，团队保留候选记录等待接受，原生计划由宿主提交 |
+| 退出 | [`_start` 清理段](../../src/yawn_agent/agent.py) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
 
 `phase` 描述结果生成时的阶段。恢复位置由检查点确定。多个阶段可重复进入。诊断应同时使用结果、会话检查点和业务记录。
 
@@ -106,6 +106,18 @@ sequenceDiagram
 | `queue_full`、`rejected` | 团队容量不足或宿主拒绝决定 | 检查成员资格、业务版本和重试条件 |
 
 供应商还可通过 `Reply.finish` 提供其他终态。直接运行时，超时、外部任务取消、模型与业务异常可能在设置 `run.result` 后继续向外传播。取得会话失败等执行前错误可能没有结果。`Team.collect` 只将部分预期错误转换成成员级结果，意外错误仍会中止收集。
+
+## 恢复过程中再次中断
+
+1. `Checkpoint.load` 在验证数据后调用宿主的 `claim(scope, id)`。存储认领与本进程执行权分开。宿主应有独占记录、到期策略和已交回答复的可靠副本。
+2. `AgentRun.resume` 比对本次定义、预算上限、身份、工具及受保护历史绑定。`Checkpoint._answers` 检查外部义务、额度及答复类型。上述检查拒绝时，尚未消费本地检查点。
+3. `AgentSession._claim` 复核会话代次、预留席位、未决写入和检查点对象身份，消费当前版本。`_start` 在任何可等待边界前恢复任务 ID、计量、写入事实和附有答复的 `Batch`，然后发出 `resumed`。每个运行仍有独立 ID。
+4. `_verify_writes` 核对旧写入的权限、规范化参数和审批指纹。受保护交换中的读取也需重新核实当前许可。未结算调用重新预检。每一项在使用答复之前重做许可和审批判断。一个待办的答复只允许合并一次。
+5. `Batch.remaining` 在预检前保留原提案，串行时按实际记账位置划分，发生并行空缺时按已开始的调用 ID 排除。`Batch.settle` 按提案顺序形成可回填前缀。已开始但不连续的读可能没有正文，写入始终串行。`_snapshot` 仅持久化已配对历史及必要的写入占位。禁止持久化待投影的外部原文。
+6. `_park`、`_finish_checkpoint` 从当前事实生成下一版本。恢复间发生的写入、已接受的外部结果和已消耗预算不会随旧版本回滚。存储事务如未确认成功，先核对持久游标。撤权只留最少的写入依据，禁止恢复原上下文。
+7. 会话只在正式接纳时纳入完成的交互。团队按席位接纳，未接纳草稿不能进入快照。宿主另行核实业务事务和最终交付。参见[故障矩阵](../releases/0.7.0rc5/interruptions.md)。
+
+普通首轮中，尚无派发、待答项或认领事实的新提案若被控制信号抢先，可留给下一轮重新推理。已开始批次的暂停保留待执行项。实时纠偏可以舍弃过时的本地提案，不能据此消除已经交回的外部结果。持续权限变化应通过 `current`、`permit` 及撤权处理，不能依赖工具在目录中的显示状态。
 
 ## 提交与中断不变量
 

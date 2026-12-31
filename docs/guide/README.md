@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-适用版本为 `yawn-agent 0.7.0rc4`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+适用版本为 `yawn-agent 0.7.0rc5`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。每个 Python 代码块都是完整脚本，可以单独保存成 `demo.py` 运行。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
@@ -24,14 +24,14 @@
 下面的 PowerShell 命令使用 `uv` 创建独立环境。假设你在源码仓库根目录，手里已有本地候选版 wheel。把 `$dist` 改成实际存放 wheel 的目录。全程使用同一个 PowerShell 窗口，无需激活环境。
 
 ```powershell
-$dist = '..\yawn-wheels\0.7.0rc4\final'
+$dist = '..\yawn-wheels\0.7.0rc5\final'
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
-uv pip install --python $python "$dist\yawn_agent-0.7.0rc4-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_agent-0.7.0rc5-py3-none-any.whl"
 & $python -I -c "from importlib.metadata import version; print(version('yawn-agent'))"
 ```
 
-看到 `0.7.0rc4` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
+看到 `0.7.0rc5` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
 
 ## 第一次对话
 
@@ -73,10 +73,10 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。使用配套的 `yawn-agent-inference 0.7.0rc2` 和 `yawn-inference 0.1.13`。安装时可能需要从包索引下载推理客户端的依赖。
+这一步可选。使用配套的 `yawn-agent-inference 0.7.0rc3` 和 `yawn-inference 0.1.14`。安装时可能需要从包索引下载推理客户端的依赖。
 
 ```powershell
-uv pip install --python $python "$dist\yawn_inference-0.1.13-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc2-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_inference-0.1.14-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc3-py3-none-any.whl"
 ```
 
 从应用配置或密钥服务提供三个环境变量。`YAWN_DEMO_MODEL` 是模型名，`YAWN_DEMO_URL` 是兼容服务的 API 基础地址，例如 `https://example.invalid/v1` 这样的格式，`YAWN_DEMO_KEY` 是访问密钥。不要把密钥写进源码、消息、工具参数或日志。
@@ -190,6 +190,8 @@ asyncio.run(main())
 
 想先预览模型的工具提案时，创建 `run = chat.turn()`，设置 `run.dry_run = True` 后执行 `await run.run(text)`。查看结果的 `planned` 和 `checks`。预览仍会发起真实推理，跳过工具派发、动态工具授权和审批，也不会提交历史。正式执行时必须重新核验。
 
+需要配置工具时，可以直接用 `@tool(writes=True, version="archive-1")`。装饰后的名称是 `Tool`。如果业务代码还要调用原函数，使用 `archive_tool = tool(archive, writes=True, version="archive-1")`。两种写法使用同一套校验和派发逻辑。变更绑定资源时同步更换版本或可信审批引用。
+
 ## 结构化回答和自动纠错
 
 只关心字段和类型时，把可信的 dataclass 传给 `output` 即可。需要校验“数量不能超过本次库存”时，用 `Structured` 把本次查到的库存和校验规则绑定起来。
@@ -242,7 +244,7 @@ asyncio.run(main())
 | `max_output_tokens` | 单次请求的输出上限，不能限制输入的实际计费 |
 | `seconds` 和 `model_seconds` | 前者限制任务活跃时间，后者限制单次模型请求。等待用户审批的空闲时间不计入活跃时间 |
 
-库存示例里，最后一次回答刚好用完 7 个 token，仍能提交。把上限改成 4，第一轮就花完了额度，工具不会派发。此时正文为空，第二行输出 `1 0 4`，`result.reason` 为 `budget`。若开启 token 上限却拿不到总用量，会得到 `usage_missing`。`tokens=None` 表示用量未知。
+库存示例里，最后一次回答刚好用完 7 个 token，仍能提交。把上限改成 4，第一轮就花完了额度，工具不会派发。此时正文为空，第二行输出 `1 0 4`，`result.reason` 为 `budget`。若开启 token 上限却拿不到总用量，会得到 `usage_missing`。`tokens=None` 表示总量未知。若重试中只有第一次上报 3 个 token，`reported_tokens` 仍为 3。对同一 `task_id` 保存最新累计量并核对执行顺序，不能把多份恢复结果相加。
 
 有可靠的输入估算时，可给 `Agent(estimate_input=...)` 传入接收 `ModelRequest` 的同步函数，返回估算的输入 token 数。实际计费仍以服务端为准，框架保留真实超额数字。字符窗口和 token 预算使用不同单位。
 
@@ -467,6 +469,54 @@ asyncio.run(main())
 
 框架无法让外部写入、宿主数据库提交和平台送达同时生效。包含 SQLite 领取、文件移动、断线核验和交付的完整流程见[文件整理示例](../../examples/organize.py)。
 
+### 外部结果交回后再次中断
+
+先把外部结果和操作 ID 写入自己的可信记录，再向当前任务提交。以下示例只模拟记录，不产生外部写入。在 `resumed` 事件上暂停，随后再次恢复。由于配置了投影，检查点不能保存投影前的原文。
+
+```python
+import asyncio
+from yawn_agent import Agent, Reply, ToolCall, Wait, tool
+
+@tool(writes=True, version="orders-v1")
+def save():
+    raise AssertionError("由宿主执行")
+
+class Offline:
+    async def complete(self, request):
+        if request.messages[-1].role == "tool":
+            assert request.messages[-1].text == "已保存"
+            return Reply("完成", tokens=2)
+        return Reply(tool_calls=(ToolCall("p", "save", "{}"),), tokens=3)
+
+async def main():
+    def observe(event):
+        if event.kind == "resumed" and not run.result:
+            run.steer(kind="pause", scope="orders")
+
+    def project(item, result):
+        assert result.content == "saved"
+        return "已保存"
+
+    chat = Agent(Offline(), [save], project=project).session(
+        scope="orders", on_event=observe,
+        review=lambda item: Wait("external", "等待结果", "order/1"),
+    )
+    pending, = (await chat.run("保存")).waiting
+    ledger = {pending.id: "saved"}
+    run = chat.turn()
+    paused = await run.resume(ledger)
+    assert paused.reason == "paused" and chat.recovery == "redeliver"
+    answers = {p.id: ledger[p.id] for p in chat.checkpoint.waiting if p.redeliver}
+    result = await chat.resume(answers)
+    assert result.completed and result.committed and result.tokens == 5
+    assert result.writes[0].id == pending.id
+    print(result.text)
+
+asyncio.run(main())
+```
+
+未配置投影时，已收到的字符串可随受保护检查点保存。若 `chat.recovery == "resume"` 且没有其他新答复，直接执行 `await chat.resume()`。业务账本应加密或限制访问。撤权后禁止重新投递给原身份。
+
 ## 多成员协作
 
 一个 `Team` 包含多份独立会话。下面让仓库和客服各自审核一笔预订。假设客服拿到的报价版本已经过期，应用只接受仓库的决定。两次推理都应计费。
@@ -531,7 +581,7 @@ asyncio.run(main())
 
 **控制并发。** 示例的池允许总共 2 个任务、同一键 1 个任务，最多另排队 8 个。对同一成员的任务应顺序提交。带 token 总额的共享账户会串行核算模型请求，以免并发花掉同一份余额。`timeout` 覆盖排队、执行和回调前复核，汇总复核另有一个等长窗口。同步回调和取消清理可能让实际等待更久。
 
-**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`team.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `team.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](../releases/0.7.0rc4/team.md)。
+**重启后只补未决任务。** 在接受决定的同一事务内，应用应核对授权与资料版本，保存业务任务 ID、决定、消费进度、`team.snapshot(only=[name])` 和共享账户状态。整队空闲后可用 `team.snapshot()`。带时限的共享账户需要等活跃任务结束再导出。恢复时只调用一次 `SharedBudget.restore(data, limit=当前上限)`，把同一对象交给各成员。已接受的决定从业务记录读取。即使汇总复核因超时隐藏了正文，先前的提交也可能已经完成。详见[团队提交和恢复](../api/team.md)。
 
 ## 接入已有应用
 
@@ -576,7 +626,7 @@ asyncio.run(main())
 
 ## 排查未完成的任务
 
-先检查 `chat.uncertain`、`chat.checkpoint` 和业务提交记录，再决定能否重试。不要只根据 `result.text` 是否为空做判断。建议记录 `task_id`、`reason`、`phase`、`committed`、`rounds`、`attempts`、`tokens`、`dispatched`。`rounds` 统计推理轮次，`attempts` 统计已报告的传输尝试次数，`dispatched` 统计真正派发的工具次数。
+先检查 [`chat.recovery`](../api/core.md#agentsessionrecovery)、`chat.uncertain`、`chat.checkpoint` 和业务提交记录，再决定能否重试。不要只根据 `result.text` 是否为空做判断。建议记录 `task_id`、`reason`、`phase`、`committed`、`rounds`、`attempts`、`tokens`、`dispatched`。`rounds` 统计推理轮次，`attempts` 统计已报告的传输尝试次数，`dispatched` 统计真正派发的工具次数。
 
 | 看到的现象 | 建议操作 |
 | --- | --- |
@@ -631,4 +681,4 @@ asyncio.run(main())
 | 多轮讨论与定向交接 | [roundtable.py](../../examples/roundtable.py) |
 | 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../../examples/werewolf.py) |
 
-从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc3 迁移说明](../releases/0.7.0rc4/migration.md)、[架构与故障边界](../releases/0.7.0rc4/architecture.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。
+狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc4 迁移说明](../releases/0.7.0rc5/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。

@@ -1,6 +1,6 @@
 # 上下文、历史留存与大结果存储
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc4
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
 
 标准会话使用 `Message` 序列，原生宿主可以保留字典形式的消息。两种格式的窗口算法和适用范围不同。
 
@@ -13,7 +13,7 @@
 
 ## ContextWindow
 
-[源码](../../src/yawn_agent/context.py#L450)
+[源码](../../src/yawn_agent/context.py#L469)
 
 ```text
 ContextWindow(
@@ -42,21 +42,21 @@ ContextWindow.fit(messages: tuple[Message, ...], *, protected_from: int) -> tupl
 
 ## ContextOverflow
 
-[源码](../../src/yawn_agent/context.py#L199)
+[源码](../../src/yawn_agent/context.py#L212)
 
 `ValueError` 子类。表示必要消息无法容纳，或发现孤立工具结果、错误调用关联、重复 ID 等无效批次。标准执行循环在上下文准备路径将其转换为 `context_limit`。
 
 ## 历史索引与成本
 
-[会话索引](../../src/yawn_agent/context.py#L294)为普通历史行维护累计字符偏移，为固定消息维护位置。成功提交通常只验证并追加增量。留存按完整轮次处理，每条非固定消息至少计一个字符。单轮超过整个留存上限时该轮可能全部淘汰，固定指令与未完成交换另行保护。
+[会话索引](../../src/yawn_agent/context.py#L307)为普通历史行维护累计字符偏移，为固定消息维护位置。成功提交通常只验证并追加增量。留存按完整轮次处理，每条非固定消息至少计一个字符。单轮超过整个留存上限时该轮可能全部淘汰，固定指令与未完成交换另行保护。
 
-[窗口选择](../../src/yawn_agent/context.py#L466)在索引有效、未启用摘要、请求尾部以用户消息开始时，优先二分定位后缀并校准轮次边界。空行和超长工具结果可能使留存计量与可见计量不同，差异接近当前窗口时改为从尾部局部计量。正式历史仍保留原有工具正文。
+[窗口选择](../../src/yawn_agent/context.py#L484)在索引有效、未启用摘要、请求尾部以用户消息开始时，优先二分定位后缀并校准轮次边界。空行和超长工具结果可能使留存计量与可见计量不同，差异接近当前窗口时改为从尾部局部计量。正式历史仍保留原有工具正文。
 
-列表编辑会使索引失效，下一次提交可能需要重建。完整恢复、固定消息、头部淘汰、摘要、未开启窗口的全历史请求和全量快照仍可能随历史增长。性能数据见[混合历史测量](../performance/history-rc4.md)。
+列表编辑会使索引失效，下一次提交可能需要重建。完整恢复、固定消息、头部淘汰、摘要、未开启窗口的全历史请求和全量快照仍可能随历史增长。性能数据见[混合历史测量](../performance/performance-rc5.md)。
 
 ## Results
 
-[源码](../../src/yawn_agent/results.py#L32)
+[源码](../../src/yawn_agent/results.py#L35)
 
 ```text
 Results(
@@ -93,10 +93,10 @@ Results.save(text: str) -> str
 ### Results.project
 
 ```text
-Results.project(item: Invocation, result: ToolOutput) -> str
+async Results.project(item: Invocation, result: ToolOutput) -> str
 ```
 
-正文长度不超过阈值时直接返回正文。超限时保存内容并返回含 `ref`、`chars`、`tool` 的 JSON。非成功结果另带 `status`。投影发生在工具函数返回后，无法消除生成原文的成本。
+必须等待返回值。正文长度不超过阈值时在当前线程直接返回正文。超限时通过 `run_blocking` 写数据文件和行索引，调用线程复核授权并替换清单。取消时先等待写线程结束，再清理未发布文件。清单与文件身份检查仍是同步操作。成功外置后返回含 `ref`、`chars`、`tool` 的 JSON。非成功结果另带 `status`。投影发生在工具函数返回后，无法消除生成原文的成本。
 
 ### Results.query
 
@@ -147,7 +147,7 @@ anchored_window(
 
 ## Window
 
-[源码](../../src/yawn_agent/context.py#L47)
+[源码](../../src/yawn_agent/context.py#L48)
 
 ```text
 Window(
@@ -175,7 +175,7 @@ clip_message(text: str, limit: int, *, marker: str = '…') -> str
 
 ## compact_tools
 
-[源码](../../src/yawn_agent/context.py#L148)
+[源码](../../src/yawn_agent/context.py#L161)
 
 ```text
 compact_tools(
