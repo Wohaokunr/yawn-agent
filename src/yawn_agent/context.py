@@ -274,6 +274,12 @@ def _units(
     return turns, batches
 
 
+def _row_cost(message: Message) -> tuple[int, int]:
+    """Retention charges at least one character. A model view can charge zero."""
+    size = _chars(message)
+    return max(1, size), size
+
+
 def retain_history(messages: list[Message], chars: int) -> list[Message]:
     """Keep a suffix of complete turns on successful commit.
 
@@ -283,7 +289,7 @@ def retain_history(messages: list[Message], chars: int) -> list[Message]:
     """
     turns, _ = _units(messages, len(messages), committed=True)
     for turn in reversed(turns):
-        chars -= sum(max(1, _chars(messages[i])) for i in turn)
+        chars -= sum(_row_cost(messages[i])[0] for i in turn)
         if chars < 0:
             return [
                 replace(row, continuation=None) if row.continuation is not None else row
@@ -380,11 +386,11 @@ class _History(list[Message]):
             if m.role in ("system", "developer"):
                 self._pins.append(len(ends) - 1)
             else:
-                size = _chars(m)
-                cost += max(1, size)
-                # Retention charges at least one character. The model view
-                # charges zero for empty rows and clips *settled* tool results.
-                if not size or (m.role == "tool" and len(m.text) > self._tool_chars):
+                retained, size = _row_cost(m)
+                cost += retained
+                if retained != size or (
+                    m.role == "tool" and len(m.text) > self._tool_chars
+                ):
                     self._special = cost
             ends.append(cost)
             if m.continuation is not None:
@@ -398,7 +404,7 @@ class _History(list[Message]):
             first = self._boundary(bisect_left(ends, cost - limit))
             # A separately committed notice is complete by itself. Do not
             # evict it together with an older chain of consecutive user rows.
-            if notice and first == len(self) and _chars(self[-1]) <= limit:
+            if notice and first == len(self) and _row_cost(self[-1])[0] <= limit:
                 first -= 1
             if self._pins:
                 pinned = self._before(first)
