@@ -1,6 +1,6 @@
 # yawn-agent
 
-**0.7.0rc7 · 本地候选** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc7/migration.md)
+**[0.7.0rc7 · 预发布版](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc7/migration.md)
 
 YawnAgent 使用 Python 标准库执行异步模型请求、工具调用和可恢复会话。一次普通对话只需 `result = await Agent(model).session().run("你好")`。连续交互或需要恢复时，请保留同一个会话。
 
@@ -21,7 +21,7 @@ async def review(model, lookup, goal):
     return await team.run(goal)
 ```
 
-`lookup` 是用 `@tool` 注册的业务工具。模型可以请求一人或多人协助。每次 `team.run` 隔离会话，显式复用 `team.session()` 才延续历史。业务规则可用 `check` 和 `Structured` 验收。[快速上手](docs/guide/README.md#第一支团队) · [团队 API](docs/api/team.md) · [从 rc5 迁移](docs/releases/team-migration.md)。上述入口需要本次源码构建的包。
+`lookup` 是用 `@tool` 注册的业务工具。模型可以请求一人或多人协助。每次 `team.run` 隔离会话，显式复用 `team.session()` 才延续历史。业务规则可用 `check` 和 `Structured` 验收。[快速上手](docs/guide/README.md#第一支团队) · [团队 API](docs/api/team.md) · [从 rc5 迁移](docs/releases/team-migration.md)。自主协作入口已包含在 rc7 核心包中。
 
 Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. Bind one conversation with `session = agent.session()` and use `await session.run("Hello")` for each new task. `session.turn()` creates an addressable single-use `AgentRun` for streaming, steering and delegation. Explicit `AgentRun(agent, session)` remains supported. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
 

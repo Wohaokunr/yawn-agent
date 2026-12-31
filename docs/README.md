@@ -1,10 +1,10 @@
 # YawnAgent 中文项目文档
 
-**本地候选** `0.7.0rc7`　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
+**预发布版** [`0.7.0rc7`](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
 
 YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记忆、审批恢复和多成员协作能力。应用通过模型协议连接推理实现，并负责业务身份、持久化和最终交付。
 
-先运行[第一支团队](guide/README.md#第一支团队)，再看[自主协作迁移](releases/team-migration.md)。新接口需要从本次源码安装。
+先运行[第一支团队](guide/README.md#第一支团队)，再看[自主协作迁移](releases/team-migration.md)。核心 wheel 已包含团队接口，配套示例位于仓库的 `examples/` 目录。
 
 ## 使用与设计
 

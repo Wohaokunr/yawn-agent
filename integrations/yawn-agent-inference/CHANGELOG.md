@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.7.0rc4 · 本地候选
+## [0.7.0rc4](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7) · 预发布版
 
-公开 `usage_fields` 和 `UsageFields`，普通回复、异常和原生宿主共用计量映射。明确未发出的零次尝试与已发送但缺报分开处理。配套核心 0.7.0rc6、推理库 0.1.15。
+公开 `usage_fields` 和 `UsageFields`，普通回复、异常和原生宿主共用计量映射。明确未发出的零次尝试与已发送但缺报分开处理。新增 `openai_model` 异步上下文入口。配套核心 0.7.0rc7、推理库 0.1.15。
 
 ## 0.7.0rc3
 

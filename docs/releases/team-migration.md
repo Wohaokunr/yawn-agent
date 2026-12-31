@@ -2,7 +2,7 @@
 
 [快速上手](../guide/README.md#第一支团队) · [Team API](../api/team.md) · [可运行通知示例](../../examples/editorial.py)
 
-本页针对当前源码。核心库和适配器尚未发布新版本，按照[安装步骤](../guide/README.md#安装)从本地构建。不要用旧包的版本号判断接口是否存在。
+本页对应 [YawnAgent 0.7.0rc7](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)。使用预发布版核心 wheel 即可运行团队，也可以按照[安装步骤](../guide/README.md#安装)从源码构建。
 
 ## 删除应用里的转发工具
 

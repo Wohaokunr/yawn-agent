@@ -1,6 +1,6 @@
 # yawn-agent-inference
 
-**本地候选 0.7.0rc4** · 核心 0.7.0rc6 · 推理库 0.1.15
+**[预发布版 0.7.0rc4](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)** · 核心 0.7.0rc7 · [推理库 0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15)
 
 `usage_fields(usage: dict[str, int], *, attempts: int | None = None) -> UsageFields` 将传输记录映射成 `attempts`、`tokens`、`reported_tokens`、`input_tokens`、`output_tokens`。标准端口和原生宿主调用相同的函数。只有明确零次且无计量记录时才将缺失消耗映射为零。业务计费仍由宿主完成。
 
@@ -20,7 +20,7 @@ One protocol exception applies without a token cap. If the endpoint retries an u
 
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
-## OpenAI-compatible connections in the source tree
+## OpenAI-compatible connections
 
 ```python
 from yawn_agent_inference import openai_model

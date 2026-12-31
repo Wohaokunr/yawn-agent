@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-本文使用本地候选 0.7.0rc7。自主协作随本次工作树构建，rc5 不含新入口。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+本文使用 [0.7.0rc7 预发布版](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)。从 rc5 升级时，请先阅读[团队迁移说明](../releases/team-migration.md)。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一支团队](#第一支团队)开始。需要了解单个成员的执行方式时再看[第一次对话](#第一次对话)。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
@@ -116,7 +116,7 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。下面假定同级目录有 `yawn-inference` 的 0.1.15 源码。也可以把第一个路径换成对应的 wheel。使用仓库内的适配器源码以取得 `openai_model`。
+这一步可选。下面的命令假定同级目录有 `yawn-inference` 的 0.1.15 源码。也可以将两个路径分别换成 [yawn-inference 0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15) 与 [yawn-agent-inference 0.7.0rc4](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7) 的 wheel 路径。
 
 ```powershell
 uv pip install --python $python ../yawn-inference ./integrations/yawn-agent-inference
