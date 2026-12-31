@@ -474,3 +474,24 @@ class Plans(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.reason, result.dispatched), ("budget", 1))
         self.assertEqual(outputs, [(batch("first").tool_calls, ("done",))])
         self.assertEqual(run.settled_tools, {"first"})
+
+    async def test_sync_replay_cannot_publish_success_after_revocation(self):
+        current = AsyncMock(return_value=True)
+
+        def commit(*_):
+            current.return_value = False
+
+        run = AgentRun(
+            RunPlan(
+                complete=AsyncMock(return_value=batch("send")),
+                preflight=lambda _: True,
+                execute=AsyncMock(return_value=ToolOutput("sent", stop=True)),
+                replay=commit,
+            ),
+            current=current,
+        )
+        result = await run.run()
+        self.assertEqual(
+            (result.reason, result.dispatched, run.settled_tools),
+            ("revoked", 1, frozenset()),
+        )

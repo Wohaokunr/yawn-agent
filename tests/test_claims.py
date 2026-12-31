@@ -153,3 +153,25 @@ class Claims(IsolatedAsyncioTestCase):
         parent.activate()
         self.assertEqual(leaf.discover(), ())
         self.assertEqual((await leaf.run("go")).reason, "revoked")
+
+    async def test_review_can_change_permission_before_dispatch(self):
+        effects = []
+        model = AsyncMock()
+        model.complete.return_value = Reply(tool_calls=(ToolCall("a", "save", "{}"),))
+        permit = AsyncMock(return_value=True)
+        revoke = False
+
+        def review(_):
+            if revoke:
+                permit.return_value = False
+            return Wait("confirm", "save?", "v1")
+
+        session = Agent(model, [definition(effects)]).session(
+            permit=permit, review=review
+        )
+        (pending,) = (await session.run("go")).waiting
+        revoke = True
+        result = await session.resume({pending.id: True})
+        self.assertEqual(
+            (result.reason, result.dispatched, effects), ("revoked", 0, [])
+        )

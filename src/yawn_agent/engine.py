@@ -25,6 +25,10 @@ def minimum(first: N | None, second: N | None) -> N | None:
     return first if second is None or first <= second else second
 
 
+class Revoked(Exception):
+    """Interrupt a live request before publishing more output."""
+
+
 class StopRun(Exception):
     """An operation cannot continue. Only the safe reason reaches the caller."""
 

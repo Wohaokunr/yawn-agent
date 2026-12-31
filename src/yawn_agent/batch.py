@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from .budget import Budget
-from .engine import AgentRound
+from .checkpoint import Pending, Wait, WriteReceipt
+from .engine import AgentRound, Revoked
 from .tools import (
     CallCheck,
     InvalidToolCall,
@@ -22,11 +24,52 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from collections.abc import Set as AbstractSet
 
-    from .checkpoint import Pending
     from .model import Reply, ToolCall
     from .tools import Tool
 
 Entries = list[tuple[Invocation, ToolOutput | None]]
+
+
+def completed(writes: list[WriteReceipt], key: str, step: int) -> bool:
+    if key:
+        for receipt in reversed(writes):
+            if receipt.key == key and receipt.step < step:
+                return receipt.status == "success"
+    return False
+
+
+def review_call(
+    item: Invocation,
+    definition: Tool | None,
+    review: Callable[[Invocation], Wait | None] | None,
+) -> tuple[Wait | None, str]:
+    if not definition:
+        return None, ""
+    wait = None
+    if review or definition.confirm:
+        before = call_key(item.call.name, item.arguments)
+        if definition.confirm:
+            wait = definition.confirm(item)
+            if not isinstance(wait, Wait) or wait.kind != "confirm":
+                raise ValueError("A write confirmation is required")
+            if review and review(item) not in (None, wait):
+                raise ValueError("Conflicting approval policies")
+        elif review:
+            wait = review(item)
+        if before != call_key(item.call.name, item.arguments):
+            raise Revoked
+    if not definition.writes or (wait and wait.kind == "ask"):
+        return wait, ""
+    # Keep only a fingerprint of the settled operation, independent of model IDs.
+    key = call_key(
+        item.call.name,
+        {
+            "args": item.arguments,
+            "kind": wait.kind if wait else "",
+            "reference": wait.reference if wait else "",
+        },
+    )
+    return wait, sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 @dataclass(slots=True)
@@ -34,12 +77,37 @@ class Batch:
     """One validated proposal. Outputs are the settled prefix in proposal order."""
 
     reply: Reply
-    answers: dict[str, Pending]
+    tools: dict[str, Tool] = field(repr=False)
+    answers: dict[str, Pending] = field(default_factory=dict)
     items: Entries = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
 
     # Only live during a parallel group. Admission may skip earlier busy slots.
     started: set[str] | None = None
+
+    def hold(
+        self,
+        item: Invocation,
+        request: Wait,
+        *,
+        review: Callable[[Invocation], Wait | None] | None,
+        writes: list[WriteReceipt],
+        together: bool,
+        project: bool,
+    ) -> None:
+        """Only coalesce requests whose approval needs no further live checks."""
+        if item.call.id not in self.answers:
+            self.answers[item.call.id] = Pending(item.call, request)
+        if not together:
+            return
+        for later, _ in self.items[item.index + 1 :]:
+            if later.call.id in self.answers:
+                continue
+            needed, key = review_call(later, self.tools[later.call.name], review)
+            if needed and not completed(writes, key, item.step.index):
+                if needed.kind == "external" and project:
+                    break
+                self.answers[later.call.id] = Pending(later.call, needed)
 
     def remaining(
         self, calls: int, *, claimed: tuple[Pending, ...] | None, project: bool
@@ -105,11 +173,24 @@ class Batch:
             else "stopped"
         )
 
-    def parallel_end(self, tools: dict[str, Tool], width: int) -> int:
+    def settle_group(self, results: list[ToolOutput], streak: list[str]) -> str:
+        """Only consume the started prefix. A queued sibling may be superseded."""
+        assert self.started is not None
+        terminal = ""
+        for result in results:
+            if self.items[len(self.outputs)][0].call.id not in self.started:
+                break
+            reason = self.settle(result, streak)
+            terminal = terminal or reason
+        else:
+            self.started = None
+        return terminal
+
+    def parallel_end(self, width: int) -> int:
         start = end = len(self.outputs)
         while end < min(start + width, len(self.items)):
             entry, rejection = self.items[end]
-            if rejection or not tools[entry.call.name].parallel_safe:
+            if rejection or not self.tools[entry.call.name].parallel_safe:
                 break
             end += 1
         return end
