@@ -4,13 +4,13 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-agent-inference"
-version = "0.7.0rc2"
+version = "0.7.0rc3"
 description = "Model adapter from yawn-agent to yawn-inference"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10,<4"
-dependencies = ["yawn-agent>=0.7.0rc4,<0.8", "yawn-inference>=0.1.13,<0.2"]
+dependencies = ["yawn-agent>=0.7.0rc5,<0.8", "yawn-inference>=0.1.14,<0.2"]
 
 [tool.uv.build-backend]
 source-include = ["CHANGELOG.md", "examples/*.py", "tests/*.py", "ORIGIN.md"]

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0rc3 — local candidate
+
+Preserve shared token balances on local validation and route rejection. Report borrowed endpoint timeouts with attempt counts and known usage. Requires yawn-agent>=0.7.0rc5,<0.8 and yawn-inference>=0.1.14,<0.2.
+
 ## 0.7.0rc2 — local candidate
 
 Forward total token allowance and estimated input separately from the output ceiling. Return metered budget and usage_missing outcomes to the agent. Requires yawn-agent>=0.7.0rc4,<0.8 and yawn-inference>=0.1.13,<0.2.

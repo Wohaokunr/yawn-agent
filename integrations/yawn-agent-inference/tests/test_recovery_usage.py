@@ -2,7 +2,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from yawn_agent import Agent, Budget, ModelError, ModelRequest, tool
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    Budget,
+    Media,
+    Message,
+    ModelError,
+    ModelRequest,
+    SharedBudget,
+    tool,
+)
 from yawn_inference import (
     Client,
     Completion,
@@ -17,6 +27,61 @@ from yawn_agent_inference import InferenceModel
 
 
 class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_dispatch_rejection_preserves_shared_tokens(self):
+        shared = SharedBudget(Budget(tokens=10))
+
+        class Transport:
+            complete = AsyncMock(
+                return_value=Completion("ok", usage={"total_tokens": 3})
+            )
+
+        route = Route("m", "https://example.invalid", "k")
+        async with Client({"default": route}, transport=Transport()) as client:
+            model = InferenceModel(client)
+            with self.assertRaisesRegex(ModelError, "empty_media") as invalid:
+                await model.complete(
+                    ModelRequest((Message("user", "", (Media("image", ""),)),))
+                )
+            self.assertEqual(
+                (invalid.exception.attempts, invalid.exception.tokens), (0, 0)
+            )
+            run = AgentRun(
+                Agent(InferenceModel(client, route="missing")), shared=shared
+            )
+            with self.assertRaisesRegex(ModelError, "no_route") as missing:
+                await run.run("bad")
+            error = missing.exception
+            self.assertEqual(
+                (error.attempts, error.tokens, error.input_tokens, error.output_tokens),
+                (0, 0, 0, 0),
+            )
+            self.assertEqual((shared.rounds, shared.tokens), (1, 0))
+            result = await AgentRun(Agent(model), shared=shared).run("good")
+            self.assertEqual((result.text, shared.rounds, shared.tokens), ("ok", 2, 3))
+            Transport.complete.assert_awaited_once()
+
+    async def test_borrowed_endpoint_timeout_preserves_attempts_and_known_usage(self):
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                yield SimpleNamespace(choices=[], usage={"total_tokens": 4})
+                raise TimeoutError
+
+        for streaming in (False, True):
+            with (
+                patch(
+                    "yawn_inference.transport.request_completion",
+                    side_effect=[Stream() if streaming else TimeoutError()],
+                ),
+                self.assertRaisesRegex(ModelError, "timeout") as failed,
+            ):
+                model = InferenceModel(Endpoint(None, "m", 1), streaming=streaming)
+                await model.complete(ModelRequest(()))
+            self.assertEqual(failed.exception.attempts, 1)
+            self.assertEqual(failed.exception.tokens, 4 if streaming else None)
+        Stream.close.assert_awaited_once()
+
     async def test_billed_retry_failure_then_inference_only_resume(self):
         writes = []
         calls: list[Request] = []

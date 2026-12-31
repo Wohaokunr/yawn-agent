@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Any
 from yawn_agent import ModelError, Reply, ToolCall
 from yawn_inference import (
     Completion,
+    Endpoint,
     InferenceError,
     Request,
     assistant_payload,
+    classify_llm_error,
     collect_stream,
     message_result,
     usage_tokens,
@@ -18,7 +20,7 @@ from yawn_inference import (
 
 if TYPE_CHECKING:
     from yawn_agent import Media, Message, ModelRequest
-    from yawn_inference import Client, Endpoint
+    from yawn_inference import Client
 
 
 def _media(part: Media) -> dict[str, Any]:
@@ -133,11 +135,14 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
     )
 
 
-def _counts(usage: dict[str, int]) -> dict[str, int | None]:
+def _counts(
+    usage: dict[str, int], *, attempts: int | None = None
+) -> dict[str, int | None]:
+    missing = 0 if attempts == 0 and not usage else None
     return {
-        "tokens": usage.get("total_tokens"),
-        "input_tokens": usage.get("prompt_tokens"),
-        "output_tokens": usage.get("completion_tokens"),
+        "tokens": usage.get("total_tokens", missing),
+        "input_tokens": usage.get("prompt_tokens", missing),
+        "output_tokens": usage.get("completion_tokens", missing),
     }
 
 
@@ -198,14 +203,29 @@ class InferenceModel:
                 result = await collect_stream(stream, on_text=on_text)
             return replace(reply(result), attempts=attempts)
         except InferenceError as exc:
+            counts = _counts(exc.usage, attempts=attempts)
             if exc.kind in {"budget", "usage_missing"}:
-                return Reply(
-                    "", (), finish=exc.kind, attempts=attempts, **_counts(exc.usage)
-                )
-            raise ModelError(exc.kind, attempts=attempts, **_counts(exc.usage)) from exc
+                return Reply("", (), finish=exc.kind, attempts=attempts, **counts)
+            raise ModelError(exc.kind, attempts=attempts, **counts) from exc
         except ModelError as exc:
             exc.attempts = attempts
+            if not attempts and all(
+                n is None for n in (exc.tokens, exc.input_tokens, exc.output_tokens)
+            ):
+                exc.tokens = exc.input_tokens = exc.output_tokens = 0
             raise
+        except Exception as exc:
+            # Borrowed endpoints leave SDK errors intact for host retry policy.
+            if (
+                not isinstance(self.client, Endpoint)
+                or classify_llm_error(exc) != "timeout"
+            ):
+                raise
+            raise ModelError(
+                "timeout",
+                attempts=attempts,
+                **_counts(self.client.usage, attempts=attempts),
+            ) from None
 
 
 __all__ = [
