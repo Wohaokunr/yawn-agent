@@ -1285,12 +1285,17 @@ class AgentRun(Generic[T]):
                     "Verify the result before retrying.", status="unknown"
                 )
             raise
-        if write_key and result.status in ("cancelled", "interrupted"):
-            result = replace(result, status="unknown")
-        if write_key and result.status in ("success", "unknown"):
-            self._settle_write(item, write_key, result.status, review)
-        elif write_key and self.persist:
-            self._settle_write(item, write_key, "not_executed", review)
+        if write_key:
+            if result.status in ("cancelled", "interrupted"):
+                result = replace(result, status="unknown")
+            self._settle_write(
+                item,
+                write_key,
+                result.status
+                if result.status in ("success", "unknown")
+                else "not_executed",
+                review,
+            )
         if isinstance(self.agent, Agent) and self.agent.project:
             result = await self._project(item, result)
         await self._emit("tool_done", item.call, result.status)
@@ -1342,12 +1347,8 @@ class AgentRun(Generic[T]):
     def _completed(self, key: str, step: int) -> bool:
         if key:
             for receipt in reversed(self._writes):
-                if (
-                    receipt.key == key
-                    and receipt.step < step
-                    and receipt.status == "success"
-                ):
-                    return True
+                if receipt.key == key and receipt.step < step:
+                    return receipt.status == "success"
         return False
 
     async def _prepare(

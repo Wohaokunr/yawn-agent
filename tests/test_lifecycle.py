@@ -25,31 +25,38 @@ class Model:
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
-    async def test_negative_receipt_never_hides_a_successful_same_batch_write(self):
+    async def test_latest_same_batch_write_is_retried_only_until_verified(self):
         from yawn_agent import ToolOutput
 
-        effects = []
+        effects, attempts = [], []
         for durable in (True, False):
             effects.clear()
+            attempts[:] = [True, False, True]
 
             @tool(writes=True)
             def save():
+                if not attempts.pop(0):
+                    return ToolOutput("no effect", status="failed")
                 effects.append(1)
-                return ToolOutput(
-                    "ok" if len(effects) == 1 else "no",
-                    status="success" if len(effects) == 1 else "failed",
-                )
+                return "done"
 
-            a, b, c = (ToolCall(k, "save", "{}") for k in "abc")
+            a, b, c, d = (ToolCall(k, "save", "{}") for k in "abcd")
             model = Model(
-                Reply(tool_calls=(a, b)), Reply(tool_calls=(c,)), Reply("done")
+                Reply(tool_calls=(a, b)),
+                Reply(tool_calls=(c,)),
+                Reply(tool_calls=(d,)),
+                Reply("done"),
             )
             session = Agent(model, [save]).session(
                 persist=(lambda _: None) if durable else None
             )
-            result = await session.run("go")
+            result = await session.run("save twice")
             self.assertEqual(
-                (result.dispatched, result.reused, effects), (2, 1, [1, 1])
+                [w.status for w in result.writes],
+                ["success", "not_executed", "success"],
+            )
+            self.assertEqual(
+                (result.dispatched, result.reused, effects), (3, 1, [1, 1])
             )
 
     async def test_preview_reuses_whole_batch_schema_and_preserves_intent(self):

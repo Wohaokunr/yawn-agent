@@ -337,7 +337,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             await waiting
         assert session.checkpoint
         self.assertEqual(session.checkpoint.calls, 2)
-        (op,) = session.checkpoint.writes
+        failed, op = session.checkpoint.writes
+        self.assertEqual((failed.status, failed.dispatched), ("not_executed", True))
+        self.assertEqual(op.status, "unknown")
         session.reconcile(op.id, outcome="success")
         answer = await AgentRun(agent, session).resume()
         self.assertEqual((len(count), answer.text), (2, "verified"))
