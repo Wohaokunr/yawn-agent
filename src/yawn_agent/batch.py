@@ -32,13 +32,16 @@ class Batch:
     """One validated proposal. Outputs are the settled prefix in proposal order."""
 
     reply: Reply
-    items: Entries
     answers: dict[str, Pending]
+    items: Entries = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
 
     def remaining(self, calls: int) -> tuple[ToolCall, ...]:
         # Calls already charged include the current dispatch even if its
         # handler or projection failed before it could append a result.
+        # A restored batch owns its answers even before preflight runs.
+        if not self.items:
+            return self.reply.tool_calls
         offset = self.items[0][0].number - 1
         return self.reply.tool_calls[calls - offset :]
 

@@ -1,0 +1,223 @@
+"""Interruptions at ownership, authorization, settlement and replay boundaries."""
+
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
+
+from yawn_agent import (
+    Agent,
+    Budget,
+    Checkpoint,
+    Reply,
+    SharedBudget,
+    ToolCall,
+    Wait,
+    tool,
+)
+
+
+class ResumeInterruptions(IsolatedAsyncioTestCase):
+    async def test_interrupted_answer_is_recoverable_before_any_new_dispatch(self):
+        for kind, answer in (("external", "saved"), ("confirm", True), ("ask", "info")):
+            for fault in ("pause", "timeout", "cancel", "permission", "preflight"):
+                with self.subTest(kind=kind, fault=fault):
+                    await self.interrupt(kind, answer, fault)
+
+    async def interrupt(self, kind, answer, fault):
+        model, effects, stored = AsyncMock(), [], []
+        model.complete.side_effect = [
+            Reply(
+                tool_calls=(ToolCall("proposal", "write", "{}"),), tokens=3, attempts=1
+            ),
+            Reply("done", tokens=2, attempts=1),
+        ]
+
+        def write():
+            effects.append(1)
+            return "saved"
+
+        armed = False
+
+        def observe(event):
+            nonlocal armed
+            if event.kind == "resumed":
+                armed = True
+                if fault == "pause":
+                    run.steer(kind="pause", scope="x")
+            if event.kind == "validated" and armed and fault == "preflight":
+                run.steer(kind="pause", scope="x")
+
+        async def current():
+            if armed and fault == "timeout":
+                raise asyncio.TimeoutError
+            if armed and fault == "cancel":
+                raise asyncio.CancelledError
+            return True
+
+        async def permit(call):
+            if armed and fault == "permission":
+                raise OSError("offline")
+            return True
+
+        account = SharedBudget(Budget(tool_calls=1, tokens=5))
+        agent = Agent(model, [tool(write, writes=True, version="1")])
+        session = agent.session(
+            scope="x",
+            review=lambda _: Wait(kind, "result", "1"),
+            on_event=observe,
+            permit=permit,
+            current=current,
+            shared=account,
+            persist=stored.append,
+        )
+        first = await session.run("save")
+        original = session.checkpoint
+        (pending,) = first.waiting
+        run = session.turn()
+        errors = {
+            "timeout": asyncio.TimeoutError,
+            "cancel": asyncio.CancelledError,
+            "permission": OSError,
+        }
+        if fault in errors:
+            with self.assertRaises(errors[fault]):
+                await run.resume({pending.id: answer})
+        else:
+            self.assertEqual((await run.resume({pending.id: answer})).reason, "paused")
+        self.assertEqual(
+            (effects, model.complete.await_count, session.messages), ([], 1, [])
+        )
+        state = session.checkpoint
+        assert state and original
+        self.assertTrue(original._spent)
+        self.assertNotEqual(state.id, original.id)
+        self.assertEqual(stored[-1], state)
+        self.assertEqual(
+            (state.operations, state.waiting),
+            ((pending.call,), (pending.respond(answer),)),
+        )
+        self.assertEqual((state.rounds, state.tokens, state.dispatched), (1, 3, 0))
+        with self.assertRaises(ValueError):
+            await session.resume({pending.id: answer})
+        session.checkpoint = Checkpoint.load(
+            state.dumps(lambda _: True), lambda *_: True
+        )
+        fault = ""
+        result = await session.resume()
+        self.assertEqual(
+            (
+                result.task_id,
+                result.calls,
+                result.rounds,
+                result.tokens,
+                result.attempts,
+            ),
+            (first.task_id, 1, 2, 5, 2),
+        )
+        self.assertEqual((account.calls, account.tokens), (int(kind != "ask"), 5))
+        self.assertEqual(effects, [1] if kind == "confirm" else [])
+        self.assertEqual(len(result.writes), int(kind != "ask"))
+        if kind == "external":
+            self.assertEqual(result.writes[0].id, pending.id)
+        self.assertEqual(
+            model.complete.await_args.args[0].messages[-1].text,
+            "info" if kind == "ask" else "saved",
+        )
+
+    async def test_revoked_after_external_result_keeps_only_operation_identity(self):
+        for action in ("clear", "revoke", "deny", "revision"):
+            await self.revoke(action)
+
+    async def revoke(self, action):
+        model = AsyncMock()
+        model.complete.return_value = Reply(tool_calls=(ToolCall("p", "write", "{}"),))
+
+        def write():
+            self.fail("must not repeat")
+
+        def observe(event):
+            if event.kind == "resumed":
+                if action == "clear":
+                    session.clear()
+                elif action == "revoke":
+                    run.steer(kind="revoke")
+
+        revision = "original"
+        permit = AsyncMock(return_value=True)
+        session = Agent(model, [tool(write, writes=True)]).session(
+            on_event=observe,
+            permit=permit,
+            review=lambda _: Wait("external", "result", revision),
+        )
+        (p,) = (await session.run("private")).waiting
+        if action == "revision":
+            revision = "changed"
+        permit.return_value = action != "deny"
+        run = session.turn()
+        result = await run.resume({p.id: "private material"})
+        self.assertEqual((result.reason, result.writes), ("revoked", ()))
+        state = session.checkpoint
+        assert state and state.reconciliation_only
+        self.assertEqual([(w.id, w.status) for w in state.writes], [(p.id, "success")])
+        self.assertNotIn("private", state.dumps(lambda _: True))
+        self.assertFalse(session.messages or state.history or state.operations)
+        model.complete.assert_awaited_once()
+
+    async def test_interrupted_projection_requests_result_by_id_without_storing_raw_text(
+        self,
+    ):
+        model, stored = AsyncMock(), []
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "write", "{}"),)),
+            Reply("ok"),
+        ]
+
+        def write():
+            self.fail("external operation must not run locally")
+
+        def observe(event):
+            if event.kind == "resumed" and not run.result:
+                run.steer(kind="pause")
+
+        agent = Agent(
+            model, [tool(write, writes=True)], project=lambda i, r: "projected"
+        )
+        session = agent.session(
+            on_event=observe,
+            review=lambda _: Wait("external", "result", "v1"),
+            persist=stored.append,
+        )
+        (p,) = (await session.run("go")).waiting
+        run = session.turn()
+        await run.resume({p.id: "protected"})
+        body = stored[-1].dumps(lambda _: True)
+        self.assertNotIn('"protected"', body)
+        session.checkpoint = Checkpoint.load(body, lambda *_: True)
+        self.assertTrue(session.checkpoint.waiting[0].redeliver)
+        for invalid in ({}, {p.id: False}):
+            with self.assertRaisesRegex(ValueError, "Resubmit"):
+                await session.resume(invalid)
+        result = await session.resume({p.id: "protected"})
+        self.assertEqual(result.writes[0].id, p.id)
+        self.assertEqual(session.messages[-2].text, "projected")
+        self.assertFalse(any(x.dispatched for x in stored))
+
+    async def test_failed_pause_save_is_local_and_ownership_is_released(self):
+        model = AsyncMock()
+        model.complete.return_value = Reply("ok")
+
+        def observe(event):
+            if event.kind == "start":
+                run.steer(kind="pause")
+
+        def fail(state):
+            raise OSError("store")
+
+        session = Agent(model).session(on_event=observe, persist=fail)
+        run = session.turn()
+        with self.assertRaises(OSError):
+            await run.run("keep")
+        self.assertEqual(run.result.phase, "persist")
+        self.assertEqual(session.checkpoint.history[0].text, "keep")
+        self.assertEqual((await session.resume()).text, "ok")
+        model.complete.assert_awaited_once()

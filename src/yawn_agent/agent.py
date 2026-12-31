@@ -488,6 +488,7 @@ class AgentRun(Generic[T]):
             self.review is not None,
             self.stop_tools is not None,
             self.persist is not None,
+            isinstance(self.agent, Agent) and self.agent.project is not None,
         )
 
     def _binding(self, operations: tuple[ToolCall, ...]) -> tuple[str, ...]:
@@ -518,6 +519,20 @@ class AgentRun(Generic[T]):
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
         operations = batch.remaining(self.calls) if batch else ()
+        waiting = (
+            tuple(batch.answers[c.id] for c in operations if c.id in batch.answers)
+            if batch
+            else ()
+        )
+        if waiting and isinstance(self.agent, Agent) and self.agent.project:
+            # An interrupted authorization cannot run the projector or persist
+            # its raw input. The host already owns the result under this ID.
+            waiting = tuple(
+                replace(p, answer=None, redeliver=True)
+                if p.wait.kind == "external" and isinstance(p.answer, str)
+                else p
+                for p in waiting
+            )
         bound = operations + tuple(w.call for w in self._writes)
         boundary = (
             self._resume.protected_from if self._resume else len(self.session.messages)
@@ -539,7 +554,7 @@ class AgentRun(Generic[T]):
             ),
             protected_from=boundary,
             operations=operations,
-            waiting=tuple(batch.answers.values()) if batch and operations else (),
+            waiting=waiting,
             groups=self.active_groups,
             allowed=self.allowed_tools,
             binding=self._binding(bound),
@@ -570,7 +585,7 @@ class AgentRun(Generic[T]):
         batch = self._batch
         waiting = (
             tuple(p for p in batch.answers.values() if p.answer is None)
-            if batch
+            if batch and not self._redirect()
             else ()
         )
         for p in waiting:
@@ -589,9 +604,13 @@ class AgentRun(Generic[T]):
         await verify_waiting()
         if self._control() == "cancel":
             return self._result("cancelled")
-        if batch and self._redirect():
-            await self._replay(batch.reply, batch.outputs)
-            self._batch = None
+        if self._redirect():
+            # Requests hidden by steering have not been handed to the host.
+            # Regenerate them under live policy on the next resume.
+            if batch and self.shared:
+                for p in waiting:
+                    if not self._resume or p not in self._resume.waiting:
+                        batch.answers.pop(p.call.id)
             waiting = ()
         self._check_time()
         if self.shared and waiting:
@@ -602,18 +621,14 @@ class AgentRun(Generic[T]):
                 ):
                     self.shared.claim(1)
         state = self._snapshot()
+        self.session.checkpoint = state
         if self.persist:
             self._stage("persist")
             self._save(state)
-            if not self._live():
-                state._consume()
-                raise _Revoked
-        self.session.checkpoint = state
-        if self.persist:
             self._stage("waiting")
             await verify_waiting()
-            if waiting and self._redirect():
-                raise _Revoked
+            if self._redirect():
+                waiting = ()
         return self._result("waiting" if waiting else "paused", waiting=waiting)
 
     async def resume(
@@ -678,9 +693,7 @@ class AgentRun(Generic[T]):
                     "Verify outstanding external operations before tightening limits"
                 )
         approved = () if inference_only else state.respond(answers or {})
-        self._resume = state
-        self.task_id = state.task_id
-        return await self._start(None, inference_only, approved=approved)
+        return await self._start(None, inference_only, state=state, approved=approved)
 
     async def _verify_writes(self) -> None:
         """Re-authorize the original operation before exposing even its receipt."""
@@ -805,19 +818,27 @@ class AgentRun(Generic[T]):
             del report  # Break a ModelError -> traceback -> frame cycle.
 
     async def _run(
-        self, inference_only: bool, approved: tuple[Pending, ...] | None
+        self, inference_only: bool
     ) -> AgentResult[T] | tuple[Message, T | None]:
         self._owner = asyncio.current_task()
         budget = self._budget
-        state = self._resume if approved is not None else None
-        if state and self._writes:
+        if self._resume:
+            self._stage("authorization")
             self._offered = self._tools
             await self._verify_writes()
-        operations = state.operations if state and not inference_only else ()
+            if self.permit:
+                written = {w.call.id for w in self._writes}
+                for row in self._resume.history[self._resume.protected_from :]:
+                    for call in row.calls:
+                        if (
+                            call.id not in written
+                            and await self.permit(call) is not True
+                        ):
+                            raise _Revoked
         feedback = None
         while True:
             await self._authorize()
-            self._step = self._usage.rounds - 1 if operations else self._usage.rounds
+            self._step = self._usage.rounds - int(self._batch is not None)
             control = self._control()
             if control:
                 return (
@@ -825,8 +846,8 @@ class AgentRun(Generic[T]):
                     if control == "pause"
                     else self._result("cancelled")
                 )
-            remaining, calls_left = self._usage.offer(self._budget)
-            if operations:
+            remaining, calls_left = self._usage.offer(budget)
+            if self._batch:
                 self._offered = self._tools
                 step = AgentRound(
                     self._step,
@@ -836,12 +857,8 @@ class AgentRun(Generic[T]):
                     calls_left,
                     current=self.current,
                 )
-                outcome = await self._tools_reply(
-                    Reply(tool_calls=operations), step, approved=approved
-                )
-                if outcome:
+                if outcome := await self._tools_reply(self._batch.reply, step):
                     return outcome
-                operations = ()
                 continue
 
             self._stage("prepare")
@@ -931,11 +948,10 @@ class AgentRun(Generic[T]):
         self,
         message: Reply,
         step: AgentRound,
-        *,
-        approved: tuple[Pending, ...] | None = None,
     ) -> AgentResult[T] | None:
         calls = message.tool_calls
-        if approved is None:
+        batch = self._batch
+        if batch is None:
             for call in calls:
                 await self._emit("proposed", call)
             if step.final and (
@@ -946,7 +962,7 @@ class AgentRun(Generic[T]):
                 return self._result("budget")
             if self._tools_closed():
                 return self._result("budget") if self.dry_run else None
-        checks, items, reason = await self._prepare(message, step, approved)
+        checks, items, reason = await self._prepare(message, step, batch)
         if self.dry_run:
             for call in calls:
                 await self._emit("planned", call, retain=True)
@@ -955,18 +971,31 @@ class AgentRun(Generic[T]):
             )
         if reason:
             return self._result(reason)
-        batch = self._batch = Batch(
-            message, items, {p.call.id: p for p in approved or ()}
-        )
-        terminal = await self._execute(batch)
+        if batch is None:
+            batch = self._batch = Batch(message, {})
+        batch.items = items
+        terminal, successes = await self._execute(batch)
         if (
             terminal == "unknown"
             and self._writes
             and self._writes[-1].status == "unknown"
         ):
             self.session.checkpoint = self._snapshot()
-        if not terminal and batch.answers and not self._redirect():
-            return await self._park()
+        if batch.answers:
+            if self._control() == "cancel":
+                return self._result("cancelled")
+            if terminal:
+                return self._result(terminal)
+            if (
+                not self._redirect()
+                or self._control() == "pause"
+                or any(p.wait.kind == "external" for p in batch.answers.values())
+            ):
+                return await self._park()
+        if terminal != "unknown" or isinstance(self.agent, RunPlan):
+            await self._replay(batch.reply, batch.outputs)
+            if successes:
+                self._settled |= successes
         self._batch = None
         if terminal:
             return self._result(terminal)
@@ -1310,7 +1339,7 @@ class AgentRun(Generic[T]):
         self._last_issue = key
 
     async def _prepare(
-        self, reply: Reply, step: AgentRound, approved: tuple[Pending, ...] | None
+        self, reply: Reply, step: AgentRound, restored: Batch | None
     ) -> tuple[tuple[CallCheck, ...], Entries, str]:
         """A single pure binding/validation pass shared by previews and dispatch."""
         self._stage("preflight")
@@ -1324,7 +1353,7 @@ class AgentRun(Generic[T]):
             )
             # A pending external request already consumed its slot at handoff.
             # Verify the saved suffix against its own limit and claim new work live.
-            if not approved:
+            if not restored or not restored.answers:
                 step = replace(
                     step,
                     remaining_calls=minimum(
@@ -1340,7 +1369,7 @@ class AgentRun(Generic[T]):
             plan,
             reply,
             step,
-            self._seen if approved is None else set(),
+            self._seen if restored is None else set(),
             allowed=allowed,
             tools=self._offered,
             limits=limits,
@@ -1393,7 +1422,6 @@ class AgentRun(Generic[T]):
         # Distinct positions in the original ordered batch can be intentional
         # (e.g. save, inspect, save). A later model turn cannot replay that batch.
         if self._completed(key, step.index):
-            batch.answers.pop(call.id, None)
             self._usage.reused += 1
             await self._emit("reused", call, retain=True)
             self._progress(item, "reused")
@@ -1420,7 +1448,6 @@ class AgentRun(Generic[T]):
                         break
                     batch.answers[later.call.id] = Pending(later.call, needed)
             return None
-        batch.answers.pop(call.id, None)
         if approval and approval.answer is False:
             result = ToolOutput("Request declined.", status="denied")
             await self._emit("denied", call)
@@ -1445,9 +1472,9 @@ class AgentRun(Generic[T]):
             result = await self._invoke(item, key, request)
         return result
 
-    async def _execute(self, batch: Batch) -> str:
+    async def _execute(self, batch: Batch) -> tuple[str, set[str]]:
         if isinstance(self.agent, RunPlan) and self.agent.execute is None:
-            return "invalid_calls"
+            return "invalid_calls", set()
         parallel = (
             isinstance(self.agent, Agent)
             and self.permit is None
@@ -1499,6 +1526,8 @@ class AgentRun(Generic[T]):
                 if self.permit is not None and await self.permit(call) is not True:
                     await self._emit("denied", call_id=call.id, retain=True)
                     await self._authorize()
+                    if call.id in batch.answers:
+                        raise _Revoked
                     terminal = "stopped"
                     break
                 await self._authorize()
@@ -1516,8 +1545,13 @@ class AgentRun(Generic[T]):
                     # Settle the completed prefix before reporting the refusal.
                     terminal = exc.reason
                     break
-                if result is None:
+                if result is None or (
+                    self._redirect()
+                    and self.calls < item.number
+                    and call.id in batch.answers
+                ):
                     break
+                batch.answers.pop(call.id, None)
                 self._usage.calls = item.number
                 await self._authorize()
                 if (
@@ -1540,16 +1574,7 @@ class AgentRun(Generic[T]):
                     else "stopped"
                 )
                 break
-        # A parked or unknown batch is paired by _snapshot, never replayed twice.
-        if (
-            isinstance(self.agent, RunPlan)
-            or (not batch.answers or self._redirect())
-            and terminal != "unknown"
-        ):
-            await self._replay(batch.reply, outputs)
-        if successes:
-            self._settled |= successes
-        return terminal
+        return terminal, successes
 
     def _result(
         self,
@@ -1589,28 +1614,33 @@ class AgentRun(Generic[T]):
         *,
         staged: bool = False,
         team_deadline: float | None = None,
+        state: Checkpoint | None = None,
         approved: tuple[Pending, ...] = (),
     ) -> AgentResult[T]:
         if isinstance(self.agent, RunPlan) and (
             message is not None or self.session.messages
         ):
             raise ValueError("A prepared plan owns its input transcript")
-        self.session._claim(self)
+        self.session._claim(self, state)
         self._started = monotonic()
         self._deadline = team_deadline
         if self._parent:
             self._deadline = minimum(self._deadline, self._parent._deadline)
         self._stage("prepare")
-        state = self._resume
-        if state:
-            self._repairs = state.repairs
-            self._usage = _Usage.restore(state)
-            state._consume()
-            self._writes.extend(state.writes)
-            self._seen.update(state.seen)
-            self._started -= state.elapsed
-            self.session.checkpoint = None
         try:
+            if state:
+                self._resume = state
+                self.task_id = state.task_id
+                self._repairs = state.repairs
+                self._usage = _Usage.restore(state)
+                self._writes.extend(state.writes)
+                self._seen.update(state.seen)
+                self._started -= state.elapsed
+                if state.operations and not inference_only:
+                    self._batch = Batch(
+                        Reply(tool_calls=state.operations),
+                        {p.call.id: p for p in approved},
+                    )
             self._step = self._usage.rounds
             await self._emit("resumed" if state else "start")
             if isinstance(message, str):
@@ -1626,12 +1656,9 @@ class AgentRun(Generic[T]):
                     self._deadline = minimum(self._deadline, monotonic() + left)
                 # Team already owns a timer for its entire admission window.
                 deadline = None if self._deadline == team_deadline else self._deadline
-                responses: tuple[Pending, ...] | None = approved
                 while True:
                     try:
-                        result = await _by_deadline(
-                            self._run(inference_only, responses), deadline
-                        )
+                        result = await _by_deadline(self._run(inference_only), deadline)
                     except Exhausted as exc:
                         result = self._result(exc.reason)
                     if self.current is not None and (
@@ -1644,8 +1671,6 @@ class AgentRun(Generic[T]):
                         await _by_deadline(self._authorize(), deadline)
                     if not isinstance(result, tuple) or not self._inputs:
                         break
-                    # The final check yielded to steering. Never replay the resumed batch.
-                    responses = None
             if not self._live():
                 raise _Revoked
             if self._control() == "cancel":
@@ -1706,11 +1731,16 @@ class AgentRun(Generic[T]):
                 self.session.checkpoint = replace(
                     pending, id=uuid4().hex, elapsed=monotonic() - self._started
                 )
-            if self._writes and self.session.checkpoint is None:
+            if self.session.checkpoint is None and (state or self._writes):
                 if not self._live():
-                    # A revoked run must not restore a grant or its private transcript.
-                    self.session.checkpoint = self._snapshot()._detach()
-                elif reason not in {"stop", "stopped"}:
+                    # External results already received belong to the host even
+                    # if access expired before their first policy check.
+                    detached = self._snapshot()._detach(
+                        frozenset(name for name, t in self._tools.items() if t.writes)
+                    )
+                    if detached.writes:
+                        self.session.checkpoint = detached
+                elif reason != "stop" and (reason != "stopped" or self._batch):
                     self.session.checkpoint = self._snapshot()
             self._owner = None
             for item in self._inputs:

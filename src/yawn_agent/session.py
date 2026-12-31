@@ -315,7 +315,7 @@ class AgentSession(Generic[T]):
             ):
                 raise ValueError("Cannot expand session tools")
 
-    def _claim(self, run: AgentRun) -> None:
+    def _claim(self, run: AgentRun, state: Checkpoint | None) -> None:
         """Atomically bind a single turn after all caller configuration is final."""
         if run._started or self._running or self._draft is not None:
             raise RuntimeError("Run consumed or session busy")
@@ -324,12 +324,15 @@ class AgentSession(Generic[T]):
             raise RuntimeError(
                 "Verify the previous write and reconcile its operation ID"
             )
-        if self.checkpoint is not run._resume:
+        if self.checkpoint is not state:
             raise RuntimeError("Resume or clear the pending session first")
         if run._epoch != self._epoch or self._revoked:
             raise ValueError("Session cleared or revoked")
         if self._scope is not None and run.scope != self._scope:
             raise ValueError("Session scope changed")
+        if state is not None:
+            state._consume()
+            self.checkpoint = None
         if not run.dry_run:
             self._scope = run.scope
         self._running = run
@@ -391,10 +394,10 @@ class AgentSession(Generic[T]):
         self._epoch += 1
         state, self.checkpoint = self.checkpoint, None
         if state and not state._spent:
-            if state.writes:
-                self.checkpoint = state._detach()
-            else:
-                state._consume()
+            tools = self._factory.args[0].tools if self._factory else ()
+            detached = state._detach(frozenset(t.spec.name for t in tools if t.writes))
+            if detached.writes:
+                self.checkpoint = detached
         self._revoked = bool(self.messages)
         self.messages.clear()
 

@@ -55,7 +55,11 @@ class Pending:
     id: str = field(default_factory=lambda: uuid4().hex)
     answer: bool | str | None = field(default=None, repr=False)
 
+    redeliver: bool = field(default=False, kw_only=True)
+
     def respond(self, value: str | bool) -> Pending:
+        if self.redeliver and not isinstance(value, str):
+            raise ValueError("Resubmit the result, do not repeat the operation")
         if self.answer is not None or not (
             value is False
             or (
@@ -63,7 +67,7 @@ class Pending:
             )
         ):
             raise ValueError("Invalid or duplicate response")
-        return replace(self, answer=value)
+        return replace(self, answer=value, redeliver=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,12 +166,21 @@ class Checkpoint:
     reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
 
-    def _detach(self) -> Checkpoint:
+    def _detach(self, external_writes: frozenset[str] = frozenset()) -> Checkpoint:
         """Withdraw the transcript and grant, retaining only host operation IDs and costs."""
         self._consume()
         writes = tuple(
             replace(w, call=ToolCall(w.id, "", "{}"), key="", reference="")
             for w in self.writes
+        )
+        writes += tuple(
+            WriteReceipt(
+                ToolCall(p.id, "", "{}"), self.rounds - 1, "", "success", id=p.id
+            )
+            for p in self.waiting
+            if p.call.name in external_writes
+            and p.wait.kind == "external"
+            and (p.redeliver or isinstance(p.answer, str))
         )
         return replace(
             self,
@@ -221,6 +234,10 @@ class Checkpoint:
         )
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
+        if self._spent:
+            raise ValueError("Stale checkpoint")
+        if any(p.redeliver and p.id not in answers for p in self.waiting):
+            raise ValueError("Resubmit the result, do not repeat the operation")
         if set(answers) - {p.id for p in self.waiting}:
             raise ValueError("Unknown confirmation request")
         return tuple(
@@ -232,7 +249,7 @@ class Checkpoint:
         if self._spent or accept(self) is not True:
             raise ValueError("Snapshot rejected")
         return json.dumps(
-            {"format": 1, **_encode(self)},
+            {"format": 2, **_encode(self)},
             default=_encode,
             allow_nan=False,
             separators=(",", ":"),
@@ -245,7 +262,7 @@ class Checkpoint:
         if (
             not isinstance(data, dict)
             or type(data.get("format")) is not int
-            or data.pop("format") != 1
+            or data.pop("format") != 2
             or any(
                 not isinstance(data.get(k), str) or not data[k]
                 for k in ("task_id", "id")
@@ -297,7 +314,18 @@ class Checkpoint:
         operations = {c.id: c for c in data["operations"]}
         waiting = []
         for p in data["waiting"]:
-            item = Pending(ToolCall(**p["call"]), Wait(**p["wait"]), p["id"])
+            item = Pending(
+                ToolCall(**p["call"]),
+                Wait(**p["wait"]),
+                p["id"],
+                redeliver=p["redeliver"],
+            )
+            if (
+                type(item.redeliver) is not bool
+                or item.redeliver
+                and (item.wait.kind != "external" or p["answer"] is not None)
+            ):
+                raise ValueError("Invalid external result marker")
             if operations.pop(item.call.id, None) != item.call:
                 raise ValueError("Mismatched pending operation")
             waiting.append(item if p["answer"] is None else item.respond(p["answer"]))
