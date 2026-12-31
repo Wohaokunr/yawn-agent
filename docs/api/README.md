@@ -1,6 +1,6 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / 0.7.0rc5
+[项目文档](../README.md) / 0.7.0rc6
 
 本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 52 个顶层导出。按职责划分为八个领域。适配器和第三方客户端的接口由各自的包定义。
 

@@ -20,7 +20,7 @@ rc3 有三个值得保留的边界。核心无需供应商依赖，宿主拥有�
 |---|---|---|
 | P0 恰好花完 5 token 后 steer | 本地发送 (5,5)、(0,0)，合计 6。旧计量允许恰好达到上限，下一次请求未强制要求正余额。共享组只发一次 | [统一余额](../../../src/yawn_agent/budget.py#L26)区分结算与继续。两组都只发 (5,5)，返回 budget、5 token，补充消息 unconsumed。超额真实报告仍按原数入账 |
 | P1 一个早期工具批次拖慢全部后续请求 | 旧特殊标记使已不可见的批次也触发全量扫描。用户脚本在本机复跑 1000 轮，文本中位 59.94 ms、早期工具 898.50 ms | [选窗](../../../src/yawn_agent/context.py#L414)按累积索引定位后缀。原脚本最终 wheel 为 60.30 / 66.05 ms，逐条模型输入相同。独立固定核长跑另见第 8 节 |
-| P0 决定提交后复核超时 | rc3 已保存两条消息，但结果零轮、未知 token 且缺少任务标识，账户实际一轮 2 token。再次请求出现旧答复 | [Team.collect](../../../src/yawn_agent/team.py#L425) 先暂存，复核后才接受。用 end 事件触发超时，结果 timeout、一轮 2 token、有 task_id、committed=False、无正文、零条历史。重试只见新请求 |
+| P0 决定提交后复核超时 | rc3 已保存两条消息，但结果零轮、未知 token 且缺少任务标识，账户实际一轮 2 token。再次请求出现旧答复 | [Team.collect](../../../src/yawn_agent/team.py)（rc4 第 425 行） 先暂存，复核后才接受。用 end 事件触发超时，结果 timeout、一轮 2 token、有 task_id、committed=False、无正文、零条历史。重试只见新请求 |
 | P0 写入途中 clear | 目标副作用一次。直接取消有未知凭据，clear 返回 revoked 后内存凭据消失，持久化宿主尚有 unknown。清空与撤权错误地一起清掉了对账责任 | [脱敏检查点](../../../src/yawn_agent/checkpoint.py#L165)保留操作标识与计量。直接取消、清空，有无 persist 四种组合都保留 unknown，副作用各一次。清空后无可恢复权限、参数、历史或业务答复，核实后只能丢弃 |
 
 原始对照见 [rc3](../../../../yawn-wheels/0.7.0rc4/final/evidence/review-before.txt)和[最终 wheel](../../../../yawn-wheels/0.7.0rc4/final/evidence/review-after.txt)。原脚本用正式历史非空触发阻塞，修复后复核时正式历史仍为空，因而原脚本该项会成功提交。另用不依赖实现时点的同一 [end 事件脚本](../../../../yawn-wheels/0.7.0rc4/final/evidence/team.py)分别运行，结果见[修复前](../../../../yawn-wheels/0.7.0rc4/final/evidence/team-before.txt)和[修复后](../../../../yawn-wheels/0.7.0rc4/final/evidence/team-after.txt)。两次正常被接受的提问仍应看到先前答复。

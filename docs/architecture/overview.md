@@ -1,6 +1,6 @@
 # 系统架构
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / YawnAgent 0.7.0rc6
 
 ## 定位与设计目标
 

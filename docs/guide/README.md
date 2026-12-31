@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-适用版本为 `yawn-agent 0.7.0rc5`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+适用版本为 `yawn-agent 0.7.0rc6`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。每个 Python 代码块都是完整脚本，可以单独保存成 `demo.py` 运行。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
@@ -21,17 +21,17 @@
 
 ## 安装
 
-下面的 PowerShell 命令使用 `uv` 创建独立环境。从 [GitHub Release](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 下载核心 wheel 到当前目录下的 `dist` 文件夹。全程使用同一个 PowerShell 窗口，无需激活环境。
+下面的 PowerShell 命令使用 `uv` 创建独立环境。将本地候选的核心 wheel 复制到当前目录下的 `dist` 文件夹。全程使用同一个 PowerShell 窗口，无需激活环境。
 
 ```powershell
 $dist = '.\dist'
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
-uv pip install --python $python "$dist\yawn_agent-0.7.0rc5-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_agent-0.7.0rc6-py3-none-any.whl"
 & $python -I -c "from importlib.metadata import version; print(version('yawn-agent'))"
 ```
 
-看到 `0.7.0rc5` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
+看到 `0.7.0rc6` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
 
 ## 第一次对话
 
@@ -73,10 +73,10 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。将配套的 [yawn-agent-inference 0.7.0rc3](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 和 [yawn-inference 0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15) 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
+这一步可选。将配套的 yawn-agent-inference 0.7.0rc4 和 yawn-inference 0.1.15 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
 
 ```powershell
-uv pip install --python $python "$dist\yawn_inference-0.1.15-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc3-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_inference-0.1.15-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc4-py3-none-any.whl"
 ```
 
 从应用配置或密钥服务提供三个环境变量。`YAWN_DEMO_MODEL` 是模型名，`YAWN_DEMO_URL` 是兼容服务的 API 基础地址，例如 `https://example.invalid/v1` 这样的格式，`YAWN_DEMO_KEY` 是访问密钥。不要把密钥写进源码、消息、工具参数或日志。
