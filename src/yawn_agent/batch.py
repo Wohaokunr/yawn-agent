@@ -1,31 +1,38 @@
-"""Batch preparation does not claim quota, ask for approval or execute tools."""
+"""One ordered proposal, from preflight to settlement and recovery."""
 
 from __future__ import annotations
 
+import asyncio
+import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from inspect import isawaitable
+from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
-from .budget import Budget
+from .budget import Budget, Exhausted
 from .checkpoint import Pending, Wait, WriteReceipt
+from .concurrency import run_concurrent
 from .engine import AgentRound, Revoked
 from .tools import (
     CallCheck,
-    InvalidToolCall,
     Invocation,
+    OutputError,
+    ToolContext,
     ToolLimits,
     ToolOutput,
-    accept_calls,
     call_key,
-    parse_batch,
+    decode_arguments,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from collections.abc import Set as AbstractSet
 
+    from .events import Inbox, Trace
     from .model import Reply, ToolCall
-    from .tools import Tool
+    from .tools import ReadCache, Tool
 
 Entries = list[tuple[Invocation, ToolOutput | None]]
 
@@ -85,6 +92,160 @@ class Batch:
     # Only live during a parallel group. Admission may skip earlier busy slots.
     started: set[str] | None = None
 
+    async def prepare(
+        self,
+        policy: Policy,
+        step: AgentRound,
+        seen: set[str],
+        trace: Trace,
+        *,
+        allowed: AbstractSet[str] | None,
+        preview: bool,
+        indices: tuple[int, ...],
+    ) -> tuple[tuple[CallCheck, ...], str, int]:
+        """Publish validation only after the entire proposal is bound."""
+        trace.stage("preflight")
+        step, limits = trace.usage.preflight(step, handed_off=bool(self.answers))
+        checks, reason = self.bind(
+            policy.plan,
+            step,
+            seen,
+            allowed if policy.plan else self.tools.keys(),
+            limits,
+            trace.usage.calls,
+            preview,
+            indices,
+        )
+        for check in checks:
+            if check.reason in {"unavailable", "invalid_args"}:
+                await trace.emit(
+                    "denied" if check.reason == "unavailable" else "invalid",
+                    call_id=check.call.id,
+                    retain=True,
+                )
+            await trace.emit("validated", check.call, check.schema)
+        serial = (
+            self.answers
+            or policy.guarded
+            or policy.plan
+            or policy.reads
+            or policy.review is not None
+            or policy.project is not None
+        )
+        return checks, reason, 1 if serial else limits.parallel
+
+    def bind(
+        self,
+        plan: RunPlan | None,
+        step: AgentRound,
+        seen: set[str],
+        allowed: AbstractSet[str] | None,
+        limits: ToolLimits,
+        offset: int,
+        preview: bool,
+        indices: tuple[int, ...],
+    ) -> tuple[tuple[CallCheck, ...], str]:
+        reply = self.reply
+        calls = reply.tool_calls
+        controls = plan.control_tools if plan else frozenset()
+        capacity = len(calls) if step.remaining_calls is None else step.remaining_calls
+        checks = [
+            CallCheck(
+                c,
+                visible=None
+                if allowed is None
+                else isinstance(c.name, str) and c.name in allowed,
+            )
+            for c in calls
+        ]
+        issue = validate_calls(calls, seen, limits)
+        if not issue and len(calls) > capacity and not controls:
+            issue = "budget"
+        if issue:
+            return tuple(replace(c, reason=issue) for c in checks), issue
+        if any(c.visible is False for c in checks):
+            return tuple(
+                replace(
+                    c, reason="unavailable" if c.visible is False else "batch_rejected"
+                )
+                for c in checks
+            ), "invalid_calls"
+
+        # Decode the entire proposal before any host preflight sees a valid prefix.
+        arguments = []
+        for i, call in enumerate(calls):
+            values = decode_arguments(call.arguments)
+            if values is None:
+                rejected = tuple(
+                    replace(
+                        check, reason="invalid_args" if j == i else "batch_rejected"
+                    )
+                    for j, check in enumerate(checks)
+                )
+                if preview or plan is None or plan.repair is None:
+                    return rejected, "invalid_calls"
+                for j, check in enumerate(rejected):
+                    item = Invocation(check.call, {}, step, j, offset + j + 1)
+                    error = ToolOutput(
+                        plan.repair(check.call, check.reason), status="invalid"
+                    )
+                    self.items.append((item, error))
+                return rejected, ""
+            arguments.append(values)
+
+        issue = ""
+        rejected_preview = False
+        for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
+            call = check.call
+            item = Invocation(
+                call,
+                values,
+                step,
+                indices[i] if indices else i,
+                offset + i + 1,
+                reply.content,
+                values,
+            )
+            if plan is None:
+                decision = self.tools[call.name].normalize(values)
+            else:
+                decision = plan.preflight(item) if plan.preflight is not None else None
+            if isinstance(decision, dict):
+                item = replace(item, arguments=decision)
+                decision = True
+            rejection = None
+            if decision is True:
+                checks[i] = replace(
+                    check, arguments=item.arguments, schema="valid", reason="ready"
+                )
+            elif isinstance(decision, ToolOutput):
+                rejection = decision
+                denied = decision.status != "invalid"
+                checks[i] = replace(
+                    check,
+                    rejection=decision,
+                    permission="denied" if denied else "unchecked",
+                    schema="unchecked" if denied else "invalid",
+                    reason="denied" if denied else "invalid_args",
+                )
+                rejected_preview = preview
+            elif decision is not None or not preview:
+                checks[i] = replace(check, reason="invalid_args", schema="invalid")
+                issue = issue or "invalid_calls"
+            if i >= capacity and call.name not in controls:
+                checks[i] = replace(checks[i], reason="budget")
+                if preview:
+                    issue = "budget"
+                elif rejection is None:
+                    assert plan and plan.repair is not None
+                    rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
+            self.items.append((item, rejection))
+        if issue:
+            checks = [
+                replace(c, reason="batch_rejected") if c.ready else c for c in checks
+            ]
+        return tuple(checks), issue or ("invalid_calls" if rejected_preview else "")
+
     def hold(
         self,
         item: Invocation,
@@ -110,8 +271,13 @@ class Batch:
                 self.answers[later.call.id] = Pending(later.call, needed)
 
     def remaining(
-        self, calls: int, *, claimed: tuple[Pending, ...] | None, project: bool
-    ) -> tuple[tuple[ToolCall, ...], tuple[Pending, ...]]:
+        self,
+        calls: int,
+        indices: tuple[int, ...],
+        *,
+        claimed: tuple[Pending, ...] | None,
+        project: bool,
+    ) -> tuple[tuple[ToolCall, ...], tuple[Pending, ...], tuple[int, ...]]:
         operations = self.reply.tool_calls
         # Calls already charged include the current dispatch even if its
         # handler or projection failed before it could append a result.
@@ -136,7 +302,10 @@ class Batch:
                 if project and isinstance(pending.answer, str):
                     pending = replace(pending, answer=None, redeliver=True)
             waiting.append(pending)
-        return operations, tuple(waiting)
+        if self.items:
+            positions = {item.call.id: item.index for item, _ in self.items}
+            indices = tuple(positions[call.id] for call in operations)
+        return operations, tuple(waiting), indices
 
     def settle(
         self,
@@ -173,19 +342,6 @@ class Batch:
             else "stopped"
         )
 
-    def settle_group(self, results: list[ToolOutput], streak: list[str]) -> str:
-        """Only consume the started prefix. A queued sibling may be superseded."""
-        assert self.started is not None
-        terminal = ""
-        for result in results:
-            if self.items[len(self.outputs)][0].call.id not in self.started:
-                break
-            reason = self.settle(result, streak)
-            terminal = terminal or reason
-        else:
-            self.started = None
-        return terminal
-
     def parallel_end(self, width: int) -> int:
         start = end = len(self.outputs)
         while end < min(start + width, len(self.items)):
@@ -194,6 +350,402 @@ class Batch:
                 break
             end += 1
         return end
+
+    async def verify(
+        self, item: Invocation, wait: Wait | None, key: str | None, policy: Policy
+    ) -> None:
+        decision, binding = review_call(
+            item, self.tools.get(item.call.name), policy.review
+        )
+        await policy.authorize(item.call, dispatch=True)
+        if (
+            decision != wait
+            or (key is not None and key != binding)
+            or not policy.available(item.call.name)
+        ):
+            raise Revoked
+
+    async def execute(
+        self,
+        policy: Policy,
+        trace: Trace,
+        streak: list[str],
+        width: int,
+        writes: list[WriteReceipt],
+        save: Callable[[], None] | None,
+    ) -> tuple[str, set[str]]:
+        """Parallel reads and serial operations publish exactly one ordered prefix."""
+        plan = policy.plan
+        if plan and plan.execute is None:
+            return "invalid_calls", set()
+        usage = trace.usage
+        successes: set[str] = set()
+        terminal = ""
+        while not terminal and len(self.outputs) < len(self.items):
+            start = len(self.outputs)
+            item, rejection = self.items[start]
+            if (
+                policy.inbox.redirects()
+                or (len(streak) >= 3 and not item.step.final)
+                or (item.index and policy.closed())
+            ):
+                break
+            end = self.parallel_end(width) if width > 1 else start
+            reused = usage.reused
+            if end > start + 1:
+                self.started = set()
+                results = await run_concurrent(
+                    self.dispatch(entry, policy, trace, writes, save)
+                    for entry, _ in self.items[start:end]
+                )
+            elif rejection is not None:
+                await trace.emit("denied", call_id=item.call.id, retain=True)
+                results = [rejection]
+            else:
+                call = item.call
+                trace.stage("authorization")
+                await trace.emit("permission", call)
+                if policy.permit is not None and await policy.permit(call) is not True:
+                    await trace.emit("denied", call_id=call.id, retain=True)
+                    await policy.authorize()
+                    if call.id in self.answers:
+                        raise Revoked
+                    return "stopped", successes
+                closed = policy.closed()
+                await policy.authorize()
+                if (
+                    closed
+                    or policy.inbox.redirects()
+                    or not policy.available(call.name)
+                ):
+                    break
+                dispatched = usage.dispatched
+                try:
+                    single = await self.resolve(item, policy, trace, writes, save)
+                except Exhausted as exc:
+                    return exc.reason, successes
+                if single is None or (
+                    policy.inbox.redirects() and usage.calls < item.number
+                ):
+                    break
+                if (
+                    plan
+                    and single.status == "success"
+                    and usage.dispatched > dispatched
+                ):
+                    successes.add(call.name)
+                results = [single]
+
+            # A later parallel reader may have started while an earlier one was queued.
+            # Only append the contiguous settled prefix. Parallel claims are already paid.
+            for result in results:
+                current = self.items[len(self.outputs)][0]
+                if self.started is not None and current.call.id not in self.started:
+                    break
+                usage.position(current.number)
+                reason = self.settle(
+                    result,
+                    streak,
+                    native=plan is not None,
+                    reused=usage.reused > reused,
+                )
+                terminal = terminal or reason
+                answer = self.answers.pop(current.call.id, None)
+                if answer and isinstance(answer.answer, str):
+                    await trace.emit("tool_done", current.call, answer.wait.kind)
+            else:
+                self.started = None
+            if rejection is None:
+                await policy.authorize()
+        return terminal, successes
+
+    async def resolve(
+        self,
+        item: Invocation,
+        policy: Policy,
+        trace: Trace,
+        writes: list[WriteReceipt],
+        save: Callable[[], None] | None,
+    ) -> ToolOutput | None:
+        call = item.call
+        wait, key = review_call(item, self.tools.get(call.name), policy.review)
+        approval = self.answers.get(call.id)
+        policy.check()
+        if approval and (approval.call != call or approval.wait != wait):
+            raise Revoked
+        if completed(writes, key, item.step.index):
+            trace.usage.reuse()
+            await trace.emit("reused", call, retain=True)
+            return ToolOutput("Already completed in this run. No new write was made.")
+        if wait is not None and (not approval or approval.answer is None):
+            trace.usage.check(more=True)
+            self.hold(
+                item,
+                wait,
+                review=policy.review,
+                writes=writes,
+                together=not policy.guarded and trace.usage.shared is None,
+                project=policy.project is not None,
+            )
+            return None
+        if approval and approval.answer is False:
+            await trace.emit("denied", call)
+            return ToolOutput("Request declined.", status="denied")
+        if approval and isinstance(approval.answer, str):
+            await policy.authorize(call)
+            result = ToolOutput(approval.answer)
+            if key:
+                trace.usage.position(item.number)
+                record(
+                    writes,
+                    replace(item, operation_id=approval.id),
+                    key,
+                    "success",
+                    wait,
+                    save,
+                )
+            if approval.wait.kind == "external":
+                return await policy.projected(item, result, trace)
+            return result
+        return await self.dispatch(item, policy, trace, writes, save, key, wait)
+
+    async def dispatch(
+        self,
+        item: Invocation,
+        policy: Policy,
+        trace: Trace,
+        writes: list[WriteReceipt],
+        save: Callable[[], None] | None,
+        write_key: str = "",
+        wait: Wait | None = None,
+    ) -> ToolOutput:
+        call = item.call
+        tool = self.tools.get(call.name)
+        slots = tool._slots if tool else None
+        sources = policy.selection.sources
+        cache = policy.reads
+        key = (
+            cache.key(call.name, item.arguments)
+            if cache and not (tool and tool.writes)
+            else None
+        )
+        if key is None:
+            sources.clear()
+        elif cache and (source := sources.get(key)):
+            trace.usage.reuse()
+            await trace.emit("reused", call, retain=True)
+            return ToolOutput(cache.duplicate(source[1]))
+
+        async with slots or nullcontext():
+            blocked = trace.queue is not None and trace.queue.full()
+            await trace.emit("tool", call, retain=True)
+            if (
+                slots
+                or blocked
+                or trace.on_event is not None
+                or wait
+                or policy.review is not None
+                or cache is not None
+            ):
+                await self.verify(item, wait, write_key, policy)
+            else:
+                policy.check()
+            if policy.inbox.redirects():
+                return SUPERSEDED
+            plan = policy.plan
+            trace.usage.claim(final=bool(plan and call.name in plan.final_tools))
+            if self.started is not None:
+                self.started.add(call.id)
+            if write_key:
+                item = replace(item, operation_id=uuid4().hex)
+                if save:
+                    try:
+                        record(
+                            writes,
+                            item,
+                            write_key,
+                            "unknown",
+                            wait,
+                            save,
+                            dispatched=False,
+                        )
+                    except BaseException:
+                        writes[-1] = replace(writes[-1], status="not_executed")
+                        raise
+                    try:
+                        await self.verify(item, wait, write_key, policy)
+                        if trace.usage.shared:
+                            trace.usage.shared.check(needs_round=True)
+                    except BaseException:
+                        record(
+                            writes,
+                            item,
+                            write_key,
+                            "not_executed",
+                            wait,
+                            save,
+                            dispatched=False,
+                        )
+                        raise
+                    if policy.inbox.redirects():
+                        record(
+                            writes,
+                            item,
+                            write_key,
+                            "not_executed",
+                            wait,
+                            save,
+                            dispatched=False,
+                        )
+                        return SUPERSEDED
+            trace.stage("execute")
+            trace.usage.dispatch()
+            try:
+                if plan:
+                    assert plan.execute is not None
+                    result = await plan.execute(item)
+                else:
+                    assert tool
+                    result = await invoke(tool, item, policy, trace)
+            except OutputError:
+                if write_key:
+                    record(writes, item, write_key, "success", wait, save)
+                await trace.emit("tool_done", call, "projection_failed")
+                raise
+            except BaseException as exc:
+                status = (
+                    "unknown"
+                    if tool and tool.writes
+                    else (
+                        "cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "failed"
+                    )
+                )
+                if write_key:
+                    record(writes, item, write_key, "unknown", wait, save)
+                await trace.emit("tool_done", call, status)
+                if status == "unknown" and isinstance(
+                    exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)
+                ):
+                    return ToolOutput(
+                        "Verify the result before retrying.", status="unknown"
+                    )
+                raise
+            if write_key and (result.status != "denied" or save):
+                if result.status in ("cancelled", "interrupted"):
+                    result = replace(result, status="unknown")
+                record(
+                    writes,
+                    item,
+                    write_key,
+                    result.status
+                    if result.status in ("success", "unknown")
+                    else "not_executed",
+                    wait,
+                    save,
+                )
+            result = await policy.projected(item, result, trace)
+            await trace.emit("tool_done", call, result.status)
+            if key is not None and result.cacheable:
+                sources[key] = (call.id, item.step.index + 1)
+            return result
+
+
+SUPERSEDED = ToolOutput("Superseded before dispatch.", status="denied")
+
+
+def record(
+    writes: list[WriteReceipt],
+    item: Invocation,
+    key: str,
+    status: Literal["success", "unknown", "not_executed"],
+    wait: Wait | None,
+    save: Callable[[], None] | None,
+    *,
+    dispatched: bool = True,
+) -> None:
+    if writes and writes[-1].id == item.operation_id:
+        writes[-1] = replace(writes[-1], status=status, dispatched=dispatched)
+    else:
+        writes.append(
+            WriteReceipt(
+                item.call,
+                item.step.index,
+                key,
+                status,
+                id=item.operation_id,
+                index=item.index,
+                number=item.number,
+                reference=wait.reference if wait else "",
+                dispatched=dispatched,
+            )
+        )
+    if save:
+        save()
+
+
+async def invoke(
+    tool: Tool, item: Invocation, policy: Policy, trace: Trace
+) -> ToolOutput:
+    args = item.arguments
+    if not tool.context:
+        value = await tool.execute(args)
+    else:
+        # A retained ToolContext must stop authorizing and release all live bindings.
+        reports = 0
+        active: tuple[Policy, Trace, Invocation, Tool] | None = (
+            policy,
+            trace,
+            item,
+            tool,
+        )
+
+        async def report(done: int, total: int, stage: str) -> None:
+            nonlocal reports
+            if active is None or reports >= 32:
+                return
+            access, publisher, invocation, definition = active
+            await access.authorize(None)
+            if active is not None and not access.inbox.redirects():
+                reports += 1
+                await publisher.emit(
+                    "progress",
+                    invocation.call,
+                    status=stage,
+                    completed=done,
+                    total=total,
+                    cancellable=definition._slots is None,
+                )
+
+        async def current() -> bool:
+            if active is None:
+                return False
+            access, _, invocation, _ = active
+            try:
+                await access.authorize(invocation.call, dispatch=True)
+            except Revoked:
+                return False
+            return (
+                active is not None
+                and not access.inbox.redirects()
+                and access.available(invocation.call.name)
+            )
+
+        context = ToolContext(
+            trace.task_id,
+            trace.run_id,
+            item.operation_id,
+            current,
+            _report=report,
+            step=item.step.index,
+            deadline=policy.deadline,
+        )
+        try:
+            value = await tool.execute({**args, tool.context: context})
+        finally:
+            active = None
+    return value if isinstance(value, ToolOutput) else ToolOutput(value)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -224,142 +776,105 @@ class RunPlan:
             raise ValueError("Bind a preflight validator for executable tools")
 
 
-def prepare(
-    plan: RunPlan | None,
-    reply: Reply,
-    step: AgentRound,
-    seen: set[str],
-    *,
-    allowed: AbstractSet[str] | None,
-    tools: dict[str, Tool],
-    limits: ToolLimits,
-    offset: int,
-    preview: bool,
-    indices: tuple[int, ...] = (),
-) -> tuple[tuple[CallCheck, ...], Entries, str]:
-    controls = plan.control_tools if plan else frozenset()
-    calls = reply.tool_calls
-    checks = [
-        CallCheck(
-            c,
-            visible=isinstance(c.name, str) and c.name in allowed
-            if allowed is not None
-            else None,
-        )
-        for c in calls
-    ]
-    batch: list[tuple[Invocation, ToolOutput | None]] = []
-
-    def reject(reason: str = "invalid_calls"):
-        return (
-            tuple(
-                replace(c, reason="batch_rejected") if c.ready else c for c in checks
-            ),
-            batch,
-            reason,
-        )
-
-    if not accept_calls(calls, seen, limits):
-        issue = (
-            "budget"
-            if len(calls) > limits.calls
-            or any(
-                isinstance(c.arguments, str) and len(c.arguments) > limits.arguments
-                for c in calls
-            )
-            else "invalid_calls"
-        )
-        checks = [replace(c, reason=issue) for c in checks]
-        return reject(issue)
-    if (
-        step.remaining_calls is not None
-        and len(calls) > step.remaining_calls
-        and not controls
-    ):
-        checks = [replace(c, reason="budget") for c in checks]
-        return reject("budget")
-    if any(c.visible is False for c in checks):
-        for i, check in enumerate(checks):
-            if check.visible is False:
-                checks[i] = replace(check, reason="unavailable")
-            else:
-                checks[i] = replace(check, reason="batch_rejected")
-        return reject()
-    try:
-        arguments = parse_batch(calls)
-    except InvalidToolCall as exc:
-        for i, check in enumerate(checks):
-            checks[i] = replace(
-                check, reason="invalid_args" if i == exc.index else "batch_rejected"
-            )
-        if preview or plan is None or plan.repair is None:
-            return reject()
-        for i, check in enumerate(checks):
-            item = Invocation(check.call, {}, step, i, offset + i + 1)
-            batch.append(
-                (
-                    item,
-                    ToolOutput(plan.repair(check.call, check.reason), status="invalid"),
-                )
-            )
-        return tuple(checks), batch, ""
-
-    invalid = False
-    over = False
-    rejected = False
-    for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
-        call = check.call
-        item = Invocation(
-            call,
-            values,
-            step,
-            indices[i] if indices else i,
-            offset + i + 1,
-            reply.content,
-            values,
-        )
-        if plan is None:
-            decision = tools[call.name].normalize(values)
-        else:
-            decision = plan.preflight(item) if plan.preflight is not None else None
-        if isinstance(decision, dict):
-            item = replace(item, arguments=decision)
-            decision = True
-        rejection = None
-        if decision is True:
-            checks[i] = replace(
-                check, arguments=item.arguments, schema="valid", reason="ready"
-            )
-        elif isinstance(decision, ToolOutput):
-            rejection = decision
-            denied = decision.status != "invalid"
-            checks[i] = replace(
-                check,
-                rejection=decision,
-                permission="denied" if denied else "unchecked",
-                schema="unchecked" if denied else "invalid",
-                reason="denied" if denied else "invalid_args",
-            )
-            rejected = True
-        elif decision is not None or not preview:
-            checks[i] = replace(check, reason="invalid_args", schema="invalid")
-            invalid = True
+def validate_calls(
+    calls: tuple[ToolCall, ...], seen: set[str], limits: ToolLimits
+) -> str:
+    """Reserve all correlation IDs together. Size errors take precedence."""
+    if len(calls) > limits.calls:
+        return "budget"
+    ids: set[str] = set()
+    for call in calls:
+        if isinstance(call.arguments, str) and len(call.arguments) > limits.arguments:
+            return "budget"
         if (
-            step.remaining_calls is not None
-            and i >= step.remaining_calls
-            and call.name not in controls
+            isinstance(call.id, str)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", call.id)
+            and isinstance(call.name, str)
+            and call.name.strip()
+            and isinstance(call.arguments, str)
         ):
-            checks[i] = replace(checks[i], reason="budget")
-            if not controls or preview:
-                over = True
-            elif rejection is None:
-                assert plan and plan.repair is not None
-                rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
-        batch.append((item, rejection))
-    if over or invalid:
-        return reject("budget" if over else "invalid_calls")
-    return (
-        tuple(checks),
-        batch,
-        "invalid_calls" if preview and rejected else "",
-    )
+            ids.add(call.id)
+    if len(ids) != len(calls) or not seen.isdisjoint(ids):
+        return "invalid_calls"
+    seen.update(ids)
+    return ""
+
+
+@dataclass(slots=True)
+class Selection:
+    """The active grant owns read references. Issued batches retain their offered directory."""
+
+    groups: frozenset[str] = frozenset()
+    names: frozenset[str] = frozenset()
+    tools: dict[str, Tool] = field(default_factory=dict)
+    sources: dict[str, tuple[str, int]] = field(default_factory=dict)
+
+    def select(
+        self, groups: frozenset[str], names: frozenset[str], tools: dict[str, Tool]
+    ) -> None:
+        self.groups, self.names, self.tools = groups, names, tools
+        self.sources.clear()
+
+    def forget(self, call_ids: set[str]) -> None:
+        for key, source in tuple(self.sources.items()):
+            if source[0] in call_ids:
+                del self.sources[key]
+
+
+@dataclass(slots=True)
+class Policy:
+    """Live checks shared by model admission, dispatch, approval and progress."""
+
+    check: Callable[[], None]
+    selection: Selection
+    current: Callable[[], Awaitable[bool]] | None
+    permit: Callable[[ToolCall], Awaitable[bool]] | None
+    review: Callable[[Invocation], Wait | None] | None
+    stop_tools: Callable[[], bool] | None
+    deadline: float | None
+    inbox: Inbox
+    plan: RunPlan | None
+    project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None
+    reads: ReadCache | None
+
+    @property
+    def guarded(self) -> bool:
+        return (
+            self.permit is not None
+            or self.current is not None
+            or self.stop_tools is not None
+        )
+
+    def available(self, name: str) -> bool:
+        return self.plan is not None or name in self.selection.tools
+
+    def closed(self) -> bool:
+        return self.stop_tools is not None and self.stop_tools()
+
+    async def authorize(
+        self, call: ToolCall | None = None, *, dispatch: bool = False
+    ) -> None:
+        if (
+            call is not None
+            and self.permit is not None
+            and await self.permit(call) is not True
+        ):
+            raise Revoked
+        if dispatch and self.closed():
+            raise Revoked
+        if self.current is not None and await self.current() is not True:
+            raise Revoked
+        self.check()
+
+    async def projected(
+        self, item: Invocation, result: ToolOutput, trace: Trace
+    ) -> ToolOutput:
+        if self.project is None:
+            return result
+        trace.stage("project")
+        await self.authorize()
+        text = self.project(item, result)
+        if isawaitable(text):
+            text = await text
+            await self.authorize()
+        return replace(result, content=text)

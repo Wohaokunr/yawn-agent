@@ -58,9 +58,9 @@ class Results:
         self._allowed = allowed
         if allowed() is not True or expires <= time.time():
             raise PermissionError("Result unavailable")
-        self._directory = directory.resolve()
-        self._directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._manifest = self._directory / "index.json"
+        directory = directory.resolve()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._manifest = directory / "index.json"
         key = sha256(json.dumps([owner, version]).encode()).hexdigest()
         self._index: dict[str, Any]
         if self._manifest.exists():
@@ -80,7 +80,6 @@ class Results:
         self._generation = _identity(self._manifest)
         self.scope = self._index["id"]
         self._expires = min(expires, self._index["expires"])
-        self._files = self._index["files"]
         self._threshold = threshold
         self.reads = 0
         self._require()
@@ -88,7 +87,7 @@ class Results:
     def _path(self, ref: str) -> Path:
         if not re.fullmatch("[a-f0-9]{32}", ref):
             raise PermissionError("Result unavailable")
-        return self._directory / ref
+        return self._manifest.parent / ref
 
     def _live(self) -> bool:
         if self._allowed() is not True or time.time() >= self._expires:
@@ -96,7 +95,7 @@ class Results:
         try:
             return self._generation == _identity(self._manifest) and all(
                 item["identity"] == _identity(self._path(ref))
-                for ref, item in self._files.items()
+                for ref, item in self._index["files"].items()
             )
         except OSError:
             return False
@@ -113,7 +112,7 @@ class Results:
         """Host erasure, including after revocation. Never delete a newer generation."""
         if self._generation != _identity(self._manifest):
             raise PermissionError("Result replaced")
-        for ref in self._files:
+        for ref in self._index["files"]:
             self._path(ref).unlink(missing_ok=True)
         self._manifest.unlink()
 
@@ -141,12 +140,15 @@ class Results:
         try:
             yield path, offsets
             self._require()
-            self._files[ref] = {"identity": _identity(path), "offsets": offsets}
+            self._index["files"][ref] = {
+                "identity": _identity(path),
+                "offsets": offsets,
+            }
             with pending.open("x", encoding="utf-8") as writer:
                 json.dump(self._index, writer)
             pending.replace(self._manifest)
         except BaseException:
-            self._files.pop(ref, None)
+            self._index["files"].pop(ref, None)
             pending.unlink(missing_ok=True)
             path.unlink(missing_ok=True)
             raise
@@ -182,7 +184,7 @@ class Results:
     ) -> dict[str, Any]:
         """Read matching lines of untrusted material. Bounds are inclusive. Use next as start."""
         self._require()
-        if ref not in self._files:
+        if ref not in self._index["files"]:
             raise PermissionError("Result unavailable")
         if (
             start < 1
@@ -192,7 +194,7 @@ class Results:
             or "\n" in keyword
         ):
             raise ValueError("Invalid result range or keyword")
-        data = self._files[ref]
+        data = self._index["files"][ref]
         block = (start - 1) // _STRIDE
         lines = []
         page: dict[str, Any] = {"lines": lines, "next": None}

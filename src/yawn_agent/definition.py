@@ -87,13 +87,6 @@ class Agent(Generic[T]):
                 or snapshot["scope"] != scope
                 or snapshot["shared"] != (shared.id if shared else "")
                 or snapshot["pending"] != (checkpoint.id if checkpoint else "")
-                or snapshot["guards"]
-                != [
-                    current is not None,
-                    permit is not None,
-                    review is not None,
-                    persist is not None,
-                ]
             ):
                 raise ValueError("Session owner, guards or pending task changed")
             grants = snapshot["tools"]
@@ -103,7 +96,7 @@ class Agent(Generic[T]):
                 else allowed_tools.intersection(grants)
             )
             if any(
-                t.spec.name in allowed_tools and grants[t.spec.name] != t._binding
+                t.spec.name in allowed_tools and grants[t.spec.name] != t.binding
                 for t in self.tools
             ):
                 raise ValueError("Session tool binding changed")
@@ -114,7 +107,7 @@ class Agent(Generic[T]):
             active_groups = active_groups.intersection(snapshot["groups"])
             history_chars = minimum(history_chars, snapshot["history_chars"])
             agent = replace(
-                self, budget=self.budget.tightened(Budget._load(snapshot["budget"]))
+                self, budget=self.budget.tightened(Budget.load(snapshot["budget"]))
             )
         binding = _Binding(
             agent,
@@ -188,10 +181,15 @@ class _Binding(Generic[T]):
     persist: Callable[[Checkpoint], None] | None
     on_event: Callable[[Event], None] | None
 
+    _checks = ("current", "permit", "review", "persist")
+
+    def guards(self) -> list[bool]:
+        return [getattr(self, name) is not None for name in self._checks]
+
     def check(self, run: AgentRun) -> None:
-        if run.agent is not self.agent or run.shared is not self.shared:
+        if run.agent is not self.agent or run.usage.shared is not self.shared:
             raise ValueError("Use the bound session's turn()")
-        for name in ("current", "permit", "review", "persist"):
+        for name in self._checks:
             guard = getattr(self, name)
             if guard is not None and guard is not getattr(run, name):
                 raise ValueError(f"Cannot replace session {name}")
@@ -216,7 +214,7 @@ class _Binding(Generic[T]):
         return AgentRun(
             self.agent,
             session,
-            scope=session._scope or "",
+            scope=session.scope or "",
             allowed_tools=allowed,
             active_groups=self.active_groups,
             current=self.current,

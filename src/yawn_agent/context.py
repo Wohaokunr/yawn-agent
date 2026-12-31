@@ -51,7 +51,6 @@ class Window:
     moved: bool
     reason: str
     chars: int
-    dropped: int = 0
     anchor: tuple[str, int] | None = None
 
 
@@ -153,7 +152,6 @@ def anchored_window(
         moved,
         reason,
         sum(sizes[start:]) if kept else 0,
-        dropped=offset + start,
         anchor=(_anchor_key(items, start), len(items) - start) if kept else None,
     )
 
@@ -224,8 +222,9 @@ def _chars(message: Message) -> int:
 
 def _units(
     messages: Sequence[Message], boundary: int, *, committed: bool = False
-) -> tuple[list[list[int]], list[range]]:
-    """Find whole history turns and settled tool exchanges in one pass."""
+) -> tuple[list[list[int]], list[range], bool]:
+    """Identify turns, paired exchanges and gaps that prevent indexing."""
+    complete = True
     turns: list[list[int]] = []
     batches: list[range] = []
     turn: list[int] = []
@@ -263,6 +262,7 @@ def _units(
                 end += 1
             if pending:
                 # Never move a split across an outstanding request.
+                complete = False
                 boundary = min(boundary, index)
             else:
                 batches.append(range(index, end))
@@ -271,7 +271,7 @@ def _units(
     # The last turn may itself be the active request (e.g. run with no new input).
     if committed and turn and turn[-1] < boundary:
         turns.append(turn)
-    return turns, batches
+    return turns, batches, complete
 
 
 def _row_cost(message: Message) -> tuple[int, int]:
@@ -287,15 +287,15 @@ def retain_history(messages: list[Message], chars: int) -> list[Message]:
     Fixed instructions and any unfinished exchange are exempt. A turn larger
     than the entire limit is dropped as a unit, never split or summarized.
     """
-    turns, _ = _units(messages, len(messages), committed=True)
+    turns, _, _ = _units(messages, len(messages), committed=True)
     for turn in reversed(turns):
         chars -= sum(_row_cost(messages[i])[0] for i in turn)
         if chars < 0:
-            return [
-                replace(row, continuation=None) if row.continuation is not None else row
+            return committed_rows(
+                row
                 for i, row in enumerate(messages)
                 if i > turn[-1] or row.role in {"system", "developer"}
-            ]
+            )
     return messages
 
 
@@ -313,15 +313,17 @@ def _edit(method: Callable[..., Any]) -> Any:
 class _History(list[Message]):
     """Session-owned list. One compact cumulative character offset per row."""
 
-    __slots__ = ("_ends", "_opaque", "_pins", "_special", "_tool_chars")
+    __slots__ = ("_ends", "_opaque", "_pins", "_special", "tool_chars")
 
-    def __init__(self) -> None:
+    def __init__(self, tool_chars: int = 0) -> None:
         super().__init__()
         self._ends: array[int] | None = array("Q", [0])
         self._pins: list[int] = []
         self._opaque = False
         self._special = 0
-        self._tool_chars = 0
+        # A bound window never changes. Unbound histories conservatively
+        # mark every tool row for an exact check inside the visible suffix.
+        self.tool_chars = tool_chars
 
     __setitem__ = _edit(list.__setitem__)
     __delitem__ = _edit(list.__delitem__)
@@ -366,11 +368,8 @@ class _History(list[Message]):
         if not retain_continuations:
             pending = committed_rows(pending)
         if any(m.calls or m.role == "tool" for m in pending):
-            turns, _ = _units(pending, len(pending), committed=True)
-            if not turns or any(
-                pending[i].role not in ("system", "developer")
-                for i in range(turns[-1][-1] + 1, len(pending))
-            ):
+            _, _, complete = _units(pending, 0)
+            if not complete:
                 # A later append may complete the outstanding exchange.
                 rows = pending if reset else [*self, *pending]
                 self[:] = retain_history(rows, limit) if limit else rows
@@ -389,7 +388,7 @@ class _History(list[Message]):
                 retained, size = _row_cost(m)
                 cost += retained
                 if retained != size or (
-                    m.role == "tool" and len(m.text) > self._tool_chars
+                    m.role == "tool" and len(m.text) > self.tool_chars
                 ):
                     self._special = cost
             ends.append(cost)
@@ -421,7 +420,7 @@ class _History(list[Message]):
                 self._opaque = False
 
     def _before(self, first: int) -> list[Message]:
-        return [self[i] for i in self._pins if i < first]
+        return [self[i] for i in self._pins[: bisect_left(self._pins, first)]]
 
     def _boundary(self, first: int) -> int:
         # Pinned messages do not separate consecutive user inputs.
@@ -435,7 +434,7 @@ class _History(list[Message]):
             first += 1
         return first
 
-    def start(self, available: int) -> tuple[int, bool]:
+    def start(self, available: int, tool_chars: int) -> tuple[int, bool]:
         """Complete suffix and whether its tool rows need local clipping."""
         ends = self._ends
         assert ends is not None
@@ -444,7 +443,9 @@ class _History(list[Message]):
         if available < 0:
             return (0 if len(self) == len(self._pins) else len(self)), True
         minimum = ends[-1] - available
-        if self._special <= ends[0] or self._special < minimum:
+        if tool_chars >= self.tool_chars and (
+            self._special <= ends[0] or self._special < minimum
+        ):
             return self._boundary(bisect_left(ends, minimum)), False
 
         # Only near a zero-cost row or oversized tool do the two counts differ.
@@ -455,8 +456,8 @@ class _History(list[Message]):
             row = self[first - 1]
             if row.role not in ("system", "developer"):
                 cost = _chars(row)
-                if row.role == "tool" and len(row.text) > self._tool_chars:
-                    cost -= len(row.text) - self._tool_chars
+                if row.role == "tool" and len(row.text) > tool_chars:
+                    cost -= len(row.text) - tool_chars
                     clip = True
                 available -= cost
                 if available < 0:
@@ -496,27 +497,23 @@ class ContextWindow:
     ) -> tuple[tuple[Message, ...], bool]:
         """Select committed turns separately from the active, protected input."""
         changed = False
-        if isinstance(history, _History):
-            if self.tool_chars < history._tool_chars:
-                history._ends = None
-            history._tool_chars = self.tool_chars
         if (
             isinstance(history, _History)
             and history._ends is not None
-            and not self.summarize
+            and self.summarize is None
             and tail
             and tail[0].role == "user"
         ):
             savings = 0
             if any(m.calls or m.role == "tool" for m in tail):
-                _, batches = _units(tail, 0)
+                _, batches, _ = _units(tail, 0)
                 savings = sum(
                     max(0, len(tail[i].text) - self.tool_chars)
                     for batch in batches
                     for i in batch[1:]
                 )
             available = self.chars - sum(map(_chars, prefix + tail)) + savings
-            first, clip = history.start(available)
+            first, clip = history.start(available, self.tool_chars)
             if first:
                 rows = history[first:]
                 if history._pins:
@@ -549,10 +546,14 @@ class ContextWindow:
         """Keep current inputs, instructions, unfinished batches and latest exchange."""
         if type(protected_from) is not int or not 0 <= protected_from <= len(messages):
             raise ValueError("Invalid context boundary")
-        turns, batches = _units(messages, protected_from)
+        turns, batches, _ = _units(messages, protected_from)
         sizes = list(map(_chars, messages))
         total = sum(sizes)
-        if not batches and total <= self.chars:
+        if total <= self.chars and all(
+            len(messages[i].text) <= self.tool_chars
+            for batch in batches
+            for i in batch[1:]
+        ):
             return messages
         rows = list(messages)
 
@@ -584,14 +585,10 @@ class ContextWindow:
                 shrink(index, max(1, len(rows[index].text) - (total - self.chars)))
         if total > self.chars:
             raise ContextOverflow("Required messages exceed the character limit")
-        evicted = any(removed)
-        if not evicted and all(a is b for a, b in zip(rows, messages)):
-            return messages
-
         summary = None
         marker = "[history] "
         space = self.chars - total - len(marker)
-        if evicted and self.summarize and space > 0:
+        if self.summarize is not None and space > 0 and any(removed):
             history = tuple(
                 replace(row, media=(), continuation=None)
                 if row.media or row.continuation is not None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from graphlib import TopologicalSorter
 from itertools import chain
@@ -205,10 +205,10 @@ class Team(Generic[K]):
     def _check_members(sessions: Iterable[AgentSession]) -> None:
         ids, accounts = set(), {}
         for session in sessions:
-            if session._binding is None or id(session) in ids:
+            if id(session) in ids:
                 raise ValueError("Use independent agent.session() instances")
             ids.add(id(session))
-            shared = session._binding.shared
+            shared = session.binding.shared
             if shared and accounts.setdefault(shared.id, shared) is not shared:
                 raise ValueError("Restore each shared account only once")
 
@@ -220,18 +220,14 @@ class Team(Generic[K]):
 
     def join(self, name: K, session: AgentSession) -> None:
         """Bind an idle session explicitly. Never recycle a departed seat's history."""
-        if (
-            name in self._members
-            or session.recovery == "busy"
-            or not Decision(session).valid
-        ):
+        if name in self._members or session.busy or session.epoch is None:
             raise ValueError("Use a free name and an idle, authorized session")
         self._check_members(chain(self._members.values(), (session,)))
         self._members[name] = session
 
     def leave(self, name: K) -> None:
         """Revoke running work and fence queued requests even on same-session rejoin."""
-        Decision.revoke(self._members.pop(name))
+        self._members.pop(name).revoke()
 
     def snapshot(self, *, only: Iterable[K] | None = None) -> dict[K, dict[str, Any]]:
         """Export idle members together, or just the seats committing a decision.
@@ -244,44 +240,38 @@ class Team(Generic[K]):
         names = self._members if only is None else dict.fromkeys(only)
         return {k: self[k].snapshot() for k in names}
 
-    def _owns(self, name: K, member: Decision) -> bool:
-        return self._members.get(name) is member.session and member.valid
-
-    async def _current(
-        self, name: K, member: Decision, deadline: float | None = None
-    ) -> bool:
-        if not self._owns(name, member):
-            return False
-        binding = member.session._binding
-        assert binding is not None
-        if binding.current is None:
-            return True
-        if await by_deadline(binding.current(), deadline) is True:
-            return self._owns(name, member)
-        if member.worker and self._owns(name, member):
-            Decision.revoke(member.session)
-        return False
-
     async def tell(
         self, text: str, *, to: Iterable[K] | None = None
     ) -> dict[K, Receipt]:
         """Commit to idle histories. Return receipts only for in-flight inputs."""
         if isinstance(to, (str, bytes)):
             raise TypeError("Pass a list of recipients, even for one name")
-        recipients = {k: Decision(self[k]) for k in (self if to is None else to)}
-        for key, member in recipients.items():
-            if not await self._current(key, member):
+        seats = self._members
+        recipients = {
+            key: (seats[key], seats[key].epoch) for key in (seats if to is None else to)
+        }
+
+        def owns(key: K) -> bool:
+            seat, epoch = recipients[key]
+            return epoch is not None and seat.epoch is epoch and seats.get(key) is seat
+
+        for key, (seat, _) in recipients.items():
+            current = seat.binding.current
+            if not owns(key) or (
+                current is not None and (await current() is not True or not owns(key))
+            ):
                 raise ModelError("revoked")
-        # Every recipient passes preflight before any message is published.
-        for key, member in recipients.items():
-            if not self._owns(key, member):
+        # A later guard may have replaced an earlier seat. Check the whole
+        # recipient list again before the first irreversible notification.
+        for key, (seat, _) in recipients.items():
+            if not owns(key):
                 raise RuntimeError("Recipient left")
-            member.check_notice(text)
+            seat.check_notice(text)
         message = Message("user", text)
         return {
             key: receipt
-            for key, member in recipients.items()
-            if (receipt := member.tell(message)) is not None
+            for key, (seat, _) in recipients.items()
+            if (receipt := seat.tell(message)) is not None
         }
 
     async def collect(
@@ -300,118 +290,119 @@ class Team(Generic[K]):
         Synchronous on_result accepts a decision with None (or True if delivered).
         False rejects it. Without a callback only the final verified answers commit.
         """
-        prompts = dict(prompts)
-        members: dict[K, Decision[T]] = {k: Decision(self[k]) for k in prompts}
-        width = (
-            min(len(members), self._pool._capacity()[0]) if self._pool else len(members)
+        seats = self._members
+        return await self._collect(
+            {name: (Decision(seats[name]), text) for name, text in prompts.items()},
+            timeout,
+            on_result,
+            output=output,
+            context=context,
         )
+
+    async def _collect(
+        self,
+        requests: Mapping[K, tuple[Decision[T], str]],
+        timeout: float | None,
+        on_result: Callable[[K, AgentResult[T]], bool | None] | None,
+        *,
+        output: Structured[T] | type[T] | Callable[[K], Structured[T]] | None = None,
+        context: Callable[[K], Sequence[Message]] | None = None,
+    ) -> dict[K, AgentResult[T]]:
+        """Reserve the whole wave, keep admission bounded and publish in input order."""
+        pool = self._pool
         results: dict[K, AgentResult[T]] = {}
-        deadline = None if timeout is None else perf_counter() + timeout
 
-        async def work(name: K) -> None:
-            member = members[name]
+        async def submit(
+            name: K, member: Decision[T], message: str, deadline: float | None
+        ) -> bool:
+            if pool and not member.valid:
+                return False
+            async with pool.slot(name) if pool else nullcontext():
+                if not member.valid:
+                    return False
+                contract = (
+                    output(name)
+                    if callable(output) and not isinstance(output, type)
+                    else output
+                )
+                extra = context(name) if context is not None else ()
+                if not member.valid:
+                    return False
+                run = member.session.turn(output=contract, context=extra)
+                await member.submit(run, message, deadline)
+            return on_result is None or await member.current()
 
-            async def admitted() -> str:
-                if not self._owns(name, member):
-                    return "revoked"
-                async with self._pool.slot(name) if self._pool else nullcontext():
-                    if not self._owns(name, member):
-                        return "revoked"
-                    contract = (
-                        output(name)
-                        if callable(output) and not isinstance(output, type)
-                        else output
-                    )
-                    extra = context(name) if context is not None else ()
-                    if not self._owns(name, member):
-                        return "revoked"
-                    await member.submit(prompts[name], contract, extra, deadline)
-                if on_result is not None and not await self._current(name, member):
-                    return "revoked"
-                return ""
-
-            try:
-                reason = await by_deadline(admitted(), deadline)
-            except asyncio.TimeoutError:
-                reason = "timeout"
-            except asyncio.QueueFull:
-                if member.run is not None:
-                    raise
-                reason = "queue_full"
-            except ModelError:
-                reason = "unavailable"
-            except asyncio.CancelledError:
-                if self._owns(name, member):
-                    raise
-                reason = "revoked"
-            if not self._owns(name, member):
-                reason = "revoked"
-            results[name] = member.finish(name, reason, on_result)
-
-        async def recheck(name: K) -> None:
-            result = results[name]
-            if result.reason in {
-                "revoked",
-                "unavailable",
-                "timeout",
-                "queue_full",
-                "rejected",
-            }:
-                return
-            try:
-                if not await self._current(name, members[name], deadline):
-                    results[name] = withhold(result, "revoked")
-            except asyncio.TimeoutError:
-                results[name] = withhold(result, "timeout")
-            except ModelError:
-                results[name] = withhold(result, "unavailable")
-            except asyncio.CancelledError:
-                if self._owns(name, members[name]):
-                    raise
-                results[name] = withhold(result, "revoked")
-
-        async def visit(each: Callable[[K], Awaitable[None]]) -> None:
-            queue = iter(members)
+        async def visit(queue: deque[K], *, final: bool) -> None:
+            deadline = None if timeout is None else perf_counter() + timeout
 
             async def drain() -> None:
                 worker = asyncio.current_task()
-                assert worker is not None
-                while True:
-                    # Re-read the queue after each await. Abort closes admission.
+                while queue:
+                    name = queue.popleft()
+                    member, message = requests[name]
+                    member.worker = worker
                     try:
-                        name = next(queue)
-                    except StopIteration:
-                        return
-                    members[name].worker = worker
-                    try:
-                        await each(name)
+                        work = (
+                            member.current()
+                            if final
+                            else submit(name, member, message, deadline)
+                        )
+                        reason = "" if await by_deadline(work, deadline) else "revoked"
+                    except asyncio.TimeoutError:
+                        reason = "timeout"
+                    except asyncio.QueueFull:
+                        if final or member.run is not None:
+                            raise
+                        reason = "queue_full"
+                    except ModelError as error:
+                        reason = (
+                            "timeout"
+                            if not final and str(error) == "timeout"
+                            else "unavailable"
+                        )
+                    except asyncio.CancelledError:
+                        if member.valid:
+                            raise
+                        reason = "revoked"
                     finally:
-                        members[name].worker = None
+                        member.worker = None
+                    if not member.valid:
+                        reason = "revoked"
+                    if not final:
+                        results[name] = member.finish(name, reason, on_result)
+                    elif reason:
+                        results[name] = withhold(results[name], reason)
 
             def abort() -> None:
-                nonlocal queue
-                queue = iter(())
-                for member in members.values():
+                queue.clear()
+                for member, _ in requests.values():
                     member.abort()
 
-            await run_concurrent((drain() for _ in range(width)), abort=abort)
+            await run_concurrent(
+                (drain() for _ in range(min(width, len(queue)))), abort=abort
+            )
 
         with ExitStack() as reservations:
-            for member in members.values():
+            for member, _ in requests.values():
                 reservations.enter_context(member)
-            await visit(work)
-            if any(
-                seat.session._binding and seat.session._binding.current is not None
-                for seat in members.values()
-            ):
-                deadline = None if timeout is None else perf_counter() + timeout
-                await visit(recheck)
+            width = pool._capacity()[0] if pool else len(requests)
+            await visit(deque(requests), final=False)
+            # The host may have accepted an answer before a peer finished.
+            guarded = deque(
+                name
+                for name, (member, _) in requests.items()
+                if member.session.binding.current is not None
+                and results[name].reason
+                not in {"revoked", "unavailable", "timeout", "queue_full", "rejected"}
+            )
+            if guarded:
+                await visit(guarded, final=True)
             ordered = {}
-            for key, member in members.items():
-                result = results.pop(key)
-                if not self._owns(key, member):
+            for name, (member, _) in requests.items():
+                result = results[name]
+                if not member.valid:
                     result = withhold(result, "revoked")
                 elif on_result is None and result.completed:
-                    result = member.accept(key, result)
-                ordered[key] = result
+                    result = member.session.accept(name, result)
+                ordered[name] = result
             return ordered

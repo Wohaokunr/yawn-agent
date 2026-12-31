@@ -57,32 +57,38 @@ class AgentRound:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class AgentResult(Generic[T]):
-    text: str = field(default="", repr=False, kw_only=False)
-    reason: str = "stop"
-    phase: str = ""
-    committed: bool = False
+class Totals:
+    """The same cumulative measurements survive a stop and a handoff."""
+
     rounds: int = 0
     tokens: int | None = None
-    planned: tuple[ToolCall, ...] = field(default=(), repr=False)
-    checks: tuple[CallCheck, ...] = field(default=(), repr=False)
-    waiting: tuple[Pending, ...] = field(default=(), repr=False)
     input_tokens: int | None = None
     output_tokens: int | None = None
-
-    run_id: str = ""
-    task_id: str = ""
     reported_tokens: int = 0
     repairs: int = 0
-    issue: tuple[str, str] | None = None
     calls: int = 0
-    elapsed: float = 0.0
-    writes: tuple[WriteReceipt, ...] = field(default=(), repr=False)
-
     attempts: int | None = None
     proposals: int = 0
     dispatched: int = 0
     reused: int = 0
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentResult(Totals, Generic[T]):
+    text: str = field(default="", repr=False, kw_only=False)
+    reason: str = "stop"
+    phase: str = ""
+    committed: bool = False
+    planned: tuple[ToolCall, ...] = field(default=(), repr=False)
+    checks: tuple[CallCheck, ...] = field(default=(), repr=False)
+    waiting: tuple[Pending, ...] = field(default=(), repr=False)
+
+    run_id: str = ""
+    task_id: str = ""
+    issue: tuple[str, str] | None = None
+    elapsed: float = 0.0
+    writes: tuple[WriteReceipt, ...] = field(default=(), repr=False)
+
     value: T | None = field(default=None, repr=False)
 
     @property

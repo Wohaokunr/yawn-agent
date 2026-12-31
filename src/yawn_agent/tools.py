@@ -81,7 +81,7 @@ class Tool:
         default=None, kw_only=True, repr=False, compare=False
     )
     context: str = field(default="", kw_only=True, repr=False)
-    _binding: str = field(init=False, repr=False, compare=False)
+    binding: str = field(init=False, repr=False, compare=False)
     _parameters: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -100,7 +100,7 @@ class Tool:
                 self.spec._schema,
             )
         )
-        object.__setattr__(self, "_binding", sha256(binding.encode()).hexdigest())
+        object.__setattr__(self, "binding", sha256(binding.encode()).hexdigest())
         parameters = {"type": "object", **self.spec.parameters}
         check_definition(parameters, root=True)
         if self.context and (
@@ -304,14 +304,6 @@ class ToolLimits:
             raise ValueError("Tool limits must be nonnegative integers")
 
 
-class InvalidToolCall(ValueError):
-    """The batch was rejected before invoking any handler."""
-
-    def __init__(self, index: int):
-        super().__init__(f"Invalid tool call at index {index}")
-        self.index = index
-
-
 def unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields = {}
     for name, value in pairs:
@@ -418,41 +410,6 @@ def decode_arguments(raw: str) -> dict[str, object] | None:
         return parse_arguments(raw)
     except (ValueError, RecursionError, TypeError):
         return None
-
-
-def parse_batch(calls: tuple[ToolCall, ...]) -> tuple[dict[str, object], ...]:
-    """Parse a complete batch or report the first bad index without logging input."""
-    arguments = []
-    for index, call in enumerate(calls):
-        values = decode_arguments(call.arguments)
-        if values is None:
-            raise InvalidToolCall(index)
-        arguments.append(values)
-    return tuple(arguments)
-
-
-def accept_calls(
-    calls: tuple[ToolCall, ...], seen: set[str], limits: ToolLimits
-) -> bool:
-    """Never execute part of a batch with a malformed or reused correlation id."""
-    if len(calls) > limits.calls:
-        return False
-    ids: set[str] = set()
-    for call in calls:
-        if (
-            not isinstance(call.id, str)
-            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", call.id)
-            or call.id in seen
-            or call.id in ids
-            or not isinstance(call.name, str)
-            or not call.name.strip()
-            or not isinstance(call.arguments, str)
-            or len(call.arguments) > limits.arguments
-        ):
-            return False
-        ids.add(call.id)
-    seen.update(ids)
-    return True
 
 
 @dataclass(frozen=True, slots=True)

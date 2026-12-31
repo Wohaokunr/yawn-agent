@@ -9,7 +9,8 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from .budget import Budget, validate_usage
+from .budget import Budget, is_count, validate_usage
+from .engine import Totals
 from .model import Media, Message, Reply, ToolCall, committed_rows
 from .tools import unique_json_fields
 
@@ -29,23 +30,19 @@ def tool_bindings(
 ) -> tuple[str, ...]:
     # Pending calls and receipts need the active directory. Completed reads
     # can come from a group no longer offered to the model.
-    keys = [t._binding if (t := tools.get(call.name)) else "" for call in operations]
-    for row in history[boundary:]:
-        for call in row.calls:
-            definition = tools.get(call.name)
-            if definition is None and catalog:
-                definition = next(
-                    (
-                        t
-                        for t in catalog
-                        if t.spec.name == call.name
-                        and not t.writes
-                        and (allowed is None or call.name in allowed)
-                    ),
-                    None,
-                )
-            keys.append(definition._binding if definition else "")
-    return tuple(keys)
+    bindings = [tools.get(call.name) for call in operations]
+    historical = tools
+    if len(catalog) > len(tools):
+        historical = {
+            tool.spec.name: tool
+            for tool in catalog
+            if not tool.writes and (allowed is None or tool.spec.name in allowed)
+        }
+        historical.update(tools)
+    bindings.extend(
+        historical.get(call.name) for row in history[boundary:] for call in row.calls
+    )
+    return tuple(tool.binding if tool else "" for tool in bindings)
 
 
 def output_binding(spec: Structured | None, context: bool) -> str:
@@ -73,8 +70,22 @@ def _encode(value: Any) -> Any:
     return {f.name: getattr(value, f.name) for f in fields(value) if f.init}
 
 
-def _messages(rows: list[dict[str, Any]]) -> tuple[Message, ...]:
-    return tuple(
+def encode_messages(rows: Iterable[Message]) -> list[dict[str, Any]]:
+    """Never persist provider continuations, including those retained by a session."""
+    return [
+        {
+            "role": m.role,
+            "text": m.text,
+            "call_id": m.call_id,
+            "media": [_encode(part) for part in m.media],
+            "calls": [_encode(call) for call in m.calls],
+        }
+        for m in rows
+    ]
+
+
+def decode_messages(rows: list[dict[str, Any]]) -> list[Message]:
+    return [
         Message(
             item["role"],
             item["text"],
@@ -83,7 +94,7 @@ def _messages(rows: list[dict[str, Any]]) -> tuple[Message, ...]:
             call_id=item["call_id"],
         )
         for item in rows
-    )
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +130,13 @@ class Pending:
         ):
             raise ValueError("Invalid or duplicate response")
         return replace(self, answer=value, redeliver=False)
+
+
+def corrected(waiting: tuple[Pending, ...]) -> tuple[Pending, ...]:
+    """Reissue only granted local approvals. External results belong to the host."""
+    if not any(p.answer is True for p in waiting):
+        return waiting
+    return tuple(Pending(p.call, p.wait) if p.answer is True else p for p in waiting)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,17 +201,12 @@ def paired_history(
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class Checkpoint:
+class Checkpoint(Totals):
     """Only the unexecuted suffix can be resumed. No clients, callbacks or provider state."""
 
     run_id: str
     scope: str
     budget: Budget
-    rounds: int
-    calls: int
-    tokens: int | None
-    input_tokens: int | None
-    output_tokens: int | None
     elapsed: float
     seen: frozenset[str]
     history: tuple[Message, ...]
@@ -209,20 +222,16 @@ class Checkpoint:
     id: str = field(default_factory=lambda: uuid4().hex)
     writes: tuple[WriteReceipt, ...] = ()
     task_id: str = field(default_factory=lambda: uuid4().hex)
-    attempts: int | None = 0
-    proposals: int = 0
-    dispatched: int = 0
-    reused: int = 0
-    repairs: int = 0
-    reported_tokens: int = 0
     selected: frozenset[str] = frozenset()
     contract: str = ""
     indices: tuple[int, ...] = ()
     reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
 
-    def _detach(self, external_writes: frozenset[str] = frozenset()) -> Checkpoint:
+    def _detach(self, external_writes: frozenset[str]) -> Checkpoint | None:
         """Withdraw the transcript and grant, retaining only host operation IDs and costs."""
+        if self._spent:
+            return None
         self._consume()
         writes = tuple(
             replace(w, call=ToolCall(w.id, "", "{}"), key="", reference="")
@@ -238,9 +247,10 @@ class Checkpoint:
             and (p.redeliver or isinstance(p.answer, str))
         )
         # Reconciliation always addresses the single trailing unknown.
-        if received:
-            at = len(writes) - int(bool(writes) and writes[-1].status == "unknown")
-            writes = (*writes[:at], *received, *writes[at:])
+        at = -1 if writes and writes[-1].status == "unknown" else len(writes)
+        writes = (*writes[:at], *received, *writes[at:])
+        if not writes:
+            return None
         return replace(
             self,
             id=uuid4().hex,
@@ -325,18 +335,17 @@ class Checkpoint:
                 raise ValueError(
                     "Verify outstanding external operations before tightening limits"
                 )
-        return self.respond(answers)
-
-    def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
-        if self._spent:
-            raise ValueError("Stale checkpoint")
-        if any(p.redeliver and p.id not in answers for p in self.waiting):
-            raise ValueError("Resubmit the result, do not repeat the operation")
-        if set(answers) - {p.id for p in self.waiting}:
+        remaining = dict(answers)
+        approved = []
+        for pending in self.waiting:
+            if pending.id in remaining:
+                pending = pending.respond(remaining.pop(pending.id))
+            elif pending.redeliver:
+                raise ValueError("Resubmit the result, do not repeat the operation")
+            approved.append(pending)
+        if remaining:
             raise ValueError("Unknown confirmation request")
-        return tuple(
-            p.respond(answers[p.id]) if p.id in answers else p for p in self.waiting
-        )
+        return tuple(approved)
 
     def dumps(self, accept: Callable[[Checkpoint], bool]) -> str:
         """Only store a snapshot if its content is safe for the target store."""
@@ -357,36 +366,32 @@ class Checkpoint:
             not isinstance(data, dict)
             or type(data.get("format")) is not int
             or data.pop("format") != 3
-            or any(
-                not isinstance(data.get(k), str) or not data[k]
-                for k in ("task_id", "id")
-            )
         ):
             raise ValueError("Resolve incompatible checkpoints before upgrading")
         validate_usage(data)
         boundary = data["protected_from"]
-        if type(boundary) is not int or not 0 <= boundary <= len(data["history"]):
+        if not is_count(boundary) or boundary > len(data["history"]):
             raise ValueError("Invalid checkpoint history boundary")
         ids = [p.get("id") for p in (*data["writes"], *data["waiting"])]
-        if any(type(i) is not str or not i for i in ids) or len(ids) != len(set(ids)):
-            raise ValueError("Invalid checkpoint operation ID")
-        data["budget"] = Budget._load(data["budget"])
+        all_ids = (*ids, data.get("task_id"), data.get("id"))
+        if any(type(key) is not str or not key for key in all_ids) or len(
+            set(ids)
+        ) != len(ids):
+            raise ValueError("Invalid checkpoint task or operation ID")
+        data["budget"] = Budget.load(data["budget"])
         data["writes"] = tuple(
             WriteReceipt(**{**item, "call": ToolCall(**item["call"])})
             for item in data["writes"]
         )
+        first_number = 0 if data["reconciliation_only"] else 1
         for receipt in data["writes"]:
             if (
-                type(receipt.step) is not int
-                or not 0 <= receipt.step < data["rounds"]
+                not all(map(is_count, (receipt.step, receipt.index, receipt.number)))
+                or receipt.step >= data["rounds"]
+                or not first_number <= receipt.number <= data["calls"]
+                or type(receipt.dispatched) is not bool
                 or receipt.status not in ("success", "unknown", "not_executed")
                 or (receipt.status == "unknown" and receipt is not data["writes"][-1])
-                or type(receipt.index) is not int
-                or receipt.index < 0
-                or type(receipt.number) is not int
-                or not 0 <= receipt.number <= data["calls"]
-                or (not data["reconciliation_only"] and receipt.number == 0)
-                or type(receipt.dispatched) is not bool
                 or (receipt.status == "success" and not receipt.dispatched)
             ):
                 raise ValueError("Invalid checkpoint write receipt")
@@ -400,7 +405,7 @@ class Checkpoint:
         if (
             not isinstance(indices, list)
             or len(indices) != len(data["operations"])
-            or any(type(i) is not int or i < 0 for i in indices)
+            or not all(map(is_count, indices))
             or indices != sorted(set(indices))
         ):
             raise ValueError("Invalid original batch positions")
@@ -427,7 +432,7 @@ class Checkpoint:
                 raise ValueError("Mismatched pending operation")
             waiting.append(item if p["answer"] is None else item.respond(p["answer"]))
         data["waiting"] = tuple(waiting)
-        data["history"] = _messages(data["history"])
+        data["history"] = tuple(decode_messages(data["history"]))
         state = cls(**data)
         if claim(state.scope, state.id) is not True:
             raise ValueError("Stale checkpoint")

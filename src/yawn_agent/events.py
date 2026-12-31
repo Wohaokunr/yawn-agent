@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Literal
+from time import perf_counter
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
+
+from .model import Message
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .budget import _Usage
+    from .model import ToolCall
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,3 +95,151 @@ class Input:
             self.kind
         )
         self.receipt._settle("processed" if expected == reason else "unconsumed")
+
+
+@dataclass(slots=True)
+class Inbox:
+    """Run-local interventions. Only receipts survive confirmed processing."""
+
+    queued: list[Input] = field(default_factory=list)
+    processed: list[Receipt] = field(default_factory=list)
+    owner: asyncio.Task | None = None
+
+    def interrupt(self) -> None:
+        if self.owner and self.owner is not asyncio.current_task():
+            self.owner.cancel()
+            self.owner = None  # A second signal must leave cancellation cleanup intact.
+
+    def put(
+        self, run_id: str, kind: InputKind, text: str, *, interrupt: bool = False
+    ) -> Receipt:
+        if kind in {"pause", "cancel", "revoke"}:
+            for item in self.queued:
+                if item.kind == kind:
+                    return item.receipt
+        receipt = Receipt(run_id)
+        self.queued.append(Input(kind, text, receipt))
+        if interrupt and kind in {"cancel", "revoke"}:
+            self.interrupt()
+        return receipt
+
+    def control(self) -> str:
+        if not self.queued:
+            return ""
+        kinds = {i.kind for i in self.queued}
+        return next((k for k in ("revoke", "cancel", "pause") if k in kinds), "")
+
+    def redirects(self) -> bool:
+        return bool(self.queued) and any(
+            item.kind not in {"note", "member"} and item.receipt.status == "pending"
+            for item in self.queued
+        )
+
+    def correcting(self) -> bool:
+        return any(
+            i.kind == "correct" and i.receipt.status == "pending" for i in self.queued
+        )
+
+    def inject(self, rows: list[Message]) -> int:
+        for item in self.queued:
+            if item.receipt.status == "pending":
+                rows.append(
+                    Message("assistant", "[member data] " + item.text)
+                    if item.kind == "member"
+                    else Message("user", item.text)
+                )
+                item.receipt.status = "in_context"
+        return len(self.queued)
+
+    def consume(self, count: int) -> None:
+        for item in self.queued[:count]:
+            item.receipt._settle("processed")
+            self.processed.append(item.receipt)
+        del self.queued[:count]
+
+    def finish(self, reason: str, checkpointed: bool) -> None:
+        self.owner = None
+        for item in self.queued:
+            item.finish(reason, checkpointed)
+        self.queued.clear()
+        if reason != "stop":
+            self.processed.clear()
+
+
+@dataclass(slots=True)
+class Trace:
+    """One event publisher. Streaming and synchronous observation share the same clock."""
+
+    run_id: str
+    task_id: str
+    parent_id: str
+    usage: _Usage
+    audit: list[Event]
+    on_event: Callable[[Event], None] | None
+    queue: asyncio.Queue[Event | None] | None
+    step: int = 0
+    phase: str = ""
+    since: float = 0
+    elapsed: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def observed(self) -> bool:
+        return self.on_event is not None or self.queue is not None
+
+    def stage(self, phase: str) -> None:
+        if self.on_event is None and self.queue is None:
+            self.phase = phase
+            return
+        now = perf_counter()
+        if self.phase:
+            self.elapsed[self.phase] = (
+                self.elapsed.get(self.phase, 0.0) + now - self.since
+            )
+        self.phase, self.since = phase, now
+
+    async def emit(
+        self,
+        kind: str,
+        call: ToolCall | None = None,
+        status: str = "",
+        *,
+        retain: bool = False,
+        call_id: str = "",
+        tokens: int | None = None,
+        completed: int | None = None,
+        total: int | None = None,
+        cancellable: bool | None = None,
+    ) -> None:
+        if not retain and self.on_event is None and self.queue is None:
+            return
+        event = Event(
+            kind,
+            self.step,
+            call.id if call else call_id,
+            call.name if call else "",
+            status=status,
+            tokens=tokens,
+            completed=completed,
+            total=total,
+            cancellable=cancellable,
+            run_id=self.run_id,
+            phase=self.phase,
+            timings=tuple(self.elapsed.items()) if kind == "end" else (),
+            attempts=self.usage.attempts,
+            proposals=self.usage.proposals,
+            dispatched=self.usage.dispatched,
+            reused=self.usage.reused,
+            calls=self.usage.calls,
+            task_id=self.task_id,
+            parent_id=self.parent_id,
+        )
+        # The compact audit list keeps its original contract. Deltas are transient.
+        if retain:
+            if len(self.audit) == 256:
+                del self.audit[:64]
+            self.audit.append(event)
+        if self.queue is not None:
+            await self.queue.put(event)
+        if self.on_event is not None:
+            with suppress(Exception, asyncio.CancelledError):
+                self.on_event(event)
