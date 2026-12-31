@@ -175,3 +175,25 @@ class Claims(IsolatedAsyncioTestCase):
         self.assertEqual(
             (result.reason, result.dispatched, effects), ("revoked", 0, [])
         )
+
+    async def test_review_cannot_keep_a_revoked_read_grant(self):
+        effects = []
+
+        @tool
+        def lookup() -> str:
+            effects.append("read")
+            return "private"
+
+        permit = AsyncMock(return_value=True)
+
+        def review(_):
+            permit.return_value = False
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("one", "lookup", "{}"),)),
+            Reply("unexpected"),
+        ]
+        session = Agent(model, [lookup]).session(permit=permit, review=review)
+        result = await session.run("check")
+        self.assertEqual((result.reason, effects), ("revoked", []))

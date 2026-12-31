@@ -1083,11 +1083,11 @@ class AgentRun(Generic[T]):
     async def _recheck(
         self, batch: Batch, item: Invocation, review: Wait | None, key: str | None
     ) -> None:
+        name = item.call.name
+        decision, binding = review_call(item, batch.tools.get(name), self.review)
         if self.permit and await self.permit(item.call) is not True:
             raise Revoked
         await self._authorize()
-        name = item.call.name
-        decision, binding = review_call(item, batch.tools.get(name), self.review)
         if (
             not self._live()
             or self._tools_closed()
@@ -1125,12 +1125,7 @@ class AgentRun(Generic[T]):
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
         await self._emit("tool", item.call, retain=True)
-        if (
-            queued
-            or blocked
-            or self.on_event
-            or (write_key and (review or self.review))
-        ):
+        if queued or blocked or self.on_event or review or self.review:
             # Either the subscriber or a synchronous observer may change access.
             await self._recheck(batch, item, review, write_key)
         if not self._live():
@@ -1138,12 +1133,10 @@ class AgentRun(Generic[T]):
         if self._redirect():
             return ToolOutput("Superseded before dispatch.", status="denied")
         self._check_time()
-        if self.shared:
-            terminal = (
-                isinstance(self.agent, RunPlan) and name in self.agent.final_tools
-            )
-            self.shared.claim(1, final=terminal)
-        self._usage.calls += 1
+        self._usage.claim(
+            self.shared,
+            final=isinstance(self.agent, RunPlan) and name in self.agent.final_tools,
+        )
         if batch.started is not None:
             batch.started.add(item.call.id)
         if write_key:
@@ -1397,7 +1390,6 @@ class AgentRun(Generic[T]):
             if rejection is not None:
                 await self._emit("denied", call_id=call.id, retain=True)
                 result = rejection
-                self._usage.calls = item.number
             else:
                 self._stage("authorization")
                 await self._emit("permission", call)
@@ -1428,13 +1420,15 @@ class AgentRun(Generic[T]):
                     break
                 if result is None or (self._redirect() and self.calls < item.number):
                     break
-                self._usage.calls = item.number
                 if (
                     isinstance(self.agent, RunPlan)
                     and result.status == "success"
                     and self._usage.dispatched > dispatched
                 ):
                     successes.add(call.name)
+            # Declined or reused proposals consume a local position only.
+            if self.calls < item.number:
+                self._usage.calls = item.number
             terminal = batch.settle(
                 result,
                 streak,
@@ -1528,8 +1522,6 @@ class AgentRun(Generic[T]):
             raise ValueError("A prepared plan owns its input transcript")
         if self._started:
             raise RuntimeError("Run consumed")
-        if self.session._binding:
-            self.session._binding.check(self)
         if (
             not isinstance(self.agent, RunPlan)
             and self.allowed_tools is not None

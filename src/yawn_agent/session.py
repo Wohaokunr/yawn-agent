@@ -193,6 +193,8 @@ class AgentSession(Generic[T]):
         decision: Decision | None,
     ) -> None:
         """Atomically bind a single turn after all caller configuration is final."""
+        if self._binding:
+            self._binding.check(run)
         if self._running or self._decision is not decision:
             raise RuntimeError("Run consumed or session busy")
         if self.uncertain:

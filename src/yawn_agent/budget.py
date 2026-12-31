@@ -169,6 +169,12 @@ class _Usage:
     def restore(cls, state: Checkpoint) -> _Usage:
         return cls(**{f.name: getattr(state, f.name) for f in fields(cls)})
 
+    def claim(self, shared: SharedBudget | None, *, final: bool) -> None:
+        """A rejected shared claim must not advance the local batch cursor."""
+        if shared:
+            shared.claim(1, final=final)
+        self.calls += 1
+
     def begin(self, shared: SharedBudget | None) -> None:
         if shared:
             shared.begin()
