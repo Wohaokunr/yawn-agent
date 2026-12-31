@@ -71,7 +71,7 @@ ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
 
 ## SharedBudget
 
-[源码](../../src/yawn_agent/budget.py#L256)
+[源码](../../src/yawn_agent/budget.py#L278)
 
 ```text
 SharedBudget(limit: Budget)

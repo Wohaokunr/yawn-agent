@@ -6,7 +6,7 @@
 
 ## Wait
 
-[源码](../../src/yawn_agent/checkpoint.py#L91)
+[源码](../../src/yawn_agent/checkpoint.py#L90)
 
 ```text
 Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
@@ -24,7 +24,7 @@ Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
 
 ## Pending
 
-[源码](../../src/yawn_agent/checkpoint.py#L104)
+[源码](../../src/yawn_agent/checkpoint.py#L103)
 
 | 属性 | 类型 | 含义 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## WriteReceipt
 
-[源码](../../src/yawn_agent/checkpoint.py#L126)
+[源码](../../src/yawn_agent/checkpoint.py#L125)
 
 单项外部操作凭据。标准本地写入通过 `ToolContext.operation_id` 把 `id` 传给目标。带写入标志的外部交接在接受结果时沿用对应等待项 ID。凭据不保存未经投影的工具返回正文。
 
@@ -62,7 +62,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## Checkpoint
 
-[源码](../../src/yawn_agent/checkpoint.py#L187)
+[源码](../../src/yawn_agent/checkpoint.py#L186)
 
 未决任务的一次性恢复状态。使用 `session.checkpoint` 获取，由运行构造。以下为格式 3 的逻辑字段分组，持久化请使用 `dumps` 和 `load`。
 

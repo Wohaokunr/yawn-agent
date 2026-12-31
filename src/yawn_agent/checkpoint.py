@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from .budget import Budget
+from .budget import Budget, validate_usage
 from .model import Media, Message, Reply, ToolCall, committed_rows
 from .tools import unique_json_fields
 
@@ -364,32 +363,10 @@ class Checkpoint:
             )
         ):
             raise ValueError("Resolve incompatible checkpoints before upgrading")
-        counts = (
-            "rounds",
-            "calls",
-            "proposals",
-            "dispatched",
-            "reused",
-            "repairs",
-            "reported_tokens",
-        )
-        metered = ("tokens", "input_tokens", "output_tokens", "attempts")
-        if (
-            any(type(data.get(k)) is not int or data[k] < 0 for k in counts)
-            or any(
-                data[k] is not None and (type(data[k]) is not int or data[k] < 0)
-                for k in metered
-            )
-            or (
-                data["tokens"] is not None and data["tokens"] != data["reported_tokens"]
-            )
-            or type(data["elapsed"]) not in (int, float)
-            or not math.isfinite(data["elapsed"])
-            or data["elapsed"] < 0
-            or type(data["protected_from"]) is not int
-            or not 0 <= data["protected_from"] <= len(data["history"])
-        ):
-            raise ValueError("Invalid checkpoint counters or history boundary")
+        validate_usage(data)
+        boundary = data["protected_from"]
+        if type(boundary) is not int or not 0 <= boundary <= len(data["history"]):
+            raise ValueError("Invalid checkpoint history boundary")
         ids = [p.get("id") for p in (*data["writes"], *data["waiting"])]
         if any(type(i) is not str or not i for i in ids) or len(ids) != len(set(ids)):
             raise ValueError("Invalid checkpoint operation ID")

@@ -252,6 +252,28 @@ class _Usage:
             shared.check(more=more)
 
 
+def validate_usage(data: dict[str, Any]) -> None:
+    """Reject incomplete or invalid accounting before the host claims a snapshot."""
+    for counter in fields(_Usage):
+        value = data.get(counter.name, -1)
+        if value is None and counter.name in {
+            "tokens",
+            "input_tokens",
+            "output_tokens",
+            "attempts",
+        }:
+            continue
+        if type(value) is not int or value < 0:
+            raise ValueError("Invalid checkpoint counter")
+    if (
+        (data["tokens"] is not None and data["tokens"] != data["reported_tokens"])
+        or type(data["elapsed"]) not in (int, float)
+        or not math.isfinite(data["elapsed"])
+        or data["elapsed"] < 0
+    ):
+        raise ValueError("Invalid checkpoint usage")
+
+
 @dataclass(slots=True)
 class SharedBudget:
     """One live task account. A token cap serializes metering, never tool execution."""
