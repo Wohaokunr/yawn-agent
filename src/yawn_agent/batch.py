@@ -100,7 +100,7 @@ class Batch:
             self.answers[item.call.id] = Pending(item.call, request)
         if not together:
             return
-        for later, _ in self.items[item.index + 1 :]:
+        for later, _ in self.items[len(self.outputs) + 1 :]:
             if later.call.id in self.answers:
                 continue
             needed, key = review_call(later, self.tools[later.call.name], review)
@@ -108,6 +108,12 @@ class Batch:
                 if needed.kind == "external" and project:
                     break
                 self.answers[later.call.id] = Pending(later.call, needed)
+
+    def supersede_confirmations(self) -> None:
+        """Corrections require fresh local consent. Keep external facts intact."""
+        for key, pending in self.answers.items():
+            if pending.wait.kind == "confirm" and pending.answer is True:
+                self.answers[key] = Pending(pending.call, pending.wait)
 
     def remaining(
         self, calls: int, *, claimed: tuple[Pending, ...] | None, project: bool
@@ -235,6 +241,7 @@ def prepare(
     limits: ToolLimits,
     offset: int,
     preview: bool,
+    indices: tuple[int, ...] = (),
 ) -> tuple[tuple[CallCheck, ...], Entries, str]:
     controls = plan.control_tools if plan else frozenset()
     calls = reply.tool_calls
@@ -308,7 +315,15 @@ def prepare(
     rejected = False
     for i, (check, values) in enumerate(zip(checks, arguments, strict=True)):
         call = check.call
-        item = Invocation(call, values, step, i, offset + i + 1, reply.content, values)
+        item = Invocation(
+            call,
+            values,
+            step,
+            indices[i] if indices else i,
+            offset + i + 1,
+            reply.content,
+            values,
+        )
         if plan is None:
             decision = tools[call.name].normalize(values)
         else:

@@ -523,7 +523,7 @@ class AgentRun(Generic[T]):
     def _snapshot(self, *, handoff: bool = False) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
-        operations, waiting = (), ()
+        operations, waiting, indices = (), (), ()
         if batch:
             claimed = None
             if self.shared and not handoff:
@@ -534,6 +534,12 @@ class AgentRun(Generic[T]):
                 project=not isinstance(self.agent, RunPlan)
                 and self.agent.project is not None,
             )
+            if operations:
+                if batch.items:
+                    positions = {item.call.id: item.index for item, _ in batch.items}
+                    indices = tuple(positions[call.id] for call in operations)
+                elif self._resume:
+                    indices = self._resume.indices
         boundary = (
             self._resume.protected_from if self._resume else len(self.session.messages)
         )
@@ -555,6 +561,7 @@ class AgentRun(Generic[T]):
             history=history,
             protected_from=boundary,
             operations=operations,
+            indices=indices,
             waiting=waiting,
             groups=self.active_groups,
             allowed=self.allowed_tools,
@@ -623,6 +630,10 @@ class AgentRun(Generic[T]):
                     self._resume and p in self._resume.waiting
                 ):
                     self.shared.claim(1)
+        if batch and any(
+            i.kind == "correct" and i.receipt.status == "pending" for i in self._inputs
+        ):
+            batch.supersede_confirmations()
         state = self._snapshot(handoff=bool(waiting))
         self.session.checkpoint = state
         if self.persist is not None:
@@ -682,8 +693,8 @@ class AgentRun(Generic[T]):
                 call,
                 raw,
                 AgentRound(receipt.step, False, False),
-                0,
-                0,
+                receipt.index,
+                receipt.number,
                 raw_arguments=raw,
             )
             normalized = self._tools[call.name].normalize(raw)
@@ -1275,6 +1286,8 @@ class AgentRun(Generic[T]):
                     key,
                     status,
                     id=item.operation_id,
+                    index=item.index,
+                    number=item.number,
                     reference=review.reference if review else "",
                     dispatched=dispatched,
                 )
@@ -1312,6 +1325,7 @@ class AgentRun(Generic[T]):
             limits=limits,
             offset=self.calls,
             preview=self.dry_run,
+            indices=self._resume.indices if restored and self._resume else (),
         )
         for check in checks:
             if check.reason in {"unavailable", "invalid_args"}:
@@ -1510,18 +1524,20 @@ class AgentRun(Generic[T]):
     def _finish_checkpoint(self, reason: str, decision: Decision | None) -> None:
         """Seal the current facts before releasing the session and discarding scratch state."""
         pending = self.session.checkpoint
-        if (
-            pending
-            and reason in {"failed", "timeout", "cancelled"}
-            and not pending.reconciliation_only
-        ):
-            # The last persistence or access check can outlive the approval.
-            # Retire the old cursor before saving the true elapsed time.
-            pending._consume()
-            self.session.checkpoint = replace(
-                pending, id=uuid4().hex, elapsed=perf_counter() - self._started
-            )
-        if self.session.checkpoint is None and (self._resume or self._writes):
+        if pending:
+            failed = reason in {"failed", "timeout", "cancelled"}
+            timed = self._budget.seconds is not None and reason in {"paused", "waiting"}
+            if not pending.reconciliation_only and (failed or timed):
+                # Count the final guard and persistence. Only a failed handoff
+                # publishes a replacement ID to the durable store.
+                pending._consume()
+                self.session.checkpoint = replace(
+                    pending,
+                    id=uuid4().hex if failed else pending.id,
+                    elapsed=perf_counter() - self._started,
+                )
+            return
+        if self._resume or self._writes:
             if not self._live():
                 # External results already received belong to the host even
                 # if access expired before their first policy check.

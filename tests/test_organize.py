@@ -263,7 +263,8 @@ class Binding(unittest.IsolatedAsyncioTestCase):
         state = session.checkpoint
         assert state
         data = json.loads(state.dumps(lambda s: not s.shared_id and not s.parent_id))
-        for version in (None, 1, 3, True):
+        self.assertEqual(data["format"], 3)
+        for version in (None, 1, 2, 4, True):
             if version is None:
                 data.pop("format")
             else:

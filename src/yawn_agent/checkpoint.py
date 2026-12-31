@@ -133,6 +133,8 @@ class WriteReceipt:
     id: str = field(default_factory=lambda: uuid4().hex)
     reference: str = field(default="", repr=False)
     dispatched: bool = True
+    index: int = field(default=0, kw_only=True)
+    number: int = field(default=0, kw_only=True)
 
 
 def append_exchange(
@@ -216,6 +218,7 @@ class Checkpoint:
     reported_tokens: int = 0
     selected: frozenset[str] = frozenset()
     contract: str = ""
+    indices: tuple[int, ...] = ()
     reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
 
@@ -248,6 +251,7 @@ class Checkpoint:
             seen=frozenset(w.id for w in writes),
             writes=writes,
             operations=(),
+            indices=(),
             waiting=(),
             binding=(),
             guards=(),
@@ -340,7 +344,7 @@ class Checkpoint:
         if self._spent or accept(self) is not True:
             raise ValueError("Snapshot rejected")
         return json.dumps(
-            {"format": 2, **_encode(self)},
+            {"format": 3, **_encode(self)},
             default=_encode,
             allow_nan=False,
             separators=(",", ":"),
@@ -353,7 +357,7 @@ class Checkpoint:
         if (
             not isinstance(data, dict)
             or type(data.get("format")) is not int
-            or data.pop("format") != 2
+            or data.pop("format") != 3
             or any(
                 not isinstance(data.get(k), str) or not data[k]
                 for k in ("task_id", "id")
@@ -400,6 +404,11 @@ class Checkpoint:
                 or not 0 <= receipt.step < data["rounds"]
                 or receipt.status not in ("success", "unknown", "not_executed")
                 or (receipt.status == "unknown" and receipt is not data["writes"][-1])
+                or type(receipt.index) is not int
+                or receipt.index < 0
+                or type(receipt.number) is not int
+                or not 0 <= receipt.number <= data["calls"]
+                or (not data["reconciliation_only"] and receipt.number == 0)
                 or type(receipt.dispatched) is not bool
                 or (receipt.status == "success" and not receipt.dispatched)
             ):
@@ -410,6 +419,15 @@ class Checkpoint:
         data["binding"] = tuple(data["binding"])
         data["guards"] = tuple(data["guards"])
         data["operations"] = tuple(ToolCall(**c) for c in data["operations"])
+        indices = data.get("indices")
+        if (
+            not isinstance(indices, list)
+            or len(indices) != len(data["operations"])
+            or any(type(i) is not int or i < 0 for i in indices)
+            or indices != sorted(set(indices))
+        ):
+            raise ValueError("Invalid original batch positions")
+        data["indices"] = tuple(indices)
         bound = [c.id for c in data["operations"]] + [w.call.id for w in data["writes"]]
         if len(set(bound)) != len(bound) or not data["seen"].issuperset(bound):
             raise ValueError("Invalid checkpoint call binding")
