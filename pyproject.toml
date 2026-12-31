@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-agent"
-version = "0.7.0rc7"
+version = "0.7.0rc8"
 description = "Asynchronous agent runs, tool orchestration and model ports"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

@@ -1,10 +1,14 @@
 # yawn-agent
 
-**[0.7.0rc7 · 预发布版](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc7/migration.md)
+**0.7.0rc8 · 本地候选** · **[0.7.0rc7 · 公开预发布版](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc7/migration.md)
 
 YawnAgent 使用 Python 标准库执行异步模型请求、工具调用和可恢复会话。一次普通对话只需 `result = await Agent(model).session().run("你好")`。连续交互或需要恢复时，请保留同一个会话。
 
 本版沿用检查点格式 3。会话领取任务，批次结算工具，预算账本记录消耗。原生宿主用 `Window.start` 统计裁剪，待答通过 `session.resume(answers)` 接管。参见[迁移说明](docs/releases/0.7.0rc7/migration.md)与[执行时序](docs/architecture/lifecycle.md)。
+
+## 在同一世界生活
+
+[小镇实验](docs/guide/town.md)演示 32 名居民在同一个林地里做决定。只把局部观察交给模型，按时步一起结算。安装当前源码后执行 `python examples/town.py --seeds 42 --steps 96`，离线生成两组可重放的实验日志。已有负责人和交付目标的协作继续使用 Team。
 
 ## 从源码运行自主协作
 

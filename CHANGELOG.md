@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0rc8 · 本地候选
+
+- 增加 [Simulation](docs/api/simulation.md)，复用已有模型执行、工具和团队收集，按世界时步处理局部观察、持续行动、延迟消息、预算和录制重放。
+- 新增[林地对照实验](docs/guide/town.md)，默认离线。
+
 ## [0.7.0rc7](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7) · 预发布版
 
 - 新增 [TeamSession 与自主协作](docs/releases/team-migration.md)，支持按成员配置通信范围、嵌套委派和独立接纳。

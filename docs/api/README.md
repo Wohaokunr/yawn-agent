@@ -1,8 +1,8 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc7
+[项目文档](../README.md) / YawnAgent 0.7.0rc8
 
-本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 53 个顶层导出。按职责划分为八个领域。适配器和第三方客户端的接口由各自的包定义。
+本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 54 个顶层导出。按职责划分为九个领域。适配器和第三方客户端的接口由各自的包定义。
 
 ## 签名约定
 
@@ -23,6 +23,7 @@
 | [上下文与存储](context.md) | [`ContextWindow`](context.md#contextwindow)、[`ContextOverflow`](context.md#contextoverflow)、[`Results`](context.md#results)、[`anchored_window`](context.md#anchored_window)、[`Window`](context.md#window)、[`clip_message`](context.md#clip_message)、[`compact_tools`](context.md#compact_tools) |
 | [审批恢复](recovery.md) | [`Wait`](recovery.md#wait)、[`Pending`](recovery.md#pending)、[`WriteReceipt`](recovery.md#writereceipt)、[`Checkpoint`](recovery.md#checkpoint) |
 | [团队与调度](team.md) | [`Team`](team.md#team)、[`TeamSession`](team.md#teamsession-1)、[`WorkerPool`](team.md#workerpool)、[`ready_tasks`](team.md#ready_tasks)、[`run_team`](team.md#run_team)、[`cancel_and_join`](team.md#cancel_and_join)、[`run_blocking`](team.md#run_blocking) |
+| [离散模拟](simulation.md) | [`Simulation`](simulation.md#simulation) |
 | [宿主接入](host.md) | [`RunPlan`](host.md#runplan)、[`unique_json_fields`](host.md#unique_json_fields)、[`parse_arguments`](host.md#parse_arguments)、[`decode_arguments`](host.md#decode_arguments)、[`normalize_arguments`](host.md#normalize_arguments) |
 
 ## 方法索引
@@ -46,6 +47,7 @@
 | `Results` | [`current`](context.md#resultscurrent)、[`save`](context.md#resultssave)、[`project`](context.md#resultsproject)、[`query`](context.md#resultsquery)、[`clear`](context.md#resultsclear) |
 | `Pending` | [`respond`](recovery.md#pendingrespond) |
 | `Checkpoint` | [`resolved`](recovery.md#checkpointresolved)、[`dumps`](recovery.md#checkpointdumps)、[`load`](recovery.md#checkpointload) |
+| `Simulation` | [`observe`](simulation.md#simulationobserve)、[`run`](simulation.md#simulationrun)、[`pause`](simulation.md#simulationpause)、[`stop`](simulation.md#simulationstop)、[`snapshot`](simulation.md#simulationsnapshot)、[`replay`](simulation.md#simulationreplay) |
 | `TeamSession` | [`run`](team.md#teamsessionrun) |
 | `Team` | [`run`](team.md#teamrun)、[`session`](team.md#teamsession)、[`join`](team.md#teamjoin)、[`leave`](team.md#teamleave)、[`tell`](team.md#teamtell)、[`collect`](team.md#teamcollect)、[`snapshot`](team.md#teamsnapshot) |
 | `WorkerPool` | [`slot`](team.md#workerpoolslot) |

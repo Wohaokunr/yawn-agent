@@ -1,6 +1,6 @@
 # YawnAgent 中文项目文档
 
-**预发布版** [`0.7.0rc7`](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
+**本地候选** `0.7.0rc8`　　**公开预发布版** [`0.7.0rc7`](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7)　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
 
 YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记忆、审批恢复和多成员协作能力。应用通过模型协议连接推理实现，并负责业务身份、持久化和最终交付。
 
@@ -10,6 +10,7 @@ YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记�
 
 | 文档 | 范围 |
 | --- | --- |
+| [小镇实验](guide/town.md) | 无负责人模拟、观察与结算、录制重放及对照实验 |
 | [使用指南](guide/README.md) | 安装、基础用法、可运行示例、模型接入和故障排查 |
 | [系统架构](architecture/overview.md) | 组件关系、模块职责、设计目标、对象所有权与系统边界 |
 | [运行生命周期](architecture/lifecycle.md) | 执行时序、方法调用、状态转换、预算判定、失败与提交语义 |

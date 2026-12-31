@@ -29,6 +29,7 @@ from .model import (
 from .results import Results
 from .schema import ArgumentError, normalize_arguments
 from .session import AgentSession
+from .simulation import Simulation
 from .team import Team, TeamSession, WorkerPool, ready_tasks, run_team
 from .tools import (
     CallCheck,
@@ -75,6 +76,7 @@ __all__ = [
     "Results",
     "RunPlan",
     "SharedBudget",
+    "Simulation",
     "Structured",
     "Team",
     "TeamSession",
