@@ -1,152 +1,30 @@
-"""Reusable definition, conversation ownership and explicit task recovery."""
+"""Exclusive turns, committed conversation history and tentative decisions."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from inspect import iscoroutine
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
-from .checkpoint import _encode, _messages
-from .context import _History, retain_history
-from .engine import minimum
 from .budget import Budget
+from .checkpoint import _encode
+from .context import _History, retain_history
+from .engine import AgentResult
 from .model import Message, committed_rows
-from .tools import Structured
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Callable, Sequence
 
     from .agent import AgentRun
-    from .budget import SharedBudget
-    from .checkpoint import Checkpoint, Wait, WriteReceipt
-    from .context import ContextWindow
-    from .engine import AgentResult, AgentRound
-    from .events import Event
-    from .model import Model, ModelRequest, ToolCall, ToolSpec
-    from .team import _Seat
-    from .tools import Invocation, Tool, ToolOutput
+    from .checkpoint import Checkpoint, WriteReceipt
+    from .definition import _Binding
+    from .events import Receipt
+    from .tools import Structured
 
 
 T = TypeVar("T")
 U = TypeVar("U")
-
-
-@dataclass(frozen=True, slots=True)
-class Agent(Generic[T]):
-    model: Model
-    tools: Sequence[Tool] = ()
-    budget: Budget = field(default_factory=Budget)
-
-    instructions: str = ""
-    window: ContextWindow | None = None
-    estimate_input: Callable[[ModelRequest], int] | None = None
-    context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
-    project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None
-
-    output: Structured[T] | type[T] | None = None
-    _prefix: tuple[Message, ...] = field(init=False, repr=False, compare=False)
-    _specs: tuple[ToolSpec, ...] = field(init=False, repr=False, compare=False)
-    _default_tools: dict[str, Tool] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "tools", tuple(self.tools))
-        object.__setattr__(
-            self, "_default_tools", {t.spec.name: t for t in self.tools if not t.group}
-        )
-        object.__setattr__(
-            self,
-            "_prefix",
-            (Message("system", self.instructions),) if self.instructions else (),
-        )
-        object.__setattr__(
-            self, "_specs", tuple(t.spec for t in self._default_tools.values())
-        )
-        if isinstance(self.output, type):
-            object.__setattr__(self, "output", Structured(self.output))
-        if len({item.spec.name for item in self.tools}) != len(self.tools):
-            raise ValueError("Duplicate tool definition")
-
-    def session(
-        self,
-        *,
-        scope: str = "",
-        allowed_tools: frozenset[str] | None = None,
-        active_groups: frozenset[str] = frozenset(),
-        current: Callable[[], Awaitable[bool]] | None = None,
-        permit: Callable[[ToolCall], Awaitable[bool]] | None = None,
-        review: Callable[[Invocation], Wait | None] | None = None,
-        shared: SharedBudget | None = None,
-        persist: Callable[[Checkpoint], None] | None = None,
-        on_event: Callable[[Event], None] | None = None,
-        history_chars: int | None = None,
-        checkpoint: Checkpoint | None = None,
-        snapshot: dict[str, Any] | None = None,
-    ) -> AgentSession[T]:
-        """Bind the reusable definition and host checks once for a conversation."""
-        from .agent import AgentRun
-
-        agent = self
-        if snapshot is not None:
-            if (
-                type(snapshot.get("format")) is not int
-                or snapshot["format"] != 1
-                or not scope
-                or snapshot["scope"] != scope
-                or snapshot["shared"] != (shared.id if shared else "")
-                or snapshot["pending"] != (checkpoint.id if checkpoint else "")
-                or snapshot["guards"]
-                != [
-                    current is not None,
-                    permit is not None,
-                    review is not None,
-                    persist is not None,
-                ]
-            ):
-                raise ValueError("Session owner, guards or pending task changed")
-            grants = snapshot["tools"]
-            allowed_tools = (
-                frozenset(grants)
-                if allowed_tools is None
-                else allowed_tools.intersection(grants)
-            )
-            if any(
-                t.spec.name in allowed_tools and grants[t.spec.name] != t._binding
-                for t in self.tools
-            ):
-                raise ValueError("Session tool binding changed")
-            if snapshot["unrestricted"] and allowed_tools == {
-                t.spec.name for t in self.tools
-            }:
-                allowed_tools = None
-            active_groups = active_groups.intersection(snapshot["groups"])
-            history_chars = minimum(history_chars, snapshot["history_chars"])
-            agent = replace(
-                self, budget=self.budget.tightened(Budget._load(snapshot["budget"]))
-            )
-        session: AgentSession[T] = AgentSession(
-            history_chars=history_chars, checkpoint=checkpoint
-        )
-        session._scope = scope
-        session._factory = partial(
-            AgentRun,
-            agent,
-            scope=scope,
-            allowed_tools=frozenset(allowed_tools)
-            if allowed_tools is not None
-            else None,
-            active_groups=frozenset(active_groups),
-            current=current,
-            permit=permit,
-            review=review,
-            shared=shared,
-            persist=persist,
-            on_event=on_event,
-        )
-        if agent.window and history_chars is None:
-            session.messages = _History()
-        if snapshot is not None:
-            session._commit(list(_messages(snapshot["messages"])))
-        return session
 
 
 @dataclass(slots=True)
@@ -154,15 +32,14 @@ class AgentSession(Generic[T]):
     messages: list[Message] = field(default_factory=list, repr=False)
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
-    _draft: list[Message] | None = field(init=False, default=None, repr=False)
-    _seat: _Seat | None = field(init=False, default=None, repr=False)
+    _decision: Decision | None = field(init=False, default=None, repr=False)
     _running: AgentRun | None = field(init=False, default=None, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
     _scope: str | None = field(init=False, default=None, repr=False)
     _revoked: bool = field(init=False, default=False, repr=False)
 
     history_chars: int | None = field(default=None, kw_only=True)
-    _factory: partial[AgentRun] | None = field(default=None, init=False, repr=False)
+    _binding: _Binding[T] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.history_chars is not None and (
@@ -183,15 +60,15 @@ class AgentSession(Generic[T]):
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
-        if self._seat and self._seat.pending:
+        if self._decision and self._decision.pending:
             raise RuntimeError("Decision still pending")
-        if self._running or self._draft is not None or self._revoked:
+        if self._running or self._revoked:
             raise RuntimeError("Cannot snapshot an active or revoked session")
-        factory = self._factory
-        if not factory or not self._scope:
+        binding = self._binding
+        if not binding or not self._scope:
             raise ValueError("A recoverable conversation needs an owner scope")
-        agent, options = factory.args[0], factory.keywords
-        allowed, shared = options["allowed_tools"], options["shared"]
+        agent = binding.agent
+        allowed, shared = binding.allowed_tools, binding.shared
         return {
             "format": 1,
             "scope": self._scope,
@@ -200,10 +77,10 @@ class AgentSession(Generic[T]):
             "budget": asdict(agent.budget),
             "history_chars": self.history_chars,
             "guards": [
-                options[name] is not None
+                getattr(binding, name) is not None
                 for name in ("current", "permit", "review", "persist")
             ],
-            "groups": sorted(options["active_groups"]),
+            "groups": sorted(binding.active_groups),
             "unrestricted": allowed is None,
             "tools": {
                 t.spec.name: t._binding
@@ -251,21 +128,9 @@ class AgentSession(Generic[T]):
         allowed_tools: frozenset[str] | None = None,
     ) -> AgentRun[Any]:
         """Create one addressable run. Additional limits only narrow its grant."""
-        if self._factory is None:
+        if self._binding is None:
             raise ValueError("Use agent.session() to bind an agent")
-        run = self._factory(self)
-        run._context_rows = tuple(context)
-        if output is not None:
-            run._contract = Structured(output) if isinstance(output, type) else output
-        if budget is not None:
-            run._budget = budget.tightened(run._budget)
-        if allowed_tools is not None:
-            names = frozenset(allowed_tools)
-            run.allowed_tools = (
-                names if run.allowed_tools is None else run.allowed_tools & names
-            )
-            run.activate(*run.active_groups)
-        return run
+        return self._binding.turn(self, output, context, budget, allowed_tools)
 
     @overload
     async def run(
@@ -302,49 +167,23 @@ class AgentSession(Generic[T]):
     ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
-    def _check_binding(self, run: AgentRun) -> None:
-        # A manually constructed run may add guards, never drop the session grant.
-        bound = self._factory
-        if bound is not None:
-            options = bound.keywords
-            if run.agent is not bound.args[0] or run.shared is not options["shared"]:
-                raise ValueError("Use the bound session's turn()")
-            for name in ("current", "permit", "review", "persist"):
-                if options[name] is not None and options[name] is not getattr(
-                    run, name
-                ):
-                    raise ValueError(f"Cannot replace session {name}")
-            ceiling = options["allowed_tools"]
-            if ceiling is not None and (
-                run.allowed_tools is None or not run.allowed_tools <= ceiling
-            ):
-                raise ValueError("Cannot expand session tools")
-
     def _claim(
-        self, run: AgentRun, state: Checkpoint | None, seat: _Seat | None
+        self,
+        run: AgentRun,
+        epoch: int,
+        state: Checkpoint | None,
+        decision: Decision | None,
     ) -> None:
         """Atomically bind a single turn after all caller configuration is final."""
-        if (
-            run._started
-            or self._running
-            or self._draft is not None
-            or self._seat is not seat
-        ):
+        if self._running or self._decision is not decision:
             raise RuntimeError("Run consumed or session busy")
-        self._check_binding(run)
-        if (
-            isinstance(run.agent, Agent)
-            and run.allowed_tools is not None
-            and not run._tools.keys() <= run.allowed_tools
-        ):
-            raise ValueError("Tool selection exceeds the current grant")
         if self.uncertain:
             raise RuntimeError(
                 "Verify the previous write and reconcile its operation ID"
             )
         if self.checkpoint is not state:
             raise RuntimeError("Resume or clear the pending session first")
-        if run._epoch != self._epoch or self._revoked:
+        if epoch != self._epoch or self._revoked:
             raise ValueError("Session cleared or revoked")
         if self._scope is not None and run.scope != self._scope:
             raise ValueError("Session scope changed")
@@ -354,6 +193,11 @@ class AgentSession(Generic[T]):
         if not run.dry_run:
             self._scope = run.scope
         self._running = run
+
+    def _release(self, run: AgentRun) -> None:
+        if self._running is not run:
+            raise RuntimeError("Session ownership changed")
+        self._running = None
 
     def _commit(self, pending: list[Message], *, reset: bool = False) -> None:
         """Append settled rows, or replace the transcript after checkpoint replay."""
@@ -377,7 +221,7 @@ class AgentSession(Generic[T]):
         self,
     ) -> Literal["busy", "none", "resume", "redeliver", "reconcile", "discard"]:
         """The current session action. A checkpoint never grants permission by itself."""
-        if self._running or self._seat or self._draft is not None:
+        if self._running or self._decision:
             return "busy"
         if not self.checkpoint:
             return "none"
@@ -408,6 +252,7 @@ class AgentSession(Generic[T]):
         state = self.checkpoint
         if (
             self._running
+            or self._decision
             or not state
             or not self.uncertain
             or state.writes[-1].id != operation_id
@@ -418,19 +263,18 @@ class AgentSession(Generic[T]):
 
     def discard(self) -> None:
         """Explicitly abandon a known task, keeping committed conversation turns."""
-        if self._running or self._draft is not None or self.uncertain:
+        if self._running or self._decision or self.uncertain:
             raise RuntimeError("Task is active or requires reconciliation")
         if self.checkpoint:
             self.checkpoint._consume()
             self.checkpoint = None
 
     def _invalidate(self) -> None:
-        self._seat = None
-        self._draft = None
+        self._decision = None
         self._epoch += 1
         state, self.checkpoint = self.checkpoint, None
         if state and not state._spent:
-            tools = self._factory.args[0].tools if self._factory else ()
+            tools = self._binding.agent.tools if self._binding else ()
             detached = state._detach(frozenset(t.spec.name for t in tools if t.writes))
             if detached.writes:
                 self.checkpoint = detached
@@ -440,11 +284,179 @@ class AgentSession(Generic[T]):
     def clear(self) -> None:
         if self.uncertain:
             raise RuntimeError("Reconcile the previous write before clearing")
-        if self._draft is None and self._running is None:
+        if self._decision is None and self._running is None:
             self.discard()
         self._invalidate()
-        if self._factory is None:
+        if self._binding is None:
             self._scope = None
         self._revoked = False
         if self._running:
             self._running._interrupt()
+
+
+@dataclass(slots=True)
+class Decision(Generic[T]):
+    """An identity captured before admission. Reserving it excludes every other turn."""
+
+    session: AgentSession
+    worker: asyncio.Task | None = None
+    pending: bool = True
+    draft: list[Message] | None = None
+    run: AgentRun[T] | None = None
+    _epoch: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._epoch = self.session._epoch
+
+    @property
+    def valid(self) -> bool:
+        return self.session._epoch == self._epoch and not self.session._revoked
+
+    def __enter__(self) -> Decision[T]:
+        if self.session.recovery != "none":
+            raise RuntimeError("Member busy or waiting")
+        self.session._decision = self
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.session._decision is self:
+            self.session._decision = None
+        self.run = self.draft = None
+
+    @staticmethod
+    def revoke(session: AgentSession) -> None:
+        if run := session._running:
+            run.steer(kind="revoke", scope=run.scope)
+            return
+        decision = session._decision
+        session._invalidate()
+        if (
+            decision
+            and decision.worker
+            and decision.worker is not asyncio.current_task()
+        ):
+            decision.worker.cancel()
+
+    def check_notice(self, text: str) -> None:
+        if self.session.checkpoint or (
+            self.session._decision and self.session._decision.draft is not None
+        ):
+            raise RuntimeError("Recipient waiting")
+        if run := self.session._running:
+            run._check_steer(text, "note", run.scope)
+        elif self.session.history_chars and len(text) > self.session.history_chars:
+            raise ValueError("Notice exceeds recipient history limit")
+
+    def tell(self, message: Message) -> Receipt | None:
+        if run := self.session._running:
+            return run.steer(message.text, scope=run.scope)
+        self.session._commit([message])
+        return None
+
+    async def submit(
+        self,
+        message: str,
+        output: Structured[T] | type[T] | None,
+        context: Sequence[Message],
+        deadline: float | None,
+    ) -> None:
+        self.run = self.session.turn(output=output, context=context)
+        await self.run._start(message, False, decision=self, team_deadline=deadline)
+
+    def finish(
+        self,
+        key: U,
+        reason: str,
+        notify: Callable[[U, AgentResult[T]], bool | None] | None,
+    ) -> AgentResult[T]:
+        # Even a timeout during the last guard retains the actual cost.
+        try:
+            result = self.run.result if self.run else None
+            if result is None:
+                result = AgentResult(reason=reason, phase="queue")
+            elif reason:
+                result = withhold(result, reason)
+            return self.accept(key, result, notify) if notify is not None else result
+        finally:
+            self.run = None
+
+    def accept(
+        self,
+        key: U,
+        result: AgentResult[T],
+        notify: Callable[[U, AgentResult[T]], bool | None] | None = None,
+    ) -> AgentResult[T]:
+        """Temporarily expose the candidate to the host's synchronous transaction."""
+        session = self.session
+        self.pending = False
+        draft, self.draft = self.draft, None
+        if not result.completed:
+            if notify is not None:
+                self._notify(notify, key, result)
+            return result
+        assert draft is not None
+        previous = len(session.messages)
+        # Only a bounded transcript can evict previous rows during an append.
+        backup = (
+            list(session.messages)
+            if notify is not None and session.history_chars
+            else None
+        )
+        state, session.checkpoint = session.checkpoint, None
+        accepted = False
+        try:
+            session._commit(draft)
+            ack = self._notify(notify, key, result) if notify is not None else None
+            accepted = ack is not False
+            if ack is True and self.valid and self.run:
+                self.run._delivered()
+            return (
+                replace(result, committed=True)
+                if accepted
+                else withhold(result, "rejected")
+            )
+        finally:
+            if not self.valid:
+                if state:
+                    session.checkpoint = state._detach()
+            elif not accepted:
+                if backup is not None:
+                    session.messages[:] = backup
+                elif isinstance(session.messages, _History):
+                    session.messages.truncate(previous)
+                else:
+                    del session.messages[previous:]
+                session.checkpoint = state
+            elif state:
+                state._consume()
+
+    @staticmethod
+    def _notify(
+        notify: Callable[[U, AgentResult[T]], bool | None],
+        key: U,
+        result: AgentResult[T],
+    ) -> bool | None:
+        ack = notify(key, result)
+        if iscoroutine(ack):
+            ack.close()
+        if ack is not None and type(ack) is not bool:
+            raise TypeError("on_result must commit synchronously")
+        return ack
+
+
+def withhold(result: AgentResult[T], reason: str) -> AgentResult[T]:
+    """Keep execution facts even if the decision is no longer publishable."""
+    return replace(
+        result,
+        reason=reason,
+        phase="authorization"
+        if result.reason == "stop" and reason != "rejected"
+        else result.phase,
+        text="",
+        issue=None,
+        value=None,
+        writes=(),
+        waiting=(),
+        planned=(),
+        checks=(),
+    )

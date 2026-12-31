@@ -43,6 +43,8 @@ class ToolContext:
     task_id: str
     run_id: str
     operation_id: str
+    step: int = field(default=0, kw_only=True)
+    deadline: float | None = field(default=None, kw_only=True)
     _report: Callable[[int, int, str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )

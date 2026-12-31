@@ -4,6 +4,7 @@ from .agent import AgentRun
 from .batch import RunPlan
 from .budget import Budget, SharedBudget
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
+from .concurrency import cancel_and_join
 from .context import (
     ContextOverflow,
     ContextWindow,
@@ -12,6 +13,7 @@ from .context import (
     clip_message,
     compact_tools,
 )
+from .definition import Agent
 from .engine import AgentResult, AgentRound
 from .events import Event, Receipt
 from .model import (
@@ -26,8 +28,8 @@ from .model import (
 )
 from .results import Results
 from .schema import ArgumentError, normalize_arguments
-from .session import Agent, AgentSession
-from .team import Team, WorkerPool, cancel_and_join, ready_tasks, run_team
+from .session import AgentSession
+from .team import Team, WorkerPool, ready_tasks, run_team
 from .tools import (
     CallCheck,
     Invocation,
