@@ -376,7 +376,12 @@ class Team(Generic[K]):
             async def drain() -> None:
                 worker = asyncio.current_task()
                 assert worker is not None
-                for name in queue:
+                while True:
+                    # Re-read the queue after each await. Abort closes admission.
+                    try:
+                        name = next(queue)
+                    except StopIteration:
+                        return
                     members[name].worker = worker
                     try:
                         await each(name)

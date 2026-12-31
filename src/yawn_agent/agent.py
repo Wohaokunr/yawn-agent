@@ -520,6 +520,21 @@ class AgentRun(Generic[T]):
             not isinstance(self.agent, RunPlan) and self.agent.project is not None,
         )
 
+    def _consent(self, waiting: tuple[Pending, ...]) -> tuple[Pending, ...]:
+        """A correction supersedes local approvals, never external results."""
+        if (
+            waiting
+            and any(
+                i.kind == "correct" and i.receipt.status == "pending"
+                for i in self._inputs
+            )
+            and any(p.answer is True for p in waiting)
+        ):
+            return tuple(
+                Pending(p.call, p.wait) if p.answer is True else p for p in waiting
+            )
+        return waiting
+
     def _snapshot(self, *, handoff: bool = False) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
@@ -562,7 +577,7 @@ class AgentRun(Generic[T]):
             protected_from=boundary,
             operations=operations,
             indices=indices,
-            waiting=waiting,
+            waiting=self._consent(waiting),
             groups=self.active_groups,
             allowed=self.allowed_tools,
             binding=tool_bindings(
@@ -630,10 +645,6 @@ class AgentRun(Generic[T]):
                     self._resume and p in self._resume.waiting
                 ):
                     self.shared.claim(1)
-        if batch and any(
-            i.kind == "correct" and i.receipt.status == "pending" for i in self._inputs
-        ):
-            batch.supersede_confirmations()
         state = self._snapshot(handoff=bool(waiting))
         self.session.checkpoint = state
         if self.persist is not None:
@@ -1521,22 +1532,24 @@ class AgentRun(Generic[T]):
     async def run(self, message: Message | str | None = None) -> AgentResult[T]:
         return await self._start(message, False)
 
-    def _finish_checkpoint(self, reason: str, decision: Decision | None) -> None:
-        """Seal the current facts before releasing the session and discarding scratch state."""
+    def _finish_checkpoint(self, reason: str, decision: Decision | None) -> bool:
+        """Seal the cursor and report if a late correction needs a new durable copy."""
         pending = self.session.checkpoint
         if pending:
-            failed = reason in {"failed", "timeout", "cancelled"}
+            waiting = self._consent(pending.waiting)
+            corrected = waiting is not pending.waiting
+            renew = corrected or reason in {"failed", "timeout", "cancelled"}
             timed = self._budget.seconds is not None and reason in {"paused", "waiting"}
-            if not pending.reconciliation_only and (failed or timed):
-                # Count the final guard and persistence. Only a failed handoff
-                # publishes a replacement ID to the durable store.
+            if not pending.reconciliation_only and (renew or timed):
+                # A save callback or its final guard may itself receive a correction.
                 pending._consume()
                 self.session.checkpoint = replace(
                     pending,
-                    id=uuid4().hex if failed else pending.id,
+                    waiting=waiting,
+                    id=uuid4().hex if renew else pending.id,
                     elapsed=perf_counter() - self._started,
                 )
-            return
+            return corrected
         if self._resume or self._writes:
             if not self._live():
                 # External results already received belong to the host even
@@ -1550,6 +1563,7 @@ class AgentRun(Generic[T]):
                 decision is not None or reason != "stopped" or self._batch
             ):
                 self.session.checkpoint = self._snapshot()
+        return False
 
     async def _start(
         self,
@@ -1682,7 +1696,7 @@ class AgentRun(Generic[T]):
     async def _finish(self, decision: Decision | None) -> None:
         reason = self.result.reason if self.result else "interrupted"
         try:
-            self._finish_checkpoint(reason, decision)
+            corrected = self._finish_checkpoint(reason, decision)
         finally:
             self._owner = None
             self.session._release(self)
@@ -1705,7 +1719,7 @@ class AgentRun(Generic[T]):
             if (
                 self.persist is not None
                 and self.session.checkpoint
-                and reason in {"failed", "timeout", "cancelled"}
+                and (corrected or reason in {"failed", "timeout", "cancelled"})
                 and self._phase != "persist"
                 and not self.session.checkpoint.reconciliation_only
                 and not self.session.uncertain
@@ -1713,6 +1727,9 @@ class AgentRun(Generic[T]):
                 self._stage("persist")
                 self._save(self.session.checkpoint)
         except Exception as error:
+            if corrected and reason in {"paused", "waiting"}:
+                reason = "failed"
+                self.result = self._result(reason)
             await self._emit("persist_failed", retain=True)
             if isinstance(error.__context__, asyncio.CancelledError):
                 raise error.__context__ from error

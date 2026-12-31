@@ -109,12 +109,6 @@ class Batch:
                     break
                 self.answers[later.call.id] = Pending(later.call, needed)
 
-    def supersede_confirmations(self) -> None:
-        """Corrections require fresh local consent. Keep external facts intact."""
-        for key, pending in self.answers.items():
-            if pending.wait.kind == "confirm" and pending.answer is True:
-                self.answers[key] = Pending(pending.call, pending.wait)
-
     def remaining(
         self, calls: int, *, claimed: tuple[Pending, ...] | None, project: bool
     ) -> tuple[tuple[ToolCall, ...], tuple[Pending, ...]]:

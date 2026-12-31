@@ -16,6 +16,7 @@ from yawn_agent import (
     ToolLimits,
     ToolOutput,
     Wait,
+    WorkerPool,
     tool,
 )
 
@@ -100,14 +101,20 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
             async with session.turn().stream("go"):
                 await asyncio.wait_for(entered.wait(), 2)
         else:
-            team = Team({"a": session})
+            queued = AsyncMock()
+            queued.complete.return_value = Reply("unexpected")
+            team = Team(
+                {"a": session, "b": Agent(queued).session()},
+                pool=WorkerPool(lambda: (1, 1)),
+            )
             task = asyncio.create_task(
-                team.collect({"a": "go"}, on_result=lambda *_: True)
+                team.collect({"a": "go", "b": "later"}, on_result=lambda *_: True)
             )
             await asyncio.wait_for(entered.wait(), 2)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
+            queued.complete.assert_not_awaited()
         self.assertFalse(effects or session.messages)
         model.complete.assert_awaited_once()
 
@@ -256,3 +263,49 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
         result = await session.resume({fresh.id: False})
         self.assertEqual((result.reason, effects), ("stop", []))
         self.assertEqual([w.id for w in result.writes], [external.id])
+
+    async def test_correction_during_save_retires_published_consent(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                await self.correct_during_save(fail)
+
+    async def correct_during_save(self, fail):
+        effects, stored, corrections, ends = [], [], [], []
+
+        @tool(confirm=lambda _: Wait("confirm", "save?", "1"))
+        def save():
+            effects.append("saved")
+
+        def observe(event):
+            if event.kind == "end":
+                ends.append(event.status)
+            if event.kind == "resumed" and not corrections:
+                run.steer(kind="pause")
+
+        def persist(state):
+            stored.append(state)
+            if fail and len(stored) == 3:
+                raise OSError("replacement not confirmed")
+            if any(p.answer is True for p in state.waiting):
+                corrections.append(run.steer("change", kind="correct"))
+
+        model = AsyncMock()
+        model.complete.side_effect = [propose("save"), Reply("done")]
+        session = Agent(model, [save]).session(on_event=observe, persist=persist)
+        (first,) = (await session.run("go")).waiting
+        run = session.turn()
+        if fail:
+            with self.assertRaises(OSError):
+                await run.resume({first.id: True})
+            self.assertEqual((run.result.reason, ends[-1]), ("failed", "failed"))
+        else:
+            self.assertEqual((await run.resume({first.id: True})).reason, "paused")
+        last = stored[-1]
+        self.assertIsNone(last.waiting[0].answer)
+        self.assertNotEqual(last.id, stored[-2].id)
+        with self.assertRaises(ValueError):
+            stored[-2].dumps(lambda _: True)
+        reload_checkpoint(session)
+        result = await session.resume()
+        self.assertEqual((effects, result.reason), ([], "waiting"))
+        self.assertNotEqual(result.waiting[0].id, first.id)
