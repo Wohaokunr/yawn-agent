@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from yawn_agent import ModelError, Reply, ToolCall
 from yawn_inference import (
@@ -135,12 +135,18 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
     )
 
 
-def _counts(
-    usage: dict[str, int], *, attempts: int | None = None
-) -> dict[str, int | None]:
+class _Counts(TypedDict):
+    tokens: int | None
+    reported_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+def _counts(usage: dict[str, int], *, attempts: int | None = None) -> _Counts:
     missing = 0 if attempts == 0 and not usage else None
     return {
         "tokens": usage.get("total_tokens", missing),
+        "reported_tokens": usage.get("reported_tokens", 0),
         "input_tokens": usage.get("prompt_tokens", missing),
         "output_tokens": usage.get("completion_tokens", missing),
     }

@@ -12,6 +12,8 @@ Version 0.7.0rc3 requires `yawn-agent>=0.7.0rc5,<0.8` and `yawn-inference>=0.1.1
 
 A local rejection before the first attempt consumes one agent round and zero model tokens. Once an attempt starts, missing counters remain unknown. Both Client and borrowed Endpoint timeouts are reported as `ModelError("timeout")` with attempt and available token counts. This includes timeouts raised while collecting a borrowed stream. Use a fresh Endpoint per request. The adapter relies on the transport invoking `Request.on_attempt` before sending.
 
+When only some attempts reported a total, `Reply.tokens` or `ModelError.tokens` remains `None`. The adapter forwards their known subtotal in `reported_tokens`. A missing total still prevents further inference under a token cap. The agent adds the exact count when available, otherwise the lower bound, to the task's cumulative `AgentResult.reported_tokens`.
+
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
 ## Streaming

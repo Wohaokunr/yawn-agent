@@ -82,6 +82,41 @@ class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failed.exception.tokens, 4 if streaming else None)
         Stream.close.assert_awaited_once()
 
+    async def test_retry_keeps_reported_charge_without_inventing_a_total(self):
+        class Transport:
+            complete = AsyncMock(
+                side_effect=[
+                    InferenceError("timeout", usage={"total_tokens": 3}),
+                    Completion("ok"),
+                    InferenceError("timeout", usage={"total_tokens": 4}),
+                    InferenceError("server"),
+                ]
+            )
+
+        route = Route("m", "https://example.invalid", "k")
+        async with Client(
+            {"default": route}, transport=Transport(), retries=1
+        ) as client:
+            session = Agent(InferenceModel(client), budget=Budget(tokens=9)).session()
+            with patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock):
+                partial = await session.run("first")
+                self.assertEqual(partial.reason, "usage_missing")
+                self.assertEqual(
+                    (partial.attempts, partial.tokens, partial.reported_tokens),
+                    (2, None, 3),
+                )
+                run = session.turn()
+                with self.assertRaisesRegex(ModelError, "server") as error:
+                    await run.run("second")
+            self.assertEqual(error.exception.reported_tokens, 4)
+            assert run.result is not None
+            self.assertEqual(
+                (run.result.attempts, run.result.tokens, run.result.reported_tokens),
+                (2, None, 4),
+            )
+            self.assertEqual(client.usage, {"total_tokens": 7})
+            self.assertFalse(session.messages)
+
     async def test_billed_retry_failure_then_inference_only_resume(self):
         writes = []
         calls: list[Request] = []

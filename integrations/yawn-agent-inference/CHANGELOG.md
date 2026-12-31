@@ -2,7 +2,7 @@
 
 ## 0.7.0rc3 — local candidate
 
-Preserve shared token balances on local validation and route rejection. Report borrowed endpoint timeouts with attempt counts and known usage. Requires yawn-agent>=0.7.0rc5,<0.8 and yawn-inference>=0.1.14,<0.2.
+Preserve shared token balances on local validation and route rejection. Report borrowed endpoint timeouts with attempt counts and known usage. Carry reported retry subtotals on replies and errors even when the total is unknown. Requires yawn-agent>=0.7.0rc5,<0.8 and yawn-inference>=0.1.14,<0.2.
 
 ## 0.7.0rc2 — local candidate
 
