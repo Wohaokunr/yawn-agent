@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .engine import AgentResult, AgentRound
     from .events import Event
     from .model import Model, ModelRequest, ToolCall, ToolSpec
+    from .team import _Seat
     from .tools import Invocation, Tool, ToolOutput
 
 
@@ -153,6 +154,7 @@ class AgentSession(Generic[T]):
     retain_continuations: bool = field(default=False, kw_only=True)
     checkpoint: Checkpoint | None = field(default=None, kw_only=True, repr=False)
     _draft: list[Message] | None = field(init=False, default=None, repr=False)
+    _seat: _Seat | None = field(init=False, default=None, repr=False)
     _running: AgentRun | None = field(init=False, default=None, repr=False)
     _epoch: int = field(init=False, default=0, repr=False)
     _scope: str | None = field(init=False, default=None, repr=False)
@@ -180,6 +182,8 @@ class AgentSession(Generic[T]):
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
+        if self._seat and self._seat.pending:
+            raise RuntimeError("Decision still pending")
         if self._running or self._draft is not None or self._revoked:
             raise RuntimeError("Cannot snapshot an active or revoked session")
         factory = self._factory
@@ -315,9 +319,16 @@ class AgentSession(Generic[T]):
             ):
                 raise ValueError("Cannot expand session tools")
 
-    def _claim(self, run: AgentRun, state: Checkpoint | None) -> None:
+    def _claim(
+        self, run: AgentRun, state: Checkpoint | None, seat: _Seat | None
+    ) -> None:
         """Atomically bind a single turn after all caller configuration is final."""
-        if run._started or self._running or self._draft is not None:
+        if (
+            run._started
+            or self._running
+            or self._draft is not None
+            or self._seat is not seat
+        ):
             raise RuntimeError("Run consumed or session busy")
         self._check_binding(run)
         if self.uncertain:
@@ -390,6 +401,7 @@ class AgentSession(Generic[T]):
             self.checkpoint = None
 
     def _invalidate(self) -> None:
+        self._seat = None
         self._draft = None
         self._epoch += 1
         state, self.checkpoint = self.checkpoint, None

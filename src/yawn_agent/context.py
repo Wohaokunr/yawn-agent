@@ -337,6 +337,7 @@ class _History(list[Message]):
     ) -> None:
         # Rebuild once after a host edit or a checkpoint restore. Appending
         # ordinary messages validates only the new, fully paired exchange.
+        notice = len(pending) == 1 and pending[0].role == "user"
         ends = self._ends
         if reset or ends is None:
             if not reset:
@@ -382,6 +383,10 @@ class _History(list[Message]):
         self._ends = ends
         if limit and cost - ends[0] > limit:
             first = self._boundary(bisect_left(ends, cost - limit))
+            # A separately committed notice is complete by itself. Do not
+            # evict it together with an older chain of consecutive user rows.
+            if notice and first == len(self) and _chars(self[-1]) <= limit:
+                first -= 1
             if self._pins:
                 pinned = self._before(first)
                 list.__setitem__(self, slice(first), pinned)

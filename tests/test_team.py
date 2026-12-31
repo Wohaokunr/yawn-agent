@@ -561,7 +561,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             )
             team.leave("A")
             self.assertEqual((await asyncio.wait_for(task, 1))["A"].reason, "revoked")
-            self.assertFalse(pool._waiting or team._busy)
+            self.assertFalse(pool._waiting)
 
     async def test_rejected_result_with_confirmed_write_retains_recovery(self):
         effects = []
@@ -708,6 +708,46 @@ class Members(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertFalse(sessions["C"].messages)
         self.assertIsNone(sessions["C"]._running)
+
+    async def test_queued_seat_cannot_be_overtaken_via_session_or_another_team(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def complete(request):
+            seen.append(request.messages[-1].text)
+            entered.set()
+            await release.wait()
+            return Reply("ok")
+
+        model = AsyncMock()
+        model.complete.side_effect = complete
+        sessions = {k: Agent(model).session(scope=k) for k in "AB"}
+        team = Team(sessions, pool=WorkerPool(lambda: (1, 1)))
+        other = Team(sessions)
+        task = asyncio.create_task(team.collect({"A": "slow", "B": "first"}))
+        await entered.wait()
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(team["B"].run("second"), 0.2)
+        with self.assertRaises(RuntimeError):
+            await other.collect({"B": "second"})
+        with self.assertRaises(RuntimeError):
+            team["B"].snapshot()
+        release.set()
+        await task
+        await other.collect({"B": "second"})
+        self.assertEqual(seen, ["slow", "first", "second"])
+
+    async def test_bounded_broadcast_keeps_latest_and_refuses_oversized_before_publish(
+        self,
+    ):
+        agent = Agent(ReadModel())
+        team = Team({"A": agent.session(), "B": agent.session(history_chars=8)})
+        await team.tell("one note")
+        await team.tell("new note")
+        with self.assertRaises(ValueError):
+            await team.tell("much too long")
+        self.assertEqual([m.text for m in team["B"].messages], ["new note"])
+        self.assertEqual(len(team["A"].messages), 2)
 
     async def test_access_ends_before_delivery_and_notice_history_is_bounded(self):
         allowed = True

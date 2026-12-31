@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from .engine import Budget
     from .model import ToolCall, ToolSpec
+    from .team import _Seat
     from .tools import Structured, Tool
 
 T = TypeVar("T")
@@ -1588,7 +1589,7 @@ class AgentRun(Generic[T]):
         message: Message | str | None,
         inference_only: bool,
         *,
-        staged: bool = False,
+        seat: _Seat | None = None,
         team_deadline: float | None = None,
         state: Checkpoint | None = None,
         approved: tuple[Pending, ...] = (),
@@ -1597,7 +1598,7 @@ class AgentRun(Generic[T]):
             message is not None or self.session.messages
         ):
             raise ValueError("A prepared plan owns its input transcript")
-        self.session._claim(self, state)
+        self.session._claim(self, state, seat)
         self._started = monotonic()
         self._deadline = team_deadline
         if self._parent:
@@ -1654,7 +1655,7 @@ class AgentRun(Generic[T]):
             if isinstance(result, tuple):
                 final, value = result
                 self._stage("commit")
-                if staged:
+                if seat is not None:
                     # Only Team may publish this seat's delta.
                     if self._writes:
                         self.session.checkpoint = self._snapshot()
@@ -1667,7 +1668,7 @@ class AgentRun(Generic[T]):
                     )
                     self.session._commit(rows, reset=state is not None)
                 result = self._result(
-                    "stop", final.text, value=value, committed=not staged
+                    "stop", final.text, value=value, committed=seat is None
                 )
             self.result = result
             return result

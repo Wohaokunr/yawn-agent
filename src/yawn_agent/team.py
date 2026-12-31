@@ -310,7 +310,6 @@ class Team(Generic[K]):
         self._members = dict(sessions)
         self._check_members(self._members.values())
         self._pool = pool
-        self._busy: dict[K, _Seat] = {}
 
     @staticmethod
     def _check_members(sessions: Iterable[AgentSession]) -> None:
@@ -334,6 +333,7 @@ class Team(Generic[K]):
         if (
             name in self._members
             or session._running
+            or session._seat
             or session._revoked
             or session._draft is not None
         ):
@@ -344,7 +344,7 @@ class Team(Generic[K]):
     def leave(self, name: K) -> None:
         """Revoke running work and fence queued requests even on same-session rejoin."""
         session = self._members.pop(name)
-        seat = self._busy.pop(name, None)
+        seat = session._seat
         if run := session._running:
             run.steer(kind="revoke", scope=run.scope)
         else:
@@ -361,8 +361,6 @@ class Team(Generic[K]):
         if isinstance(only, (str, bytes)):
             raise TypeError("Pass an iterable of member names")
         names = self._members if only is None else dict.fromkeys(only)
-        if any(k in self._busy and self._busy[k].pending for k in names):
-            raise RuntimeError("Decision still pending")
         return {k: self[k].snapshot() for k in names}
 
     def _member(self, name: K) -> _Seat:
@@ -387,7 +385,7 @@ class Team(Generic[K]):
             return True
         if await _by_deadline(check(), deadline) is True:
             return self._owns(name, member)
-        if self._busy.get(name) is member and self._owns(name, member):
+        if member.session._seat is member and self._owns(name, member):
             member.session._invalidate()
         return False
 
@@ -412,6 +410,8 @@ class Team(Generic[K]):
                 raise RuntimeError("Recipient left or waiting")
             if run := session._running:
                 run._check_steer(text, "note", run.scope)
+            elif session.history_chars and len(text) > session.history_chars:
+                raise ValueError("Notice exceeds recipient history limit")
         message = Message("user", text)
         receipts = {}
         for key, member in recipients.items():
@@ -441,11 +441,11 @@ class Team(Generic[K]):
         prompts = dict(prompts)
         members = {k: self._member(k) for k in prompts}
         if any(
-            k in self._busy
+            seat.session._seat is not None
             or seat.session._running
             or seat.session.checkpoint
             or seat.session._draft is not None
-            for k, seat in members.items()
+            for seat in members.values()
         ):
             raise RuntimeError("Member busy or waiting")
         width = (
@@ -478,7 +478,7 @@ class Team(Generic[K]):
                     await run._start(
                         prompts[name],
                         False,
-                        staged=True,
+                        seat=member,
                         team_deadline=deadline,
                     )
                 if on_result is not None and not await self._current(name, member):
@@ -572,7 +572,10 @@ class Team(Generic[K]):
 
             await run_concurrent(drain() for _ in range(width))
 
-        self._busy.update(members)
+        # Reserve every session before yielding, including seats not yet in
+        # the pool. A direct turn or a different Team must see the same owner.
+        for member in members.values():
+            member.session._seat = member
         try:
             await visit(work)
             # Without async guards the ownership pass below is the entire
@@ -590,8 +593,8 @@ class Team(Generic[K]):
                 ordered[key] = result
             return ordered
         finally:
-            for key, member in members.items():
-                if self._busy.get(key) is member:
-                    del self._busy[key]
+            for member in members.values():
+                if member.session._seat is member:
+                    member.session._seat = None
                     if member.session._epoch == member.epoch:
                         member.session._draft = None
