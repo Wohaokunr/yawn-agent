@@ -1,12 +1,12 @@
 # 运行条件、资源计量与事件
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 本页区分执行前的预算约束、运行期间的累计计量和返回给调用方的结果记录。模型请求次数、传输尝试次数、工具提案数与实际派发数分别统计。
 
 ## Budget
 
-[源码](../../src/yawn_agent/engine.py#L104)
+[源码](../../src/yawn_agent/budget.py#L58)
 
 ```text
 Budget(
@@ -20,7 +20,7 @@ Budget(
 )
 ```
 
-冻结的资源上限定义。默认值适用于新任务，恢复任务继续使用已发生的累计消耗。非法额度在构造时抛出 `ValueError`。
+冻结的完整资源上限定义。单项收紧可用 `dataclasses.replace(agent.budget, tokens=500)`。本地或共享批次调用数为零时，标准请求不提供工具。默认值适用于新任务，恢复任务继续使用已发生的累计消耗。非法额度在构造时抛出 `ValueError`。
 
 | 字段 | 单位和约束 |
 | --- | --- |
@@ -61,7 +61,7 @@ Budget.remaining(
 
 ## ToolLimits
 
-[源码](../../src/yawn_agent/tools.py#L293)
+[源码](../../src/yawn_agent/tools.py#L295)
 
 ```text
 ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
@@ -71,7 +71,7 @@ ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
 
 ## SharedBudget
 
-[源码](../../src/yawn_agent/budget.py#L98)
+[源码](../../src/yawn_agent/budget.py#L256)
 
 ```text
 SharedBudget(limit: Budget)
@@ -151,7 +151,7 @@ SharedBudget.claim(count: int, *, final: bool = False) -> None
 
 ## AgentRound
 
-[源码](../../src/yawn_agent/engine.py#L31)
+[源码](../../src/yawn_agent/engine.py#L40)
 
 ```text
 AgentRound(
@@ -174,7 +174,7 @@ AgentRound(
 
 ## AgentResult
 
-[源码](../../src/yawn_agent/engine.py#L51)
+[源码](../../src/yawn_agent/engine.py#L60)
 
 冻结的单次执行结果，泛型参数为结构化值类型。恢复后计量字段包含同一任务此前的消耗。多次执行结果不能直接相加。
 

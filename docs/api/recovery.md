@@ -1,12 +1,12 @@
 # 审批、检查点与恢复协议
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 标准会话由宿主控制存储和所有权。运行负责生成可接管的数据、检查绑定、保留已消费额度与写入事实。原生 `RunPlan` 的确认与恢复事务由宿主独立维护。
 
 ## Wait
 
-[源码](../../src/yawn_agent/checkpoint.py#L40)
+[源码](../../src/yawn_agent/checkpoint.py#L91)
 
 ```text
 Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
@@ -24,7 +24,7 @@ Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
 
 ## Pending
 
-[源码](../../src/yawn_agent/checkpoint.py#L53)
+[源码](../../src/yawn_agent/checkpoint.py#L104)
 
 | 属性 | 类型 | 含义 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## WriteReceipt
 
-[源码](../../src/yawn_agent/checkpoint.py#L75)
+[源码](../../src/yawn_agent/checkpoint.py#L126)
 
 单项外部操作凭据。标准本地写入通过 `ToolContext.operation_id` 把 `id` 传给目标。带写入标志的外部交接在接受结果时沿用对应等待项 ID。凭据不保存未经投影的工具返回正文。
 
@@ -52,6 +52,7 @@ Pending.respond(value: str | bool) -> Pending
 | --- | --- |
 | `id: str` | 目标端查询与本地对账使用的操作 ID |
 | `call: ToolCall` | 原始提案。撤权后的脱敏凭据使用占位调用 |
+| `index: int`、`number: int` | 原批次下标与任务内调用位置，分别从 0 和 1 开始。脱敏对账占位项可能无位置信息 |
 | `step: int` | 最初提出该操作的推理序号 |
 | `key: str`、`reference: str` | 规范化操作指纹和审查引用。用于识别同一任务较早轮次已成功的相同操作 |
 | `status` | `success` 已确认完成，`not_executed` 已证明未执行，`unknown` 尚不能确定 |
@@ -61,9 +62,9 @@ Pending.respond(value: str | bool) -> Pending
 
 ## Checkpoint
 
-[源码](../../src/yawn_agent/checkpoint.py#L134)
+[源码](../../src/yawn_agent/checkpoint.py#L187)
 
-未决任务的一次性恢复状态。使用 `session.checkpoint` 获取，由运行构造。以下为格式 2 的逻辑字段分组，持久化请使用 `dumps` 和 `load`。
+未决任务的一次性恢复状态。使用 `session.checkpoint` 获取，由运行构造。以下为格式 3 的逻辑字段分组，持久化请使用 `dumps` 和 `load`。
 
 | 字段 | 目的 |
 | --- | --- |
@@ -74,6 +75,7 @@ Pending.respond(value: str | bool) -> Pending
 | `tokens`、`input_tokens`、`output_tokens`、`attempts` | 已结算的模型消费，缺失值保持未知 |
 | `proposals`、`dispatched`、`reused`、`repairs` | 已提出、派发、复用及结构纠错次数 |
 | `history`、`protected_from` | 已配对历史及保护边界。已生效但缺少投影的写入使用中性结果补齐 |
+| `indices` | `tuple[int, ...]`，与 `operations` 一一对应的原批次下标。恢复后不从头编号 |
 | `operations`、`waiting`、`seen` | 未执行的提案（含并行组中尚未拿到槽的项）、已答或未答等待项、已见模型调用 ID 集合 |
 | `groups`、`selected`、`allowed` | 当次工具选择和授权上限 |
 | `binding`、`guards`、`contract` | 待执行及受保护交换中所有工具的绑定标识、检查种类（含投影）、输出约束及临时上下文存在性 |

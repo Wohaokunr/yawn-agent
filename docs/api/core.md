@@ -1,12 +1,12 @@
 # 核心 API · 定义、会话与运行
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 本页定义标准会话的创建、调用、恢复与结果访问契约。所有公开名称均从 `yawn_agent` 导入。`T` 为定义的默认输出类型，`U` 为单次运行指定的输出类型。
 
 ## Agent
 
-[源码](../../src/yawn_agent/session.py#L34)
+[源码](../../src/yawn_agent/definition.py#L30)
 
 ```text
 Agent(
@@ -75,7 +75,7 @@ Agent.session(
 
 ## AgentSession
 
-[源码](../../src/yawn_agent/session.py#L152)
+[源码](../../src/yawn_agent/session.py#L31)
 
 ```text
 AgentSession(
@@ -185,7 +185,7 @@ AgentSession.clear() -> None
 
 ## AgentRun
 
-[源码](../../src/yawn_agent/agent.py#L61)
+[源码](../../src/yawn_agent/agent.py#L58)
 
 ```text
 AgentRun(

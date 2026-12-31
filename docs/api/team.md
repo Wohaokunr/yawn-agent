@@ -1,12 +1,12 @@
 # 团队协作、并发与任务调度
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 `Team` 协调具备独立会话的长期成员。`WorkerPool` 控制运行容量。已有任务表和业务依赖的宿主可单独使用 `ready_tasks` 与 `run_team`。本页的 `K` 表示可哈希的成员或作业键。
 
 ## Team
 
-[源码](../../src/yawn_agent/team.py#L305)
+[源码](../../src/yawn_agent/team.py#L194)
 
 ```text
 Team(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None)
@@ -96,7 +96,7 @@ Team.snapshot(*, only: Iterable[K] | None = None) -> dict[K, dict[str, Any]]
 
 ## WorkerPool
 
-[源码](../../src/yawn_agent/team.py#L43)
+[源码](../../src/yawn_agent/team.py#L41)
 
 ```text
 WorkerPool(limits: Callable[[], tuple[int, int]], *, max_waiting: int | None = None)
@@ -114,7 +114,7 @@ WorkerPool.slot(key: Hashable) -> AsyncContextManager[None]
 
 ## ready_tasks
 
-[源码](../../src/yawn_agent/team.py#L116)
+[源码](../../src/yawn_agent/team.py#L127)
 
 ```text
 ready_tasks(
@@ -129,7 +129,7 @@ ready_tasks(
 
 ## run_team
 
-[源码](../../src/yawn_agent/team.py#L190)
+[源码](../../src/yawn_agent/team.py#L146)
 
 ```text
 async run_team(
@@ -147,7 +147,7 @@ async run_team(
 
 ## cancel_and_join
 
-[源码](../../src/yawn_agent/team.py#L135)
+[源码](../../src/yawn_agent/concurrency.py#L17)
 
 ```text
 async cancel_and_join(
@@ -161,7 +161,7 @@ async cancel_and_join(
 
 ## run_blocking
 
-[源码](../../src/yawn_agent/tools.py#L147)
+[源码](../../src/yawn_agent/tools.py#L149)
 
 ```text
 async run_blocking(function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0rc6 · 本地候选
+
+- 分开静态定义、会话预留和运行控制。预算模块统一余额及请求计量，批次持有提案对应的工具目录。
+- 审批、投影及保存回调只以 `None` 表示缺省。关闭流或取消成员收集时先停止新的派发。按可用名额调度同键积压。
+- 检查点升级为格式 3，保存原始提案位置。外部结果在投影前复核，纠偏后重新确认未执行的本地写入。详见[升级顺序](docs/releases/0.7.0rc6/migration.md)。
+
 ## 0.7.0rc5
 
 - Claim submitted answers before any interruptible recovery work. Checkpoint format 2 retains the unprocessed batch, protects raw external results and accounts for noncontiguous parallel starts.

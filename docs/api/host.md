@@ -1,12 +1,12 @@
 # 原生宿主接入与扩展接口
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 原生计划适用于已有消息类型、工具协议、业务审批或交付事务的宿主。仅替换推理客户端时实现 [Model](model.md#model) 即可。需要由框架管理历史与检查点时使用标准会话。
 
 ## RunPlan
 
-[源码](../../src/yawn_agent/batch.py#L118)
+[源码](../../src/yawn_agent/batch.py#L206)
 
 ```text
 RunPlan(
@@ -72,7 +72,7 @@ RunPlan(
 
 ## unique_json_fields
 
-[源码](../../src/yawn_agent/tools.py#L313)
+[源码](../../src/yawn_agent/tools.py#L315)
 
 ```text
 unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]
@@ -82,7 +82,7 @@ unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 ## parse_arguments
 
-[源码](../../src/yawn_agent/tools.py#L329)
+[源码](../../src/yawn_agent/tools.py#L331)
 
 ```text
 parse_arguments(raw: str) -> dict[str, object]
@@ -92,7 +92,7 @@ parse_arguments(raw: str) -> dict[str, object]
 
 ## decode_arguments
 
-[源码](../../src/yawn_agent/tools.py#L414)
+[源码](../../src/yawn_agent/tools.py#L416)
 
 ```text
 decode_arguments(raw: str) -> dict[str, object] | None

@@ -1,6 +1,6 @@
 # 上下文、历史留存与大结果存储
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 标准会话使用 `Message` 序列，原生宿主可以保留字典形式的消息。两种格式的窗口算法和适用范围不同。
 
@@ -13,7 +13,7 @@
 
 ## ContextWindow
 
-[源码](../../src/yawn_agent/context.py#L469)
+[源码](../../src/yawn_agent/context.py#L475)
 
 ```text
 ContextWindow(

@@ -1,8 +1,8 @@
 # yawn-agent-inference
 
-[Release files](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) · [yawn-inference 0.1.14](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
+**本地候选 0.7.0rc4** · 核心 0.7.0rc6 · 推理库 0.1.15
 
-Model adapter from yawn-agent to yawn-inference.
+`usage_fields(usage: dict[str, int], *, attempts: int | None = None) -> UsageFields` 将传输记录映射成 `attempts`、`tokens`、`reported_tokens`、`input_tokens`、`output_tokens`。标准端口和原生宿主调用相同的函数。只有明确零次且无计量记录时才将缺失消耗映射为零。业务计费仍由宿主完成。
 
 InferenceModel translates the public agent model port to the public inference client. The adapter supports text, links to images, audio, file references, tool calls and an optional streaming mode. Unsupported fields produce errors. Missing usage remains unknown. Routes only receive declared input modalities. Provider credentials belong in Client, never in an agent prompt.
 
@@ -10,7 +10,7 @@ The model forwards each run's access check to the transport. It stays local even
 
 `ModelRequest.max_output_tokens` limits one response. The adapter uses the lower of that limit and the remaining task allowance, including for callers that set only `remaining_tokens`. Without a reliable input estimate the request can still exceed a task budget. `Reply.tokens`, `input_tokens` and `output_tokens` report available counts independently. Missing counts remain `None`.
 
-Version 0.7.0rc3 requires `yawn-agent>=0.7.0rc5,<0.8` and `yawn-inference>=0.1.14,<0.2`. The adapter reports explicit transport attempts separately from reasoning rounds, including protocol fallback and retries. On a classified failure, `ModelError` exposes the same three counters. The agent charges them before saving recovery state. If a write succeeded and only the final answer is missing, use `await session.resume(inference_only=True)` after verifying the task can continue. A missing total with a task token cap stops recovery with `usage_missing`. Keep the client's cumulative counters separate from task totals.
+Version 0.7.0rc4 requires `yawn-agent>=0.7.0rc6,<0.8` and `yawn-inference>=0.1.15,<0.2`. The adapter reports explicit transport attempts separately from reasoning rounds, including protocol fallback and retries. On a classified failure, `ModelError` exposes the same three counters. The agent charges them before saving recovery state. If a write succeeded and only the final answer is missing, use `await session.resume(inference_only=True)` after verifying the task can continue. A missing total with a task token cap stops recovery with `usage_missing`. Keep the client's cumulative counters separate from task totals.
 
 A local rejection before the first attempt consumes one agent round and zero model tokens. Once an attempt starts, missing counters remain unknown. Both Client and borrowed Endpoint timeouts are reported as `ModelError("timeout")` with attempt and available token counts. This includes timeouts raised while collecting a borrowed stream. Use a fresh Endpoint per request. The adapter relies on the transport invoking `Request.on_attempt` before sending.
 

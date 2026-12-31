@@ -73,10 +73,10 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。将配套的 [yawn-agent-inference 0.7.0rc3](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 和 [yawn-inference 0.1.14](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14) 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
+这一步可选。将配套的 [yawn-agent-inference 0.7.0rc3](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 和 [yawn-inference 0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15) 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
 
 ```powershell
-uv pip install --python $python "$dist\yawn_inference-0.1.14-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc3-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_inference-0.1.15-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc3-py3-none-any.whl"
 ```
 
 从应用配置或密钥服务提供三个环境变量。`YAWN_DEMO_MODEL` 是模型名，`YAWN_DEMO_URL` 是兼容服务的 API 基础地址，例如 `https://example.invalid/v1` 这样的格式，`YAWN_DEMO_KEY` 是访问密钥。不要把密钥写进源码、消息、工具参数或日志。
@@ -234,7 +234,7 @@ asyncio.run(main())
 
 ## 设置预算
 
-`Agent(budget=...)` 设默认上限，`chat.run(..., budget=...)` 进一步收紧当前任务。`Budget` 默认有 8 轮，单独指定其他字段时也会带上这个默认值。若要让多个任务共用总额，给各个会话绑定同一个 `SharedBudget`。
+`Agent(budget=...)` 设默认上限，`chat.run(..., budget=...)` 进一步收紧当前任务。`Budget` 默认有 8 轮，单独指定其他字段时也会带上这个默认值。只需要修改一项时可用 `dataclasses.replace(agent.budget, tokens=500)`，其他上限保持原值。若要让多个任务共用总额，给各个会话绑定同一个 `SharedBudget`。
 
 | 字段 | 如何理解 |
 | --- | --- |
@@ -330,7 +330,7 @@ asyncio.run(main())
 
 控制类消息可以省略正文，例如 `run.steer(kind="pause", scope="demo:7")`。应用要认证发送人，并将消息路由给对应的活跃 run。若任务已结束，`steer` 会抛出 `ValueError`。输入积压或正文超限会抛出 `asyncio.QueueFull`。
 
-文本回执从 `pending` 进入 `in_context`，模型成功处理后变为 `processed`。任务结束仍未消费的消息标为 `unconsumed`，应用应保留它，再决定是否重新投递。`processed` 只说明模型处理过输入。确认平台送达这次最终回答后，才调用 `await run.mark_delivered(result)`。
+文本回执从 `pending` 进入 `in_context`，模型成功处理后变为 `processed`。已进入上下文并随检查点保存的消息标为 `checkpointed`，恢复时无需重投。任务结束仍未消费的消息标为 `unconsumed`，应用应保留它，再决定是否重新投递。`processed` 只说明模型处理过输入。确认平台送达这次最终回答后，才调用 `await run.mark_delivered(result)`。
 
 ## 审批和写入对账
 
@@ -405,6 +405,8 @@ unknown 1
 - `inference_only=True` 会禁用这次恢复中的工具，适合写入已核实、只差最终回答的情况。若还有外部结果待回填，先处理等待项。正常恢复仍会重新检查授权和预算。
 
 ## 保存和恢复
+
+当前检查点使用格式 3。请先用原版本完成或对账旧待办。恢复后按 `session.recovery` 确定下一步，参见[迁移说明](../releases/0.7.0rc6/migration.md)。
 
 先分清两种数据。`chat.snapshot()` 保存已提交会话和待办的标识。`chat.checkpoint` 保存未完成任务的执行位置、审批项、已用额度和写入凭据。只有会话快照时，无法继续一个待审批任务。
 
@@ -681,4 +683,4 @@ asyncio.run(main())
 | 多轮讨论与定向交接 | [roundtable.py](../../examples/roundtable.py) |
 | 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../../examples/werewolf.py) |
 
-狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc4 迁移说明](../releases/0.7.0rc5/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。
+狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc6 迁移说明](../releases/0.7.0rc6/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。

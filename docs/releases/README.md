@@ -6,6 +6,7 @@
 
 | 版本 | 架构记录 | API 与迁移 | 团队协作 | 验收 |
 | --- | --- | --- | --- | --- |
+| 0.7.0rc6 | [模块与状态所有权](../architecture/overview.md) | [格式 3 与迁移](0.7.0rc6/migration.md) | [成员预留与接纳](../architecture/lifecycle.md#成员的预留与接纳) | [边界回归](../../tests/test_execution_boundaries.py) |
 | 0.7.0rc5 | [再中断与故障注入](0.7.0rc5/interruptions.md) | [迁移说明](0.7.0rc5/migration.md) | [席位、历史及决定](../api/team.md) | [工程验收报告](0.7.0rc5/review.md) |
 | 0.7.0rc4 | [架构与故障边界](0.7.0rc4/architecture.md) | [迁移说明](0.7.0rc4/migration.md) | [团队提交和恢复](0.7.0rc4/team.md) | [工程验收报告](0.7.0rc4/review.md) |
 | 0.7.0rc3 | [架构记录](0.7.0rc3/architecture.md) | [API 说明](0.7.0rc3/migration.md) | [团队协作](0.7.0rc3/team.md) | — |

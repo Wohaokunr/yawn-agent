@@ -1,12 +1,12 @@
 # 工具声明、派发与结果处理
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc5
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
 
 工具子系统将模型提案转换为已校验的调用，执行宿主提供的函数并按提案顺序回填。批次预检、运行时许可、用户审批、外部操作是相互独立的步骤。批次内已发生的外部写入不会因后续工具失败而回滚。
 
 ## tool 函数
 
-[源码](../../src/yawn_agent/tools.py#L195)
+[源码](../../src/yawn_agent/tools.py#L197)
 
 ```text
 tool(
@@ -38,7 +38,7 @@ tool(
 
 ## Tool
 
-[源码](../../src/yawn_agent/tools.py#L67)
+[源码](../../src/yawn_agent/tools.py#L69)
 
 ```text
 Tool(
@@ -85,7 +85,7 @@ Tool.restrict(**choices: list[object]) -> Tool
 
 ## Invocation
 
-[源码](../../src/yawn_agent/tools.py#L457)
+[源码](../../src/yawn_agent/tools.py#L459)
 
 ```text
 Invocation(
@@ -104,7 +104,7 @@ Invocation(
 
 ## CallCheck
 
-[源码](../../src/yawn_agent/tools.py#L471)
+[源码](../../src/yawn_agent/tools.py#L473)
 
 ```text
 CallCheck(
@@ -130,10 +130,13 @@ ToolContext(
     run_id: str,
     operation_id: str,
     current: Callable[[], Awaitable[bool]] | None = None,
+    *,
+    step: int = 0,
+    deadline: float | None = None,
 )
 ```
 
-函数声明至多一个无默认值的 `ToolContext` 参数，框架在派发时注入。`task_id` 与 `run_id` 关联任务和执行。`operation_id` 是写入对账标识，普通读取通常为空。`current` 是可选异步复核函数，工具内部另有排队或重试时应在实际请求前复核。离开执行函数后绑定失效。
+函数声明至多一个无默认值的 `ToolContext` 参数，框架在派发时注入。`task_id` 与 `run_id` 关联任务和执行。`operation_id` 是写入对账标识，普通读取通常为空。`current` 是可选异步复核函数，工具内部另有排队或重试时应在实际请求前复核。离开执行函数后绑定失效。`step` 是从零开始的提案轮次。`deadline` 使用 `time.perf_counter()` 所在的进程内时钟，空值表示没有任务截止点。
 
 ### ToolContext.progress
 
@@ -145,7 +148,7 @@ async ToolContext.progress(done: int, total: int, stage: str) -> None
 
 ## ToolOutput
 
-[源码](../../src/yawn_agent/tools.py#L487)
+[源码](../../src/yawn_agent/tools.py#L489)
 
 ```text
 ToolOutput(
@@ -183,7 +186,7 @@ ToolOutput(
 
 ## ReadCache
 
-[源码](../../src/yawn_agent/tools.py#L516)
+[源码](../../src/yawn_agent/tools.py#L518)
 
 ```text
 ReadCache(key: Callable[[str, dict[str, object]], str | None], duplicate: Callable[[int], str])
@@ -195,7 +198,7 @@ ReadCache(key: Callable[[str, dict[str, object]], str | None], duplicate: Callab
 
 ## call_key
 
-[源码](../../src/yawn_agent/tools.py#L506)
+[源码](../../src/yawn_agent/tools.py#L508)
 
 ```text
 call_key(name: str, arguments: dict[str, object]) -> str
@@ -205,7 +208,7 @@ call_key(name: str, arguments: dict[str, object]) -> str
 
 ## WriteLedger
 
-[源码](../../src/yawn_agent/tools.py#L528)
+[源码](../../src/yawn_agent/tools.py#L530)
 
 ```text
 WriteLedger()
@@ -239,7 +242,7 @@ WriteLedger.release(key: str) -> None
 
 ## WriteInProgress
 
-[源码](../../src/yawn_agent/tools.py#L523)
+[源码](../../src/yawn_agent/tools.py#L525)
 
 `RuntimeError` 子类，表示同一登记表内相同键的操作尚未释放。
 

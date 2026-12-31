@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0rc4 · 本地候选
+
+公开 `usage_fields` 和 `UsageFields`，普通回复、异常和原生宿主共用计量映射。明确未发出的零次尝试与已发送但缺报分开处理。配套核心 0.7.0rc6、推理库 0.1.15。
+
 ## 0.7.0rc3
 
 Preserve shared token balances on local validation and route rejection. Report borrowed endpoint timeouts with attempt counts and known usage. Carry reported retry subtotals on replies and errors even when the total is unknown. Requires yawn-agent>=0.7.0rc5,<0.8 and yawn-inference>=0.1.14,<0.2.

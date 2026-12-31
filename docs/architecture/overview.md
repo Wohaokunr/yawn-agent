@@ -19,7 +19,8 @@ YawnAgent 是面向 Python 异步应用的嵌入式 Agent 执行框架。核心�
 ```mermaid
 flowchart TB
     Host["宿主应用"] --> Definition["Agent 定义"]
-    Definition --> Session["AgentSession 会话"]
+    Definition --> Grant["不可变授权和构造选项"]
+    Grant --> Session["AgentSession 会话"]
     Host --> Plan["RunPlan 原生协议"]
     Session --> Run["AgentRun 单次执行"]
     Plan --> Run
@@ -45,10 +46,12 @@ flowchart TB
 
 | 模块 | 主要职责 | 关键边界 |
 | --- | --- | --- |
-| [session.py](../../src/yawn_agent/session.py) | 定义复用、身份绑定、历史提交、快照恢复 | 同一会话只允许一次活跃执行 |
+| [definition.py](../../src/yawn_agent/definition.py) | 静态定义、授权绑定、模型请求 | 只传递本轮目录和余额，复用无筛选目录 |
+| [concurrency.py](../../src/yawn_agent/concurrency.py) | 时限等待、兄弟任务取消与清理 | 不读取会话、工具或团队 |
+| [session.py](../../src/yawn_agent/session.py) | 独占与预留、草稿接纳、历史提交、快照恢复 | 同一会话只允许一次活跃执行 |
 | [agent.py](../../src/yawn_agent/agent.py) | 运行生命周期、授权复核、模型与工具调度 | 持有单次运行的临时状态 |
-| [engine.py](../../src/yawn_agent/engine.py) | `Budget`、`AgentRound`、`AgentResult` | 表达上限、请求条件和返回事实 |
-| [budget.py](../../src/yawn_agent/budget.py) | 本任务累计、余额判定、共享账户 | 请求派发前检查，调用结束后结算 |
+| [engine.py](../../src/yawn_agent/engine.py) | `AgentRound`、`AgentResult` 与中断信号 | 表达上限、请求条件和返回事实 |
+| [budget.py](../../src/yawn_agent/budget.py) | `Budget`、本任务累计、余额判定、共享账户 | 请求派发前检查，调用结束后结算 |
 | [model.py](../../src/yawn_agent/model.py) | 消息、模型端口及回复 | 隔离供应商协议与核心执行 |
 | [tools.py](../../src/yawn_agent/tools.py) | 函数绑定、工具结果、读缓存和写入登记 | 定义工具能力及执行约束 |
 | [schema.py](../../src/yawn_agent/schema.py)、[typed.py](../../src/yawn_agent/typed.py) | 模式校验、类型推导、Python 值构造 | 静态检查与实际对象构造分离 |
@@ -57,7 +60,30 @@ flowchart TB
 | [results.py](../../src/yawn_agent/results.py) | 大文本外置、授权检查和分段检索 | 文件存储与会话历史分离 |
 | [events.py](../../src/yawn_agent/events.py) | 事件、流消费、干预回执 | 进程内观察和协调 |
 | [checkpoint.py](../../src/yawn_agent/checkpoint.py) | 审批、写入凭据、可恢复状态及序列化 | 不持久化客户端、回调或供应商私有续接对象 |
-| [team.py](../../src/yawn_agent/team.py) | 成员身份、分批调度、结果接受与回滚 | 各成员独立提交，宿主管理跨成员事务 |
+| [team.py](../../src/yawn_agent/team.py) | 成员身份、分批调度、名额交还和结果收集 | 各成员独立提交，宿主管理跨成员事务 |
+
+## 依赖方向
+
+```mermaid
+flowchart LR
+    definition --> agent
+    definition --> session
+    agent --> session
+    agent --> batch
+    agent --> concurrency
+    session --> context
+    session --> checkpoint
+    batch --> checkpoint
+    batch --> budget
+    checkpoint --> budget
+    budget --> tools
+    budget --> engine
+    engine --> model
+    team --> session
+    team --> concurrency
+```
+
+图中选取会影响修改边界的运行时导入。定义创建运行实例，运行在执行时接收定义。会话经不可变绑定创建下一轮，静态类型引用不参与运行时导入。会话持有独占权，`Decision` 在收集阶段保留真实成员身份，接纳或回滚都在会话模块完成。模型适配器只依赖公开协议。`tests/test_architecture.py` 检查核心依赖、运行时循环和调度层越界访问。
 
 ## 对象所有权
 
@@ -65,6 +91,10 @@ flowchart TB
 | --- | --- | --- | --- |
 | `Agent` | 应用或配置版本 | 应用创建，按配置变更重新构造 | 模型、工具集合、固定指令、默认策略 |
 | `AgentSession` | 单一身份的一段对话 | `Agent.session` 创建，应用持有 | 已提交历史、绑定的检查函数、未决检查点 |
+| `_Binding` | 会话绑定期 | 由定义创建，随会话释放 | 静态工具上限、守卫和共享账户身份，不持久化可调用对象 |
+| `Decision` | 一次成员预留 | 调度进入时捕获代次，退出释放 | 工作任务、候选回合和接纳状态 |
+| `_Usage` | 一个逻辑任务 | 新建或从当前游标恢复 | 本地累计值，在回复、错误和未决状态间使用同一份计量 |
+| `WriteReceipt` | 一个操作 | 意图、派发、对账沿用一个操作 ID | 操作状态、提案位置和绑定，宿主另存目标证据 |
 | `AgentRun` | 一次运行或一次恢复 | `turn` 或构造器创建，结束后不可复用 | 当前阶段、临时消息、批次、计量、事件、结果 |
 | `AgentRound` | 一轮推理 | 运行循环计算，进入模型前可再次收紧 | 序号、收尾条件、可用额度、本轮回调 |
 | `Batch` | 一批工具提案 | 预检成功后创建，完成或转入检查点后释放 | 原回复、校验结果、审批答复、已完成输出 |
