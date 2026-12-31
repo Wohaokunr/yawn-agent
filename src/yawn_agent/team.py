@@ -58,6 +58,7 @@ class WorkerPool:
         self._max_waiting = max_waiting
         self._active: Counter[Hashable] = Counter()
         self._waiting: dict[asyncio.Event, Hashable] = {}
+        self._blocked_at: tuple[int, int] | None = None
 
     def _capacity(self) -> tuple[int, int]:
         total, per_key = self._limits()
@@ -69,8 +70,14 @@ class WorkerPool:
             raise ValueError("Worker limits must be positive")
         return total, per_key
 
-    def _admit(self, total: int, per_key: int) -> None:
+    def _admit(self, limits: tuple[int, int]) -> None:
+        total, per_key = limits
         remaining = total - self._active.total()
+        # With unchanged limits only the just-released slot can have become
+        # available. A hot key must not force a full rescan on every arrival.
+        if limits == self._blocked_at:
+            remaining = min(remaining, 1)
+        self._blocked_at = limits
         admitted = []
         for gate, key in self._waiting.items():
             if remaining <= 0:
@@ -86,9 +93,10 @@ class WorkerPool:
     @asynccontextmanager
     async def slot(self, key: Hashable) -> AsyncIterator[None]:
         """Acquire both limits together. Raise QueueFull only if forced to wait."""
-        total, per_key = self._capacity()
-        if self._waiting:
-            self._admit(total, per_key)
+        limits = self._capacity()
+        if self._waiting and limits != self._blocked_at:
+            self._admit(limits)
+        total, per_key = limits
         gate = None
         if self._active.total() < total and self._active[key] < per_key:
             self._active[key] += 1
@@ -100,6 +108,7 @@ class WorkerPool:
                 raise asyncio.QueueFull
             gate = asyncio.Event()
             self._waiting[gate] = key
+            self._blocked_at = limits
         try:
             if gate is not None:
                 await gate.wait()
@@ -112,7 +121,7 @@ class WorkerPool:
                 if not self._active[key]:
                     del self._active[key]
                 if self._waiting:
-                    self._admit(*self._capacity())
+                    self._admit(self._capacity())
 
 
 def ready_tasks(

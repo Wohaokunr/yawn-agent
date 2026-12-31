@@ -1028,3 +1028,21 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results["slow"].rounds, 1)
         self.assertEqual(team["slow"].messages[-1].text, "private")
         self.assertEqual(results["ok"].text, "public")
+
+    async def test_limit_increase_prioritizes_waiters_over_new_arrivals(self):
+        limits = (1, 1)
+        pool = WorkerPool(lambda: limits, max_waiting=2)
+        entered = []
+
+        async def enter(label):
+            async with pool.slot("same"):
+                entered.append(label)
+
+        async with pool.slot("same"):
+            queued = [asyncio.create_task(enter(i)) for i in range(2)]
+            await asyncio.sleep(0)
+            limits = (3, 3)
+            await enter(2)
+            await asyncio.gather(*queued)
+        self.assertEqual(entered, [0, 1, 2])
+        self.assertFalse(pool._active or pool._waiting)
