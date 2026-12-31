@@ -237,6 +237,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 | --- | --- |
 | `kind`、`step`、`phase`、`status` | 事件名、从零开始的步骤、当前阶段、事件相关状态 |
 | `task_id`、`run_id`、`parent_id` | 任务、本次运行、父运行的标识 |
+| `team_id`、`member`、`target` | 团队会话 ID、当前成员、协作对象。独立执行为空。按 `team_id` 关联一次委派及后续多次运行，`parent_id` 关联直接请求者 |
 | `call_id`、`tool` | 可选提案 ID 与工具名称。按不可信外部输入处理 |
 | `tokens`、`attempts`、`calls`、`proposals`、`dispatched`、`reused` | 事件发生时的计量快照。部分事件没有总量数据 |
 | `text` | 流式正文片段。正式发布以最终结果为准 |
@@ -245,6 +246,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 | 事件类别 | `kind` |
 | --- | --- |
+| [团队协作](team.md#teamsessionrun) | `request`、`response`、`team_end`。末项的 `step` 是团队累计轮数，`calls` 和 `tokens` 也是团队累计值 |
 | 执行边界 | `start`、`resumed`、`waiting`、`paused`、`cancelled`、`revoked`、`failed`、`persist_failed`、`end` |
 | 推理与上下文 | `context`、`compressed`、`model`、`model_done`、`budget`、`text` |
 | 工具交互 | `proposed`、`validated`、`invalid`、`denied`、`permission`、`planned`、`tool`、`progress`、`tool_done`、`reused` |
@@ -253,7 +255,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 ## Receipt
 
-[源码](../../src/yawn_agent/events.py#L65)
+[源码](../../src/yawn_agent/events.py#L68)
 
 ```text
 Receipt(run_id: str)

@@ -41,6 +41,9 @@ class Event:
     proposals: int = 0
     dispatched: int = 0
     reused: int = 0
+    member: str = ""
+    target: str = ""
+    team_id: str = ""
 
 
 async def receive(

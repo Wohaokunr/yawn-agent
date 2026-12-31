@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter, deque
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
+from inspect import iscoroutine
 from itertools import chain
 from time import perf_counter
 from typing import TYPE_CHECKING, Generic, TypeVar
+from weakref import ref
 
+from .budget import Budget, SharedBudget
+from .collaboration import delegation, resolve, verified
 from .concurrency import by_deadline, cancel_and_join, run_concurrent
-from .engine import AgentResult
+from .engine import AgentResult, StopRun
+from .events import Event
 from .model import Message, ModelError
 from .session import Decision, withhold
 
@@ -30,9 +37,11 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
     from typing import Any
 
+    from .definition import Agent
     from .events import Receipt
+    from .model import Model
     from .session import AgentSession
-    from .tools import Structured
+    from .tools import Structured, ToolContext
 
 T = TypeVar("T")
 K = TypeVar("K")
@@ -192,14 +201,53 @@ async def run_team(
 
 
 class Team(Generic[K]):
-    """Named, independent sessions. Only explicit host messages cross owners."""
+    """A reusable roster, or an explicit group of host-owned sessions."""
 
     def __init__(
-        self, sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None
+        self,
+        sessions: Mapping[K, AgentSession] | None = None,
+        *,
+        members: Sequence[Agent] | None = None,
+        leader: Agent | None = None,
+        model: Model | None = None,
+        budget: Budget | None = None,
+        pool: WorkerPool | None = None,
     ):
-        self._members = dict(sessions)
-        self._check_members(self._members.values())
         self._pool = pool
+        self._sessions = dict(sessions) if sessions is not None else None
+        self._agents: dict[str, Agent] = {}
+        if self._sessions is not None:
+            if any(x is not None for x in (members, leader, model, budget)):
+                raise ValueError("Choose a roster or explicitly bound sessions")
+            self._check_members(self._sessions.values())
+            return
+        if not members or leader is None or not any(a is leader for a in members):
+            raise ValueError("Include the leader in members")
+        self._leader = leader.name
+        self._budget = budget or Budget(rounds=32, tool_calls=64, seconds=120)
+        self._agents = resolve(members, model)
+
+    @property
+    def _members(self) -> dict[K, AgentSession]:
+        if self._sessions is None:
+            raise TypeError("Use Team(sessions) for explicit session operations")
+        return self._sessions
+
+    def session(self) -> TeamSession:
+        """Bind fresh private conversations and a single shared work budget."""
+        return TeamSession(self)
+
+    async def run(
+        self,
+        message: str,
+        *,
+        check: Callable[[AgentResult], str | None] | None = None,
+        on_event: Callable[[Event], None] | None = None,
+    ) -> AgentResult:
+        """Run an isolated goal. Retain session() for follow-ups and writes."""
+        if any(t.writes for a in self._agents.values() for t in a.tools):
+            raise ValueError("Keep team.session() to recover or reconcile writes")
+        return await self.session().run(message, check=check, on_event=on_event)
 
     @staticmethod
     def _check_members(sessions: Iterable[AgentSession]) -> None:
@@ -317,7 +365,11 @@ class Team(Generic[K]):
         ) -> bool:
             if pool and not member.valid:
                 return False
-            async with pool.slot(name) if pool else nullcontext():
+            async with (
+                member.slot if isinstance(member, Assignment) else AsyncExitStack()
+            ) as slot:
+                if pool:
+                    await slot.enter_async_context(pool.slot(name))
                 if not member.valid:
                     return False
                 contract = (
@@ -329,6 +381,8 @@ class Team(Generic[K]):
                 if not member.valid:
                     return False
                 run = member.session.turn(output=contract, context=extra)
+                if isinstance(member, Assignment) and member.observer is not None:
+                    run.on_event = member.report
                 await member.submit(run, message, deadline)
             return on_result is None or await member.current()
 
@@ -373,6 +427,13 @@ class Team(Generic[K]):
                     elif reason:
                         results[name] = withhold(results[name], reason)
 
+            if final and self._sessions is None:
+                # A delegated wave shares the sender's live deadline. Its internal
+                # parent checks do not need another set of tasks or timers.
+                deadline = None
+                await drain()
+                return
+
             def abort() -> None:
                 queue.clear()
                 for member, _ in requests.values():
@@ -406,3 +467,214 @@ class Team(Generic[K]):
                     result = member.session.accept(name, result)
                 ordered[name] = result
             return ordered
+
+
+@dataclass(slots=True, kw_only=True)
+class Assignment(Decision):
+    """A delegated decision borrows capacity only while its own work is running."""
+
+    sender: str = ""
+    parent: ToolContext | None = None
+    failures: set[str] = field(default_factory=set)
+    slot: AsyncExitStack = field(default_factory=AsyncExitStack)
+    observer: Callable[[Event], None] | None = None
+
+    def report(self, event: Event) -> None:
+        if self.observer is None:
+            return
+        binding = self.session.binding
+        assert binding.shared
+        with suppress(Exception, asyncio.CancelledError):
+            self.observer(
+                replace(
+                    event,
+                    member=binding.agent.name,
+                    team_id=binding.shared.id,
+                    parent_id=self.parent.run_id if self.parent else event.parent_id,
+                )
+            )
+
+
+class TeamSession:
+    """One goal and its explicit follow-ups. Only the host owns the transcripts."""
+
+    def __init__(self, team: Team):
+        if not team._agents:
+            raise TypeError("Define members and a leader to run a goal")
+        self._team: Team[str] = team
+        self.shared = SharedBudget(team._budget)
+        # Session callbacks must not retain all conversations after the owner exits.
+        owner = ref(self)
+
+        async def send(name: str, prompts: dict[str, str], context: ToolContext) -> str:
+            thread = owner()
+            if thread is None:
+                raise StopRun("inactive")
+            return await thread._ask(name, prompts, context)
+
+        def failures(name: str) -> set[str] | None:
+            if (thread := owner()) and (task := thread[name].reserved(Assignment)):
+                return task.failures
+            return None
+
+        self._sessions: dict[str, AgentSession] = {}
+        for name, agent in team._agents.items():
+
+            async def current(member: str = name) -> bool:
+                thread = owner()
+                if thread is None:
+                    return False
+                task = thread[member].reserved(Assignment)
+                if task and task.parent:
+                    check = task.parent.current
+                    return check is not None and await check()
+                return True
+
+            tools = [verified(t, name, failures) for t in agent.tools]
+            if agent.peers:
+                tools.append(delegation(agent, team._agents, send))
+            if tools:
+                agent = replace(agent, tools=tools)
+            self._sessions[name] = agent.session(
+                scope=f"{self.shared.id}/{name}",
+                shared=self.shared,
+                current=current,
+            )
+
+    def __getitem__(self, name: str) -> AgentSession:
+        return self._sessions[name]
+
+    async def _ask(
+        self, name: str, prompts: dict[str, str], context: ToolContext
+    ) -> str:
+        assignment = self[name].reserved(Assignment)
+        if assignment is None:
+            raise StopRun("inactive")
+        ancestors = {name}
+        owner = assignment
+        while owner and owner.sender:
+            ancestors.add(owner.sender)
+            owner = self[owner.sender].reserved(Assignment)
+
+        def record(target: str, kind: str, status: str) -> None:
+            assignment.report(
+                Event(
+                    kind,
+                    context.step,
+                    run_id=context.run_id,
+                    task_id=context.task_id,
+                    target=target,
+                    status=status,
+                ),
+            )
+
+        for target in prompts:
+            status = "follow_up" if self[target].messages else "new"
+            if target in ancestors:
+                status = "cycle"
+            elif self[target].recovery != "none":
+                status = "busy"
+            record(target, "request", status)
+            if status in {"cycle", "busy"}:
+                raise StopRun(status)
+
+        if context.current is None or not await context.current():
+            raise StopRun("revoked")
+        # The sender retains its exclusive conversation, but no worker slot.
+        slot = assignment.slot
+        await slot.aclose()
+        remaining = (
+            None if context.deadline is None else context.deadline - perf_counter()
+        )
+        requests = {
+            target: (
+                Assignment(
+                    self[target],
+                    sender=name,
+                    parent=context,
+                    observer=assignment.observer,
+                ),
+                message,
+            )
+            for target, message in prompts.items()
+        }
+        results = await self._decide(requests, remaining)
+        for target, result in results.items():
+            record(target, "response", result.reason)
+        for result in results.values():
+            if not result.completed or not result.committed:
+                raise StopRun(result.reason)
+        if self._team._pool:
+            try:
+                await slot.enter_async_context(self._team._pool.slot(name))
+            except asyncio.QueueFull:
+                raise StopRun("queue_full") from None
+        return json.dumps({n: r.text for n, r in results.items()}, ensure_ascii=False)
+
+    async def _decide(
+        self,
+        requests: dict[str, tuple[Assignment, str]],
+        timeout: float | None,
+        check: Callable[[AgentResult], str | None] | None = None,
+    ) -> dict[str, AgentResult]:
+        blocker = None
+
+        def approve(name: str, result: AgentResult) -> bool | None:
+            nonlocal blocker
+            if not result.completed:
+                return None
+            if requests[name][0].failures:
+                return False
+            if check is not None:
+                blocker = check(result)
+                if blocker is not None:
+                    if iscoroutine(blocker):
+                        blocker.close()
+                    if not isinstance(blocker, str) or not blocker.strip():
+                        raise TypeError("check must return None or a nonempty reason")
+                    return False
+            return None
+
+        results = await self._team._collect(requests, timeout, approve)
+        for name, result in results.items():
+            if result.reason == "rejected":
+                results[name] = replace(
+                    result,
+                    reason="blocked" if blocker else "tool_failed",
+                    phase="validate",
+                    text=blocker or "",
+                )
+        return results
+
+    async def run(
+        self,
+        message: str,
+        *,
+        check: Callable[[AgentResult], str | None] | None = None,
+        on_event: Callable[[Event], None] | None = None,
+    ) -> AgentResult:
+        """Submit a goal. A synchronous check may return a safe blocking reason."""
+        if any(s.recovery != "none" for s in self._sessions.values()):
+            raise RuntimeError("Team busy or waiting for recovery")
+        name = self._team._leader
+        leader = Assignment(self[name], observer=on_event)
+        reason = "failed"
+        try:
+            with self.shared.active() as left:
+                results = await self._decide({name: (leader, message)}, left, check)
+            result = results[name]
+            reason = result.reason
+            return result
+        except asyncio.CancelledError:
+            reason = "cancelled"
+            raise
+        finally:
+            leader.report(
+                Event(
+                    "team_end",
+                    self.shared.rounds,
+                    status=reason,
+                    tokens=self.shared.tokens,
+                    calls=self.shared.calls,
+                ),
+            )

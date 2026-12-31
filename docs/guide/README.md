@@ -2,12 +2,13 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-适用版本为 `yawn-agent 0.7.0rc7`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+本文使用本地候选 0.7.0rc7。自主协作随本次工作树构建，rc5 不含新入口。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
-**第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。每个 Python 代码块都是完整脚本，可以单独保存成 `demo.py` 运行。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
+**第一次用**，从[安装](#安装)和[第一支团队](#第一支团队)开始。需要了解单个成员的执行方式时再看[第一次对话](#第一次对话)。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
 | 我想做什么 | 从哪里开始 |
 | --- | --- |
+| 把目标交给成员，自主分工、退修并复核 | [第一支团队](#第一支团队) · [从旧代码迁移](../releases/team-migration.md) |
 | 让助手记住上次对话，临时附上资料 | [管理会话和上下文](#管理会话和上下文) |
 | 让模型查库存，限制能查的商品 | [让模型调用工具](#让模型调用工具) |
 | 取得可以直接交给 Python 使用的对象 | [结构化回答和自动纠错](#结构化回答和自动纠错) |
@@ -21,17 +22,59 @@
 
 ## 安装
 
-下面的 PowerShell 命令使用 `uv` 创建独立环境。将本地候选的核心 wheel 复制到当前目录下的 `dist` 文件夹。全程使用同一个 PowerShell 窗口，无需激活环境。
+从当前源码仓库根目录打开 PowerShell，用 `uv` 创建独立环境。下面的命令只安装核心库。示例默认离线，构建工具未缓存时安装过程可能需要联网。
 
 ```powershell
-$dist = '.\dist'
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
-uv pip install --python $python "$dist\yawn_agent-0.7.0rc7-py3-none-any.whl"
-& $python -I -c "from importlib.metadata import version; print(version('yawn-agent'))"
+uv pip install --python $python .
+& $python -I -c "import yawn_agent as y; print(y.__file__, y.Team.run)"
 ```
 
-看到 `0.7.0rc7` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
+## 第一支团队
+
+把下面的代码保存为仓库根目录的 `demo.py`，执行 `& $python -X utf8 demo.py`。离线模型来自[独立示例文件](../../examples/offline_team.py)，只给出模型回复和工具提案。这里让编辑验收一条通知，作者可以直接向资料员求证。
+
+```python
+import asyncio
+from yawn_agent import Agent, Team, tool
+from examples.offline_team import EditorialModel
+
+@tool
+def lookup() -> str:
+    """查询本馆周末排班。"""
+    return "9:00 至 17:00"
+
+source = Agent(name="资料员", instructions="只报告排班事实。", tools=[lookup], peers=[])
+writer = Agent(name="作者", instructions="撰稿并根据退稿意见修订。", peers=[source.name])
+editor = Agent(name="编辑", instructions="审稿，时间缺失就退修。", peers=[writer.name])
+team = Team(model=EditorialModel(), members=[editor, writer, source], leader=editor)
+
+def trace(event):
+    if event.kind == "request":
+        print(event.member, "→", event.target, event.status)
+
+result = asyncio.run(team.run("写一条周末开馆通知。", on_event=trace))
+print(result.reason, result.text)
+```
+
+```text
+编辑 → 作者 new
+编辑 → 作者 follow_up
+作者 → 资料员 new
+stop 周末开放时间为9:00 至 17:00。
+```
+
+`peers` 只规定可以联系谁。空列表禁止主动求助，省略时可以联系同队其他人。添加一位成员时，将它加入 `members`，并将它的名字加入需要联系它的成员的 `peers`。可用 `description` 公开说明能力，私有指令留在 `instructions`。模型根据工具目录决定何时向谁提问。离线模型的决策是预设的，换成自己的 `Model` 即可尝试其他任务。给个别成员指定 `model=` 可以覆盖默认模型。
+
+每次 `team.run` 从空白会话开始。连续追问同一项目时保留 `thread = team.session()`，再调用 `await thread.run(...)`。写工具也使用显式会话，方便审批和对账。只要答复时读 `result.text`，正式交付前检查 `result.completed` 和 `result.committed`。可选 `check` 接收负责人候选结果，返回 `None` 通过，返回非空原因则得到 `blocked`。出现执行错误时查看 `reason` 和 [事件](../api/team.md#teamsessionrun)。普通模型回复不能证明业务条件已满足。
+
+```powershell
+& $python -X utf8 examples/editorial.py
+& $python -X utf8 examples/level.py
+```
+
+[通知示例](../../examples/editorial.py)要求真实查询排班后才能验收。[潮闸示例](../../examples/level.py)让程序和试玩并行评估，工期缩短后程序自行向美术核验资源。尝试把 `asset` 设为空字符串，或调整 `reuse`。最终结果会核对实际报价、试玩结论和工期。使用 `Structured` 限制美术只能交付布尔结论，资源编号保留在美术会话中。
 
 ## 第一次对话
 
@@ -73,31 +116,29 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。将配套的 yawn-agent-inference 0.7.0rc4 和 yawn-inference 0.1.15 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
+这一步可选。下面假定同级目录有 `yawn-inference` 的 0.1.15 源码。也可以把第一个路径换成对应的 wheel。使用仓库内的适配器源码以取得 `openai_model`。
 
 ```powershell
-uv pip install --python $python "$dist\yawn_inference-0.1.15-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc4-py3-none-any.whl"
+uv pip install --python $python ../yawn-inference ./integrations/yawn-agent-inference
 ```
 
 从应用配置或密钥服务提供三个环境变量。`YAWN_DEMO_MODEL` 是模型名，`YAWN_DEMO_URL` 是兼容服务的 API 基础地址，例如 `https://example.invalid/v1` 这样的格式，`YAWN_DEMO_KEY` 是访问密钥。不要把密钥写进源码、消息、工具参数或日志。
 
-**下面的脚本会向你指定的服务发送内容，可能产生费用。** 默认使用 Chat Completions 协议。服务要求 Responses 协议时，在 `Route` 中显式传 `api="responses"`。
+**下面的脚本会向你指定的服务发送内容，可能产生费用。** 默认使用 Chat Completions 协议。服务要求 Responses 协议时，在 `openai_model` 中显式传 `api="responses"`。
 
 ```python
 import asyncio
 import os
 from yawn_agent import Agent, Budget
-from yawn_agent_inference import InferenceModel
-from yawn_inference import Client, Route
+from yawn_agent_inference import openai_model
 
 async def main():
-    route = Route(
-        model=os.environ["YAWN_DEMO_MODEL"],
+    async with openai_model(
+        os.environ["YAWN_DEMO_MODEL"],
         base_url=os.environ["YAWN_DEMO_URL"],
-        key=os.environ["YAWN_DEMO_KEY"],
-    )
-    async with Client({"default": route}) as client:
-        agent = Agent(InferenceModel(client), instructions="用简短中文回答。")
+        api_key=os.environ["YAWN_DEMO_KEY"],
+    ) as model:
+        agent = Agent(model, instructions="用简短中文回答。")
         chat = agent.session()
         result = await chat.run(
             "一句话解释什么是协程。",
@@ -108,7 +149,7 @@ async def main():
 asyncio.run(main())
 ```
 
-长期运行的应用可以在启动时创建客户端，在应用关闭时退出上下文。复用客户端和 Agent，每段对话单独创建会话。客户端必须在所有使用它的任务结束后再关闭。
+团队接入时，在同一个上下文内将第一节的 `EditorialModel()` 换成 `model`，在 `async main()` 内用 `await team.run(...)`。外部传入的模型由其创建者负责关闭。长期运行的应用可以在启动时创建客户端，在应用关闭时退出上下文。复用客户端和 Agent，每段对话单独创建会话。客户端必须在所有使用它的任务结束后再关闭。
 
 已有自己的模型客户端时，只需实现第一节的 `complete` 接口。按照 `request.messages` 的顺序发送消息，使用本次 `request.tools`，遵守输出上限。排队后和每次重试前重新检查可选的 `await request.current()`，失去授权就停止发送。通过 `Reply` 或 `ModelError` 上报本次调用中所有尝试的实际用量。未获得的计数保留 `None`。完整的翻译示例见[推理适配器](../../integrations/yawn-agent-inference/README.md)。
 
@@ -521,7 +562,7 @@ asyncio.run(main())
 
 ## 多成员协作
 
-一个 `Team` 包含多份独立会话。下面让仓库和客服各自审核一笔预订。假设客服拿到的报价版本已经过期，应用只接受仓库的决定。两次推理都应计费。
+如果业务明确要求收集指定席位的决定，使用 `Team(sessions)` 直接编排。下面让仓库和客服各自审核一笔预订。假设客服拿到的报价版本已经过期，应用只接受仓库的决定。两次推理都应计费。
 
 ```python
 import asyncio

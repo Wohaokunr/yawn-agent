@@ -2,15 +2,47 @@
 
 [项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
-`Team` 协调具备独立会话的长期成员。`WorkerPool` 控制运行容量。已有任务表和业务依赖的宿主可单独使用 `ready_tasks` 与 `run_team`。本页的 `K` 表示可哈希的成员或作业键。
+`Team(members=..., leader=...)` 让成员自主协作。已有会话和明确发言顺序时可用 `Team(sessions)`。两者都通过 `collect` 和同一个 `AgentRun` 执行。`WorkerPool` 控制运行容量。已有任务表和业务依赖的宿主可单独使用 `ready_tasks` 与 `run_team`。本页的 `K` 表示可哈希的成员或作业键。
 
 ## Team
 
-[源码](../../src/yawn_agent/team.py#L194)
+[源码](../../src/yawn_agent/team.py#L203)
 
 ```text
-Team(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None)
+Team(
+    sessions: Mapping[K, AgentSession] | None = None, *,
+    members: Sequence[Agent] | None = None, leader: Agent | None = None,
+    model: Model | None = None, budget: Budget | None = None,
+    pool: WorkerPool | None = None,
+)
 ```
+
+传入 `members` 时，`leader` 必须是列表中的同一个 [Agent](core.md#agent) 对象。所有成员均需命名，不能重名。成员自己的模型优先，缺省使用团队 `model`。两者都没有、同名工具占用 `ask_team`、协作范围包含未知成员或自己时抛出 `ValueError`。模型和业务工具由应用持有，团队不会关闭借入的连接。
+
+`budget` 是整个目标的共享上限，默认 `Budget(rounds=32, tool_calls=64, seconds=120)`。每次发起成员任务还受自己的 `Agent.budget` 限制。每次 `ask_team` 计一次工具调用，被委派成员的推理和业务工具另计。重试、返工及结构化修复也消耗预算。提供自定义 `Budget` 会替换团队默认值，需要总时限时请显式传入 `seconds`。可复用同一个 `pool` 控制多个任务的并发。
+
+### Team.run
+
+```text
+async Team.run(
+    message: str, *, check: Callable[[AgentResult], str | None] | None = None,
+    on_event: Callable[[Event], None] | None = None,
+) -> AgentResult
+```
+
+提交一个新目标。每次创建独立的 [TeamSession](#teamsession-1)，并发调用不会共享对话或用量。返回负责人最终结果。参数和结束原因见 [TeamSession.run](#teamsessionrun)。涉及写工具时必须保留显式会话，否则本方法在执行前抛出 `ValueError`。旧式会话映射不支持此方法。
+
+### Team.session
+
+```text
+Team.session() -> TeamSession
+```
+
+用团队定义创建可保留的会话。需要追问、查看待办或写入对账时使用。成员的业务工具闭包和模型不会被复制，调用方应按身份隔离私有外部状态。
+
+### 显式会话映射
+
+`sessions` 与 `members`、`leader`、`model`、`budget` 不能混用。以下索引、迭代、增删、广播、收集和快照操作针对 `Team(sessions)`。使用成员定义时，由团队在新会话内负责这些成员的调度。
 
 `sessions` 是名称到独立绑定会话的映射。重复使用同一会话、未绑定会话或同一共享账户 ID 的不同实例会抛出 `ValueError`。`pool` 可选，不配置时宿主应限制批量规模。
 
@@ -94,9 +126,53 @@ Team.snapshot(*, only: Iterable[K] | None = None) -> dict[K, dict[str, Any]]
 
 默认导出全部成员，也可用 `only=[name]` 在提交回调内导出变动席位。未决席位不能作为已经完成的决定导出。各会话须满足 [AgentSession.snapshot](core.md#agentsessionsnapshot) 的要求。共享账户及待办检查点单独存储。
 
+## TeamSession
+
+[源码](../../src/yawn_agent/team.py#L498)
+
+```text
+TeamSession(team: Team)
+```
+
+通常通过 `thread = team.session()` 创建。`thread.shared` 是这段协作唯一的 [SharedBudget](runtime.md#sharedbudget)。受信任的宿主可用 `thread[name]` 取得成员的 [AgentSession](core.md#agentsession-1)。同一会话上的后续目标会延续该成员的历史和共享账本。不要把宿主可读的私有会话直接交给其他成员。
+
+### TeamSession.run
+
+```text
+async TeamSession.run(
+    message: str, *, check: Callable[[AgentResult], str | None] | None = None,
+    on_event: Callable[[Event], None] | None = None,
+) -> AgentResult
+```
+
+一次只运行一个目标。已有运行或成员待办时抛出 `RuntimeError`。成员可以在任意一轮提出下列工具调用。模型只看到当前成员获准联系的目标枚举和公开的 `description`。没有可联系对象时不提供该工具。
+
+```json
+{"tasks":[{"to":"成本","task":"估算工时"},{"to":"体验","task":"复核取舍"}]}
+```
+
+一批中每位接收者只能出现一次。只传递各自的 `task`，可并行执行。调用者按成员名收到 JSON 对象，值是对应成员通过校验的最终文本，结构化文本仍是字符串。下一次请求同一成员时复用其会话。独立调用多个 `ask_team` 时按工具顺序执行。内部工具也经过原有参数校验、预算和投影。使用自定义 `project` 时保留希望模型看到的协作结果。
+
+不会自动转发系统指令、其他人的消息、工具目录、原始回填或凭据。模型仍可能主动复述它看到的内容。涉及敏感数据时，先投影工具输出，再用 `Structured` 和 Python 规则约束允许交付的字段。队友的提问不改变接收者的权限。
+
+- `check` 同步接收负责人通过结构校验、尚未正式接纳的结果。返回 `None` 接受，返回非空字符串则撤回负责人本轮历史并以该字符串解释阻碍。其他返回值抛出 `TypeError`。检查不会撤销已完成的成员任务、实际写入或消耗。需要模型修复字段时用 `Structured.validate`。
+- `on_event` 同步接收 [Event](runtime.md#event)。`request` 标记 `new`、`follow_up`、`cycle` 或 `busy`，`response` 带回成员结束原因。`tool_done` 记录工具状态。`end` 只代表一次成员运行结束，团队结论看 `team_end` 或返回值。负责人结果里的计量只属于负责人。
+- 正在等人的成员保留会话独占权并交还工作名额。返回后重新申请名额。等待链上的反向请求以 `cycle` 停止，另一分支正在使用的成员返回 `busy`，不会排队互等。
+
+| 观察到的结果 | 宿主处理 |
+| --- | --- |
+| `stop`，`completed` 和 `committed` 为真 | 读 `text` 或 `require()`。仅保证已配置的校验通过 |
+| `blocked` | 业务未达标。读 `text` 中的阻碍，`value` 为空 |
+| `invalid_calls`、`invalid_output`、`tool_failed` | 检查授权范围、参数、结构校验或失败工具。工具失败后需同名、同规范化参数的调用成功才算重试解决 |
+| `cycle`、`busy`、`queue_full`、`budget`、`timeout`、`unavailable` 等 | 任一依赖未完成则停止，不交付部分成果。按事件定位失败成员 |
+| `waiting`、`unknown` 等 | 查看相关成员的 `recovery` 和检查点。审批或对账由宿主负责，队友不能代签 |
+| 外部取消、未分类异常 | 先取消并等待子任务清理，再向调用方传播。检查未决写入，不能假设外部操作已撤销 |
+
+显式会话支持通过 `await thread[name].resume(answers)` 继续该成员的待办。已退出的上层等待链不会自动重建。宿主核对成员交付后再决定如何继续，不能重新派发已完成的写入。需要跨进程恢复完整流程时，继续使用宿主事务和[显式检查点](recovery.md)。
+
 ## WorkerPool
 
-[源码](../../src/yawn_agent/team.py#L41)
+[源码](../../src/yawn_agent/team.py#L50)
 
 ```text
 WorkerPool(limits: Callable[[], tuple[int, int]], *, max_waiting: int | None = None)
@@ -114,7 +190,7 @@ WorkerPool.slot(key: Hashable) -> AsyncContextManager[None]
 
 ## ready_tasks
 
-[源码](../../src/yawn_agent/team.py#L127)
+[源码](../../src/yawn_agent/team.py#L136)
 
 ```text
 ready_tasks(
@@ -129,7 +205,7 @@ ready_tasks(
 
 ## run_team
 
-[源码](../../src/yawn_agent/team.py#L146)
+[源码](../../src/yawn_agent/team.py#L155)
 
 ```text
 async run_team(
@@ -171,4 +247,4 @@ async run_blocking(function: Callable[P, T], /, *args: P.args, **kwargs: P.kwarg
 
 ## 验证依据
 
-[成员生命周期和调度](../../tests/test_team.py) · [多角色审核](../../tests/test_team_review.py) · [狼人杀恢复](../../tests/test_werewolf.py)
+[自主协作](../../tests/test_collaboration.py) · [成员生命周期和调度](../../tests/test_team.py) · [多角色审核](../../tests/test_team_review.py) · [狼人杀恢复](../../tests/test_werewolf.py)

@@ -10,7 +10,7 @@
 
 ```text
 Agent(
-    model: Model,
+    model: Model | None = None,
     tools: Sequence[Tool] = (),
     budget: Budget = Budget(),
     instructions: str = '',
@@ -19,6 +19,7 @@ Agent(
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None,
     project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None,
     output: Structured[T] | type[T] | None = None,
+    *, name: str = '', description: str = '', peers: Sequence[str] | None = None,
 )
 ```
 
@@ -26,7 +27,10 @@ Agent(
 
 | 参数及同名属性 | 语义 |
 | --- | --- |
-| `model` | 实现异步 [Model](model.md#model) 协议。由应用管理连接生命周期 |
+| `model` | 实现异步 [Model](model.md#model) 协议。缺省继承团队模型。单独运行或创建会话时必须已配置。由应用管理连接生命周期 |
+| `name` | 成员在团队内唯一的名称，不能有首尾空白。独立运行时可省略 |
+| `description` | 可公开给获准联系本成员的队友的能力说明。不会自动复制 `instructions` |
+| `peers` | 可主动联系的成员名序列。省略时允许同队其他成员，空序列禁止主动委派。授权有方向，不能指定自己。详见[团队](team.md#team) |
 | `tools` | 有序工具集合。未指定分组的工具默认启用，仍受会话和运行允许名单限制 |
 | `budget` | 新任务默认上限，参见[预算](runtime.md#budget) |
 | `instructions` | 非空时构造固定系统消息，置于模型请求前缀 |
@@ -35,6 +39,14 @@ Agent(
 | `context` | 每轮异步获取附加消息。接收当轮条件，返回消息元组 |
 | `project` | 接收规范化调用和工具结果，返回文本或产生文本的可等待对象。支持本地与外部结果。异步等待后重新检查授权。投影失败不撤销已成功的写入 |
 | `output` | 可信 dataclass 类型或 `Structured`。指定类型时自动构造对应约束 |
+
+### Agent.run
+
+```text
+async Agent.run(message: Message | str) -> AgentResult[T]
+```
+
+在新会话执行一次独立任务，不继承之前的历史。使用带写入或确认的工具时需保留 `chat = agent.session()` 并调用 `await chat.run(message)`，以便处理取消后的检查点。一次性入口遇到写工具会在执行前抛出 `ValueError`。
 
 ### Agent.session
 

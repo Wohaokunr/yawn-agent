@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .budget import SharedBudget
     from .checkpoint import Checkpoint, Wait
     from .context import ContextWindow
-    from .engine import AgentRound
+    from .engine import AgentResult, AgentRound
     from .events import Event
     from .model import Model, ToolCall, ToolSpec
     from .tools import Invocation, Tool, ToolOutput
@@ -28,7 +28,7 @@ T = TypeVar("T")
 
 @dataclass(frozen=True, slots=True)
 class Agent(Generic[T]):
-    model: Model
+    model: Model | None = None
     tools: Sequence[Tool] = ()
     budget: Budget = field(default_factory=Budget)
 
@@ -39,11 +39,18 @@ class Agent(Generic[T]):
     project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None
 
     output: Structured[T] | type[T] | None = None
+    name: str = field(default="", kw_only=True)
+    description: str = field(default="", kw_only=True)
+    peers: Sequence[str] | None = field(default=None, kw_only=True)
     _prefix: tuple[Message, ...] = field(init=False, repr=False, compare=False)
     _specs: tuple[ToolSpec, ...] = field(init=False, repr=False, compare=False)
     _default_tools: dict[str, Tool] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.peers is not None:
+            if isinstance(self.peers, (str, bytes)):
+                raise TypeError("Pass a sequence of peer names")
+            object.__setattr__(self, "peers", tuple(dict.fromkeys(self.peers)))
         object.__setattr__(self, "tools", tuple(self.tools))
         object.__setattr__(
             self, "_default_tools", {t.spec.name: t for t in self.tools if not t.group}
@@ -60,6 +67,12 @@ class Agent(Generic[T]):
             object.__setattr__(self, "output", Structured(self.output))
         if len({item.spec.name for item in self.tools}) != len(self.tools):
             raise ValueError("Duplicate tool definition")
+
+    async def run(self, message: Message | str) -> AgentResult[T]:
+        """Start one isolated task. Use session() for follow-ups or recovery."""
+        if any(t.writes for t in self.tools):
+            raise ValueError("Keep agent.session() to recover or reconcile writes")
+        return await self.session().run(message)
 
     def session(
         self,
@@ -78,6 +91,8 @@ class Agent(Generic[T]):
         snapshot: dict[str, Any] | None = None,
     ) -> AgentSession[T]:
         """Bind the reusable definition and host checks once for a conversation."""
+        if self.model is None:
+            raise ValueError("Provide a model on the agent or run it in a team")
         agent = self
         if snapshot is not None:
             if (

@@ -12,6 +12,7 @@ from yawn_agent import (
     Message,
     ModelRequest,
     Reply,
+    Team,
     Tool,
     ToolCall,
     ToolSpec,
@@ -35,6 +36,15 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ref = weakref.ref(model)
         self.assertEqual((await Agent(model).session().run("hello")).text, "done")
         del model
+        self.assertIsNone(ref())
+
+        model = Offline()
+        ref = weakref.ref(model)
+        lead, peer = Agent(name="A"), Agent(name="B")
+        team = Team(model=model, members=[lead, peer], leader=lead)
+        self.assertEqual((await team.run("hello")).text, "done")
+        del team, model
+        await asyncio.sleep(0)
         self.assertIsNone(ref())
 
     async def test_sessions_and_reuse(self):

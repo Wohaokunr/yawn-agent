@@ -20,6 +20,20 @@ One protocol exception applies without a token cap. If the endpoint retries an u
 
 `provider_reply` accepts an agent `Reply`, an inference `Completion` or an external provider message. Only external messages need decoding. If an external message has invalid tool calls, the returned failure still carries the reported token count. Incomplete results discard tool calls and private replay state.
 
+## OpenAI-compatible connections in the source tree
+
+```python
+from yawn_agent_inference import openai_model
+from yawn_agent import Team
+
+
+async def review(model_name, api_key, members, lead, goal):
+    async with openai_model(model_name, api_key=api_key) as model:
+        return await Team(model=model, members=members, leader=lead).run(goal)
+```
+
+`openai_model(model, *, api_key, base_url="https://api.openai.com/v1", api="chat")` yields an `InferenceModel`. Pass `api="responses"` for the Responses protocol. The context owns the client and closes it on exit, including exceptional exits. Await all users inside the block. Applications with an existing client can still pass `InferenceModel(client)` and keep ownership. The helper does not read credentials from the environment.
+
 ## Streaming
 
 Supplying an async `on_text` callback to `AgentRun` requests streaming automatically. The callback receives provisional text only. A malformed stream, cancellation or refusal can still invalidate the final answer. YawnInference collects and closes the stream. Tools run only after the stream finishes. Native tool continuations are automatic and scoped by YawnInference. For a custom Chat endpoint explicitly requiring unbound reasoning text, `include_reasoning=True` remains opt-in. For multiple related runs, a private in-memory `AgentSession(retain_continuations=True)` also preserves final text turns. Keep the default for durable or shared history.

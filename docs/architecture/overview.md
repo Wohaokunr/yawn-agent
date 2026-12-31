@@ -24,7 +24,11 @@ flowchart TB
     Host --> Plan["RunPlan 原生协议"]
     Session --> Run["AgentRun 单次执行"]
     Plan --> Run
-    Team["Team 成员协调"] --> Session
+    Host --> Roster["Team 成员定义"]
+    Roster --> Thread["TeamSession 任务范围"]
+    Thread --> Team["Team._collect 成员调度"]
+    Team --> Decision["预留与候选决定"]
+    Decision --> Session
     Team --> Pool["WorkerPool 容量限制"]
     Run --> Budget["本任务计量 / SharedBudget"]
     Run --> Round["AgentRound 单轮条件"]
@@ -32,6 +36,7 @@ flowchart TB
     Model --> Reply["Reply"]
     Reply --> Batch["提案预检与工具批次"]
     Batch --> Tool["工具函数或宿主派发"]
+    Tool -->|ask_team| Thread
     Tool --> Replay["有序回填"]
     Replay --> Round
     Run --> Log["Transcript 未提交增量"]
@@ -65,6 +70,7 @@ flowchart TB
 | [results.py](../../src/yawn_agent/results.py) | 大文本外置、授权检查和分段检索 | 文件存储与会话历史分离 |
 | [events.py](../../src/yawn_agent/events.py) | 事件、流消费、干预回执 | 进程内观察和协调 |
 | [checkpoint.py](../../src/yawn_agent/checkpoint.py) | 审批、写入凭据、可恢复状态及序列化 | 不持久化客户端、回调或供应商私有续接对象 |
+| [collaboration.py](../../src/yawn_agent/collaboration.py) | 成员声明、通信范围、协作工具和单次指派失败记录 | 只分发获准请求和接纳后的结果，沿用原有的收集与提交协议 |
 | [team.py](../../src/yawn_agent/team.py) | 成员身份、分批调度、名额交还和结果收集 | 各成员独立提交，宿主管理跨成员事务 |
 
 ## 依赖方向
@@ -86,6 +92,8 @@ flowchart LR
     budget --> tools
     budget --> engine
     engine --> model
+    team --> collaboration
+    collaboration --> tools
     team --> session
     team --> concurrency
 ```
@@ -113,7 +121,8 @@ flowchart LR
 | `AgentResult` | 一次运行的返回值 | 由运行或团队生成，宿主按需留存 | 结束原因、提交状态、可见内容、累计消耗 |
 | `Checkpoint` | 未决任务的一次可领取版本 | 运行生成，恢复、对账或放弃时消费 | 配对历史、待办、写入凭据、预算和绑定条件 |
 | `SharedBudget` | 一组相关任务 | 宿主创建或恢复一次，相关运行共享 | 已用轮次、工具额度、总用量、活跃时间 |
-| `Team` | 一组有明确身份的成员 | 宿主维护成员关系 | 独立会话映射与在途收集状态 |
+| `Team` | 一份可复用的成员定义或一组绑定会话 | 宿主维护成员关系 | 模型、成员范围、上限或独立会话映射 |
+| `TeamSession` | 一个目标及显式追问 | 团队创建，宿主可保留 | 独立成员历史和共享账本。单次委派关系只在 Assignment 预留期间存在 |
 
 `Agent`、`AgentRound`、`AgentResult` 等冻结数据类限制字段重新赋值，其引用的客户端、回调闭包和业务对象仍可能可变。框架没有为这些外部对象提供跨线程同步或深度隔离。
 

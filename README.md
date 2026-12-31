@@ -6,6 +6,23 @@ YawnAgent 使用 Python 标准库执行异步模型请求、工具调用和可�
 
 本版沿用检查点格式 3。会话领取任务，批次结算工具，预算账本记录消耗。原生宿主用 `Window.start` 统计裁剪，待答通过 `session.resume(answers)` 接管。参见[迁移说明](docs/releases/0.7.0rc7/migration.md)与[执行时序](docs/architecture/lifecycle.md)。
 
+## 从源码运行自主协作
+
+在仓库根目录执行 `uv venv .venv` 和 `uv pip install .`，然后运行 `.venv\Scripts\python.exe examples\level.py`。无需密钥。用 [通知审稿](examples/editorial.py) 看一个更短的例子。
+
+```python
+from yawn_agent import Agent, Team
+
+async def review(model, lookup, goal):
+    source = Agent(name="资料员", tools=[lookup], instructions="核对来源。", peers=[])
+    writer = Agent(name="作者", instructions="写作并按意见修订。", peers=[source.name])
+    editor = Agent(name="编辑", instructions="审稿并验收。", peers=[writer.name])
+    team = Team(model=model, members=[editor, writer, source], leader=editor)
+    return await team.run(goal)
+```
+
+`lookup` 是用 `@tool` 注册的业务工具。模型可以请求一人或多人协助。每次 `team.run` 隔离会话，显式复用 `team.session()` 才延续历史。业务规则可用 `check` 和 `Structured` 验收。[快速上手](docs/guide/README.md#第一支团队) · [团队 API](docs/api/team.md) · [从 rc5 迁移](docs/releases/team-migration.md)。上述入口需要本次源码构建的包。
+
 Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. Bind one conversation with `session = agent.session()` and use `await session.run("Hello")` for each new task. `session.turn()` creates an addressable single-use `AgentRun` for streaming, steering and delegation. Explicit `AgentRun(agent, session)` remains supported. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
 
 ## One offline turn

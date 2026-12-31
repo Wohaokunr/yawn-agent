@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from yawn_agent import ModelError, Reply, ToolCall
 from yawn_inference import (
+    Client,
     Completion,
     Endpoint,
     InferenceError,
     Request,
+    Route,
     assistant_payload,
     classify_llm_error,
     collect_stream,
@@ -19,8 +22,9 @@ from yawn_inference import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from yawn_agent import Media, Message, ModelRequest
-    from yawn_inference import Client
 
 
 def _media(part: Media) -> dict[str, Any]:
@@ -236,10 +240,25 @@ class InferenceModel:
             ) from None
 
 
+@asynccontextmanager
+async def openai_model(
+    model: str,
+    *,
+    api_key: str,
+    base_url: str = "https://api.openai.com/v1",
+    api: Literal["chat", "responses"] = "chat",
+) -> AsyncIterator[InferenceModel]:
+    """Own one OpenAI-compatible connection for the enclosing block."""
+    route = Route(model, base_url, api_key, api=api)
+    async with Client({"default": route}) as client:
+        yield InferenceModel(client)
+
+
 __all__ = [
     "InferenceModel",
     "UsageFields",
     "assistant_message",
+    "openai_model",
     "provider_reply",
     "replay_batch",
     "reply",

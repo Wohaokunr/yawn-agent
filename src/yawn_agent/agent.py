@@ -114,6 +114,8 @@ class AgentRun(Generic[T]):
         if isinstance(self.agent, RunPlan):
             self._selection = Selection()
         else:
+            if self.agent.model is None:
+                raise ValueError("Provide a model on the agent or run it in a team")
             contract = _output if _output is not None else self.agent.output
             self._contract = (
                 Structured(contract) if isinstance(contract, type) else contract
@@ -618,7 +620,7 @@ class AgentRun(Generic[T]):
         report: Reply | ModelError | None = None
         try:
             if not isinstance(self.agent, RunPlan):
-                assert request is not None
+                assert request is not None and self.agent.model is not None
                 report = await self.agent.model.complete(request)
             else:
                 report = await self.agent.complete(step)

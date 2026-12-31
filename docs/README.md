@@ -1,8 +1,10 @@
 # YawnAgent 中文项目文档
 
-**核心版本**　`0.7.0rc7`　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
+**本地候选** `0.7.0rc7`　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
 
 YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记忆、审批恢复和多成员协作能力。应用通过模型协议连接推理实现，并负责业务身份、持久化和最终交付。
+
+先运行[第一支团队](guide/README.md#第一支团队)，再看[自主协作迁移](releases/team-migration.md)。新接口需要从本次源码安装。
 
 ## 使用与设计
 
@@ -26,14 +28,14 @@ rc5 的[工程验收](releases/0.7.0rc5/review.md)、[故障注入矩阵](releas
 | [工具执行](api/tools.md) | `tool`、`Tool`、`Invocation`、`ToolContext`、`ToolOutput`、`ReadCache` |
 | [上下文与存储](api/context.md) | `ContextWindow`、`Results`、`anchored_window`、`compact_tools` |
 | [审批与恢复](api/recovery.md) | `Wait`、`Pending`、`WriteReceipt`、`Checkpoint` |
-| [协作与并发](api/team.md) | `Team`、`WorkerPool`、`ready_tasks`、`run_team` |
+| [协作与并发](api/team.md) | `Team`、`TeamSession`、`WorkerPool`、`ready_tasks`、`run_team` |
 | [宿主扩展](api/host.md) | `RunPlan`、原生消息回填、参数解析与规范化 |
 
 ## 可选集成
 
 | 组件 | 适用范围 |
 | --- | --- |
-| [yawn-agent-inference](../integrations/yawn-agent-inference/README.md) | 由适配器 `0.7.0rc3` 连接 `yawn-inference 0.1.15`，支持模型请求、流、计量与原生协议 |
+| [yawn-agent-inference](../integrations/yawn-agent-inference/README.md) | 仓内适配器提供 `openai_model`，连接 `yawn-inference 0.1.15`，支持模型请求、流、计量与原生协议 |
 | [yawn-agent-mcp](../integrations/yawn-agent-mcp/README.md) | 可选的本地标准输入输出工具客户端 |
 
 ## 工程资料

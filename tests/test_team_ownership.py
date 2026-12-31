@@ -31,6 +31,25 @@ class TeamOwnership(IsolatedAsyncioTestCase):
         fresh = await team.collect({"A": "next"})
         self.assertEqual(fresh["A"].text, "new")
 
+    async def test_goal_observer_only_receives_assigned_members(self):
+        events = []
+        other = AsyncMock()
+        other.complete.return_value = Reply("independent")
+
+        async def answer(request):
+            manual = await thread["B"].run("host-owned task")
+            self.assertEqual(manual.text, "independent")
+            return Reply("done")
+
+        lead = Agent(AsyncMock(complete=answer), name="A", peers=[])
+        peer = Agent(other, name="B", peers=[])
+        thread = Team(members=[lead, peer], leader=lead).session()
+        result = await thread.run("goal", on_event=events.append)
+        self.assertTrue(result.committed)
+        self.assertEqual({event.member for event in events}, {"A"})
+        self.assertEqual(events[-1].kind, "team_end")
+        self.assertEqual(thread.shared.rounds, 2)
+
     async def test_departure_during_notice_guard_stops_before_the_next_guard(self):
         agent = Agent(AsyncMock())
         other = AsyncMock(return_value=True)
