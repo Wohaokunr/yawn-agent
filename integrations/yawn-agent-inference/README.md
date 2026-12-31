@@ -1,5 +1,7 @@
 # yawn-agent-inference
 
+[Release files](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) · [yawn-inference 0.1.14](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
+
 Model adapter from yawn-agent to yawn-inference.
 
 InferenceModel translates the public agent model port to the public inference client. The adapter supports text, links to images, audio, file references, tool calls and an optional streaming mode. Unsupported fields produce errors. Missing usage remains unknown. Routes only receive declared input modalities. Provider credentials belong in Client, never in an agent prompt.
@@ -24,7 +26,7 @@ Supplying an async `on_text` callback to `AgentRun` requests streaming automatic
 
 ## Local build
 
-Python 3.10 or newer is required. Install the matching yawn-agent and yawn-inference wheels first. This is an unpublished candidate. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/calculator.py`. Tests use the standard library and offline fixtures.
+Python 3.10 or newer is required. Install the matching yawn-agent and yawn-inference wheels first. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/calculator.py`. Tests use the standard library and offline fixtures.
 
 ## Example
 

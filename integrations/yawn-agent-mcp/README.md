@@ -1,5 +1,7 @@
 # yawn-agent-mcp 0.1.0rc1
 
+[下载核心和 MCP 扩展](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5)
+
 可选的本地工具客户端。仅依赖 `yawn-agent>=0.7.0rc1,<0.8`，支持 Python 3.10。核心、推理和 YawnBot 默认安装均不导入此包。
 
 ## 绑定
@@ -51,4 +53,4 @@ async def investigate(model, results, command, directory):
 
 ## 离线验收
 
-在已安装两个本地候选 wheel 的测试环境，从 yawn-agent 仓库根目录运行 `python -m pytest -q integrations/yawn-agent-mcp/tests/test_stdio.py`。用例通过隔离临时目录内自建的 stdio 服务运行同一份 20 MiB 调查流程，复用 `Results.query`。另有审批拒绝、撤权、变更、断线、取消和响应异常用例。测试独立比较目标文件内的操作次数，关闭后检查进程退出码。未连接任何外部 MCP 服务。
+在已安装核心和扩展 wheel 的测试环境，从 yawn-agent 仓库根目录运行 `python -m pytest -q integrations/yawn-agent-mcp/tests/test_stdio.py`。用例通过隔离临时目录内自建的 stdio 服务运行同一份 20 MiB 调查流程，复用 `Results.query`。另有审批拒绝、撤权、变更、断线、取消和响应异常用例。测试独立比较目标文件内的操作次数，关闭后检查进程退出码。未连接任何外部 MCP 服务。

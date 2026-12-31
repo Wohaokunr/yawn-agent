@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0rc5 — local candidate
+## 0.7.0rc5
 
 - Claim submitted answers before any interruptible recovery work. Checkpoint format 2 retains the unprocessed batch, protects raw external results and accounts for noncontiguous parallel starts.
 - Report live recovery actions, cumulative known usage, structured validation failures and run IDs. Share repeat handling across serial and parallel tools.

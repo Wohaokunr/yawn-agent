@@ -21,10 +21,10 @@
 
 ## 安装
 
-下面的 PowerShell 命令使用 `uv` 创建独立环境。假设你在源码仓库根目录，手里已有本地候选版 wheel。把 `$dist` 改成实际存放 wheel 的目录。全程使用同一个 PowerShell 窗口，无需激活环境。
+下面的 PowerShell 命令使用 `uv` 创建独立环境。从 [GitHub Release](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 下载核心 wheel 到当前目录下的 `dist` 文件夹。全程使用同一个 PowerShell 窗口，无需激活环境。
 
 ```powershell
-$dist = '..\yawn-wheels\0.7.0rc5\final'
+$dist = '.\dist'
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
 uv pip install --python $python "$dist\yawn_agent-0.7.0rc5-py3-none-any.whl"
@@ -73,7 +73,7 @@ stop True 1
 
 ## 接入模型服务
 
-这一步可选。使用配套的 `yawn-agent-inference 0.7.0rc3` 和 `yawn-inference 0.1.14`。安装时可能需要从包索引下载推理客户端的依赖。
+这一步可选。将配套的 [yawn-agent-inference 0.7.0rc3](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc5) 和 [yawn-inference 0.1.14](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14) 两个 wheel 放入同一个 `dist` 文件夹。安装时可能需要从包索引下载推理客户端的依赖。
 
 ```powershell
 uv pip install --python $python "$dist\yawn_inference-0.1.14-py3-none-any.whl" "$dist\yawn_agent_inference-0.7.0rc3-py3-none-any.whl"

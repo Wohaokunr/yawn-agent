@@ -12,6 +12,11 @@ readme = "README.md"
 requires-python = ">=3.10,<4"
 dependencies = ["yawn-agent>=0.7.0rc5,<0.8", "yawn-inference>=0.1.14,<0.2"]
 
+[project.urls]
+Repository = "https://github.com/Wohaokunr/yawn-agent"
+Documentation = "https://github.com/Wohaokunr/yawn-agent/blob/main/integrations/yawn-agent-inference/README.md"
+Issues = "https://github.com/Wohaokunr/yawn-agent/issues"
+
 [tool.uv.build-backend]
 source-include = ["CHANGELOG.md", "examples/*.py", "tests/*.py", "ORIGIN.md"]
 
