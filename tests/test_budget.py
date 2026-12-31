@@ -18,6 +18,17 @@ from yawn_agent import (
 
 
 class TaskBudgets(unittest.IsolatedAsyncioTestCase):
+    def test_budget_is_a_complete_grant_and_replace_changes_only_one_field(self):
+        from dataclasses import replace
+
+        original = Budget(rounds=20, batch=ToolLimits(parallel=8))
+        full = Budget(tokens=100).tightened(original)
+        self.assertEqual((full.rounds, full.batch.parallel), (8, 4))
+        narrowed = replace(original, tokens=100).tightened(original)
+        self.assertEqual(
+            (narrowed.rounds, narrowed.batch.parallel, narrowed.tokens), (20, 8, 100)
+        )
+
     async def test_partial_meter_never_funds_a_token_capped_retry(self):
         model = AsyncMock()
         model.complete.side_effect = [

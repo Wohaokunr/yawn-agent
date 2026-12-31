@@ -18,6 +18,62 @@ from yawn_agent import (
 
 
 class ResumeInterruptions(IsolatedAsyncioTestCase):
+    async def test_context_abort_after_admission_releases_session_and_input(self):
+        async def context(step):
+            raise OSError("source unavailable")
+
+        def observe(event):
+            if event.kind == "start":
+                pending.append(run.steer("extra"))
+
+        model, pending = AsyncMock(), []
+        session = Agent(model, context=context).session(on_event=observe)
+        run = session.turn()
+        with self.assertRaises(OSError):
+            await run.run("go")
+        self.assertEqual(
+            (run.result.rounds, run.result.calls, session.recovery), (0, 0, "none")
+        )
+        self.assertEqual(await pending[0].wait(), "unconsumed")
+        self.assertFalse(session.messages)
+        model.complete.assert_not_awaited()
+
+    async def test_host_replay_abort_keeps_cost_and_never_commits_or_publishes_evidence(
+        self,
+    ):
+        from yawn_agent import AgentRun, RunPlan, ToolOutput
+
+        model = AsyncMock(
+            return_value=Reply(
+                tool_calls=(ToolCall("x", "read", "{}"),), tokens=7, attempts=2
+            )
+        )
+        execute = AsyncMock(return_value=ToolOutput("evidence"))
+        replay = AsyncMock(side_effect=OSError("storage unavailable"))
+        run = AgentRun(
+            RunPlan(
+                complete=model, preflight=lambda _: True, execute=execute, replay=replay
+            )
+        )
+        with self.assertRaises(OSError):
+            await run.run()
+        self.assertEqual(
+            (
+                run.result.reason,
+                run.result.phase,
+                run.result.tokens,
+                run.result.attempts,
+            ),
+            ("failed", "replay", 7, 2),
+        )
+        self.assertFalse(
+            run.result.committed or run.session.messages or run.settled_tools
+        )
+        self.assertEqual(run.session.recovery, "none")
+        self.assertEqual(
+            (execute.await_count, replay.await_count, model.await_count), (1, 1, 1)
+        )
+
     async def test_protected_read_binding_cannot_disappear_during_recovery(self):
         @tool(version="1")
         def read():
