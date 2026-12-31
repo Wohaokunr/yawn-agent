@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import InitVar, dataclass, field, replace
-from hashlib import sha256
 from inspect import isawaitable, iscoroutine
 from itertools import chain, islice
 from time import perf_counter
@@ -20,10 +19,12 @@ from .checkpoint import (
     Wait,
     WriteReceipt,
     append_exchange,
+    output_binding,
     paired_history,
+    tool_bindings,
 )
 from .concurrency import by_deadline, cancel_and_join, run_concurrent
-from .context import ContextOverflow
+from .context import ContextOverflow, evicted_reads
 from .engine import AgentResult, AgentRound, Revoked, StopRun, minimum
 from .events import Event, Input, InputKind, Receipt, receive
 from .model import Message, ModelError, Reply
@@ -496,57 +497,6 @@ class AgentRun(Generic[T]):
             not isinstance(self.agent, RunPlan) and self.agent.project is not None,
         )
 
-    def _binding(
-        self,
-        operations: tuple[ToolCall, ...],
-        history: tuple[Message, ...],
-        boundary: int,
-    ) -> tuple[str, ...]:
-        # Pending calls and receipts need the active directory. Completed reads
-        # can come from a group no longer offered to the model.
-        keys = [
-            t._binding if (t := self._tools.get(call.name)) else ""
-            for call in operations
-        ]
-        for row in history[boundary:]:
-            for call in row.calls:
-                definition = self._tools.get(call.name)
-                if definition is None and not isinstance(self.agent, RunPlan):
-                    definition = next(
-                        (
-                            t
-                            for t in self.agent.tools
-                            if t.spec.name == call.name
-                            and not t.writes
-                            and (
-                                self.allowed_tools is None
-                                or call.name in self.allowed_tools
-                            )
-                        ),
-                        None,
-                    )
-                keys.append(definition._binding if definition else "")
-        return tuple(keys)
-
-    def _contract_key(self) -> str:
-        # The host rebinds business predicates and ephemeral context on resume.
-        # A plain turn must never resume a task that required validation.
-        spec = self._contract
-        if spec is None and not self._context_rows:
-            return ""
-        signature = (
-            (
-                spec.instructions,
-                spec.validate is not None,
-                spec.repairs,
-                sorted(spec.rules.items()),
-            )
-            if spec
-            else None,
-            bool(self._context_rows),
-        )
-        return sha256(repr(signature).encode()).hexdigest()
-
     def _snapshot(self, *, handoff: bool = False) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
@@ -585,13 +535,20 @@ class AgentRun(Generic[T]):
             waiting=waiting,
             groups=self.active_groups,
             allowed=self.allowed_tools,
-            binding=self._binding(operations, history, boundary),
+            binding=tool_bindings(
+                self._tools,
+                self.agent.tools if not isinstance(self.agent, RunPlan) else (),
+                self.allowed_tools,
+                operations,
+                history,
+                boundary,
+            ),
             guards=self._guards(),
             shared_id=self.shared.id if self.shared else "",
             parent_id=self._parent.run_id if self._parent else "",
             writes=tuple(self._writes),
             selected=self._selected,
-            contract=self._contract_key(),
+            contract=output_binding(self._contract, bool(self._context_rows)),
             task_id=self.task_id,
             **vars(self._usage),
         )
@@ -672,21 +629,27 @@ class AgentRun(Generic[T]):
             or state.shared_id != (self.shared.id if self.shared else "")
             or state.parent_id != (self._parent.run_id if self._parent else "")
             or state.guards != self._guards()
-            or state.contract != self._contract_key()
+            or state.contract
+            != output_binding(self._contract, bool(self._context_rows))
             or self._started
             or self.session._running
         ):
             raise ValueError("Missing or mismatched checkpoint")
         if state.groups != self.active_groups or state.selected != self._selected:
             raise ValueError("Tool selection changed")
-        if "" in state.binding or state.binding != self._binding(
-            state.operations, state.history, state.protected_from
+        if "" in state.binding or state.binding != tool_bindings(
+            self._tools,
+            self.agent.tools,
+            self.allowed_tools,
+            state.operations,
+            state.history,
+            state.protected_from,
         ):
             raise ValueError("Tool binding changed")
         approved = state._answers(answers or {}, self._budget, inference_only)
         return await self._start(None, inference_only, state=state, approved=approved)
 
-    async def _verify_writes(self) -> None:
+    async def _verify_history(self, state: Checkpoint) -> None:
         """Re-authorize the original operation before exposing even its receipt."""
         for receipt in self._writes:
             call = receipt.call
@@ -712,6 +675,13 @@ class AgentRun(Generic[T]):
                 or not self._live()
             ):
                 raise Revoked
+
+        if self.permit:
+            written = {w.call.id for w in self._writes}
+            for row in state.history[state.protected_from :]:
+                for call in row.calls:
+                    if call.id not in written and await self.permit(call) is not True:
+                        raise Revoked
 
     async def _request(
         self, step: AgentRound, feedback: Message | None
@@ -823,22 +793,33 @@ class AgentRun(Generic[T]):
             self._usage.settle(report, shared)
             del report  # Break a ModelError -> traceback -> frame cycle.
 
+    async def _accept_reply(self, message: Reply | None) -> Reply:
+        await self._emit(
+            "model_done", status=message.finish if message else "unavailable"
+        )
+        self._stage("authorization")
+        await self._authorize()
+        if message is None:
+            raise StopRun("unavailable")
+        await self._emit("budget", tokens=self._usage.tokens)
+        if message.finish not in {"stop", "tool_calls", "function_call"}:
+            raise StopRun(message.finish)
+        self._usage.check(self._budget, self.shared, more=bool(message.tool_calls))
+        if not message.tool_calls and (
+            message.finish != "stop" or not message.content.strip()
+        ):
+            raise StopRun("empty" if message.finish == "stop" else "invalid_calls")
+        if self._stream is not None or self.on_event is not None:
+            await self._authorize()
+        return message
+
     async def _run(
         self, inference_only: bool
     ) -> AgentResult[T] | tuple[Message, T | None]:
         self._owner = asyncio.current_task()
         if self._resume:
             self._stage("authorization")
-            await self._verify_writes()
-            if self.permit:
-                written = {w.call.id for w in self._writes}
-                for row in self._resume.history[self._resume.protected_from :]:
-                    for call in row.calls:
-                        if (
-                            call.id not in written
-                            and await self.permit(call) is not True
-                        ):
-                            raise Revoked
+            await self._verify_history(self._resume)
         feedback = None
         streak: list[str] = []
         while True:
@@ -852,14 +833,9 @@ class AgentRun(Generic[T]):
                     else self._result("cancelled")
                 )
             if self._batch:
-                step = self._usage.offer(
-                    self._budget,
-                    final=False,
-                    stopped=False,
-                    preview=False,
-                    resuming=True,
-                )
-                if outcome := await self._tools_reply(self._batch, step, streak):
+                step = self._usage.offer(self._budget, resuming=True)
+                outcome = await self._tools_reply(self._batch, step, streak)
+                if outcome:
                     return outcome
                 continue
 
@@ -882,26 +858,7 @@ class AgentRun(Generic[T]):
                 step, message, offered = request
             except ContextOverflow:
                 return self._result("context_limit")
-            await self._emit(
-                "model_done",
-                status=message.finish if message else "unavailable",
-            )
-            self._stage("authorization")
-            await self._authorize()
-            if message is None:
-                return self._result("unavailable")
-            await self._emit("budget", tokens=self._usage.tokens)
-            if message.finish not in {"stop", "tool_calls", "function_call"}:
-                return self._result(message.finish)
-            self._usage.check(self._budget, self.shared, more=bool(message.tool_calls))
-            if not message.tool_calls and (
-                message.finish != "stop" or not message.content.strip()
-            ):
-                return self._result(
-                    "empty" if message.finish == "stop" else "invalid_calls"
-                )
-            if self._stream is not None or self.on_event is not None:
-                await self._authorize()
+            message = await self._accept_reply(message)
             self._consume(injected)
             if self._redirect() or (self._inputs and not message.tool_calls):
                 continue
@@ -1023,14 +980,7 @@ class AgentRun(Generic[T]):
         )
         if compressed:
             if self._reads:
-                retained = {id(m) for m in selected if m.role == "tool"}
-                self._forget_reads(
-                    {
-                        m.call_id
-                        for m in self._pending
-                        if m.role == "tool" and id(m) not in retained
-                    }
-                )
+                self._forget_reads(evicted_reads(self._pending, selected))
             await self._emit("compressed")
         return selected
 
@@ -1587,79 +1537,15 @@ class AgentRun(Generic[T]):
         ):
             raise ValueError("Tool selection exceeds the current grant")
         self.session._claim(self, self._epoch, state, decision)
-        self._started = perf_counter()
-        self._deadline = team_deadline
-        if self._parent:
-            self._deadline = minimum(self._deadline, self._parent._deadline)
-        self._stage("prepare")
         try:
-            if state:
-                self._resume = state
-                self.task_id = state.task_id
-                self._usage = _Usage.restore(state)
-                self._writes.extend(state.writes)
-                self._seen.update(state.seen)
-                self._started -= state.elapsed
-                if state.operations and not inference_only:
-                    self._batch = Batch(
-                        Reply(tool_calls=state.operations),
-                        self._tools,
-                        {p.call.id: p for p in approved},
-                    )
-            self._step = self._usage.rounds
+            self._begin(state, approved, team_deadline, inference_only)
             await self._emit("resumed" if state else "start")
             if isinstance(message, str):
                 message = Message("user", message)
             if message is not None:
                 self._pending.append(message)
-            if self._budget.seconds is not None:
-                self._deadline = minimum(
-                    self._deadline, self._started + self._budget.seconds
-                )
-            with self.shared.active() if self.shared else nullcontext(None) as left:
-                if left is not None:
-                    self._deadline = minimum(self._deadline, perf_counter() + left)
-                # Team already owns a timer for its entire admission window.
-                deadline = None if self._deadline == team_deadline else self._deadline
-                while True:
-                    try:
-                        result = await by_deadline(self._run(inference_only), deadline)
-                    except StopRun as exc:
-                        result = self._result(exc.reason)
-                    if self.current is not None and (
-                        isinstance(result, tuple)
-                        or result.reason == "stop"
-                        or self._stream
-                    ):
-                        self._stage("authorization")
-                        self._owner = asyncio.current_task()
-                        await by_deadline(self._authorize(), deadline)
-                    if not isinstance(result, tuple) or not self._inputs:
-                        break
-            if not self._live():
-                raise Revoked
-            if self._control() == "cancel":
-                result = self._result("cancelled")
-            if isinstance(result, tuple):
-                final, value = result
-                self._stage("commit")
-                if decision is not None:
-                    # Only Team may publish this decision's delta.
-                    if self._writes:
-                        self.session.checkpoint = self._snapshot()
-                    decision.draft = [*self._pending, final]
-                else:
-                    rows = (
-                        [*state.history, *self._pending, final]
-                        if state
-                        else [*self._pending, final]
-                    )
-                    self.session._commit(rows, reset=state is not None)
-                result = self._result(
-                    "stop", final.text, value=value, committed=decision is None
-                )
-            self.result = result
-            return result
+            self.result = await self._drive(inference_only, decision, team_deadline)
+            return self.result
         except (Revoked, asyncio.CancelledError) as exc:
             revoked = (
                 isinstance(exc, Revoked)
@@ -1683,53 +1569,117 @@ class AgentRun(Generic[T]):
             await self._emit("failed")
             raise
         finally:
-            reason = self.result.reason if self.result else "interrupted"
+            await self._finish(decision)
+
+    def _begin(
+        self,
+        state: Checkpoint | None,
+        approved: tuple[Pending, ...],
+        team_deadline: float | None,
+        inference_only: bool,
+    ) -> None:
+        """Own all accepted answers synchronously, even if the first guard fails."""
+        self._started = perf_counter()
+        self._deadline = team_deadline
+        if self._parent:
+            self._deadline = minimum(self._deadline, self._parent._deadline)
+        self._stage("prepare")
+        if state:
+            self._resume = state
+            self.task_id = state.task_id
+            self._usage = _Usage.restore(state)
+            self._writes.extend(state.writes)
+            self._seen.update(state.seen)
+            self._started -= state.elapsed
+            if state.operations and not inference_only:
+                self._batch = Batch(
+                    Reply(tool_calls=state.operations),
+                    self._tools,
+                    {p.call.id: p for p in approved},
+                )
+        self._step = self._usage.rounds
+        if self._budget.seconds is not None:
+            self._deadline = minimum(
+                self._deadline, self._started + self._budget.seconds
+            )
+
+    async def _drive(
+        self,
+        inference_only: bool,
+        decision: Decision | None,
+        team_deadline: float | None,
+    ) -> AgentResult[T]:
+        with self.shared.active() if self.shared else nullcontext(None) as left:
+            if left is not None:
+                self._deadline = minimum(self._deadline, perf_counter() + left)
+            # Team already owns a timer for its entire admission window.
+            deadline = None if self._deadline == team_deadline else self._deadline
+            while True:
+                try:
+                    result = await by_deadline(self._run(inference_only), deadline)
+                except StopRun as exc:
+                    result = self._result(exc.reason)
+                if self.current is not None and (
+                    isinstance(result, tuple) or result.reason == "stop" or self._stream
+                ):
+                    self._stage("authorization")
+                    self._owner = asyncio.current_task()
+                    await by_deadline(self._authorize(), deadline)
+                if not isinstance(result, tuple) or not self._inputs:
+                    break
+        if not self._live():
+            raise Revoked
+        if self._control() == "cancel":
+            result = self._result("cancelled")
+        if isinstance(result, tuple):
+            final, value = result
+            self._stage("commit")
+            if decision is not None and self._writes:
+                self.session.checkpoint = self._snapshot()
+            self.session._publish(self._pending, final, self._resume)
+            result = self._result(
+                "stop", final.text, value=value, committed=decision is None
+            )
+        return result
+
+    async def _finish(self, decision: Decision | None) -> None:
+        reason = self.result.reason if self.result else "interrupted"
+        try:
             self._finish_checkpoint(reason, decision)
+        finally:
             self._owner = None
-            for item in self._inputs:
-                final = {
-                    "pause": "paused",
-                    "cancel": "cancelled",
-                    "revoke": "revoked",
-                }.get(item.kind)
-                if (
-                    item.receipt.status == "in_context"
-                    and self.session.checkpoint
-                    and not self.session.checkpoint.reconciliation_only
-                ):
-                    item.receipt._settle("checkpointed")
-                else:
-                    item.receipt._settle(
-                        "processed" if final == reason else "unconsumed"
-                    )
-            self._inputs.clear()
             self.session._release(self)
-            self._resume = None
-            self._batch = None
-            self._pending.clear()
-            self._context_rows = ()
-            self._contract = None
-            self._reads.clear()
-            self._seen.clear()
-            self._writes.clear()
-            if reason != "stop":
-                self._processed.clear()
-            try:
-                if (
-                    self.persist
-                    and self.session.checkpoint
-                    and reason in {"failed", "timeout", "cancelled"}
-                    and self._phase != "persist"
-                    and not self.session.checkpoint.reconciliation_only
-                    and not self.session.uncertain
-                ):
-                    self._stage("persist")
-                    self._save(self.session.checkpoint)
-            except Exception as error:
-                await self._emit("persist_failed", retain=True)
-                if isinstance(error.__context__, asyncio.CancelledError):
-                    raise error.__context__ from error
-                raise
-            finally:
-                self._stage(self._phase)
-                await self._emit("end", status=reason, tokens=self._usage.tokens)
+        if self._inputs:
+            saved = self.session.checkpoint
+            for item in self._inputs:
+                item.finish(reason, saved is not None and not saved.reconciliation_only)
+        self._inputs.clear()
+        self._resume = None
+        self._batch = None
+        self._pending.clear()
+        self._context_rows = ()
+        self._contract = None
+        self._reads.clear()
+        self._seen.clear()
+        self._writes.clear()
+        if reason != "stop":
+            self._processed.clear()
+        try:
+            if (
+                self.persist
+                and self.session.checkpoint
+                and reason in {"failed", "timeout", "cancelled"}
+                and self._phase != "persist"
+                and not self.session.checkpoint.reconciliation_only
+                and not self.session.uncertain
+            ):
+                self._stage("persist")
+                self._save(self.session.checkpoint)
+        except Exception as error:
+            await self._emit("persist_failed", retain=True)
+            if isinstance(error.__context__, asyncio.CancelledError):
+                raise error.__context__ from error
+            raise
+        finally:
+            self._stage(self._phase)
+            await self._emit("end", status=reason, tokens=self._usage.tokens)

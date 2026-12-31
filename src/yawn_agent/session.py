@@ -8,7 +8,7 @@ from inspect import iscoroutine
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 from .budget import Budget
-from .checkpoint import _encode
+from .checkpoint import _encode, _messages
 from .context import _History, retain_history
 from .engine import AgentResult
 from .model import Message, committed_rows
@@ -57,6 +57,24 @@ class AgentSession(Generic[T]):
             seed, self.messages = self.messages, _History()
             if seed:
                 self.messages.extend(seed)
+
+    @classmethod
+    def _bound(
+        cls,
+        binding: _Binding[T],
+        scope: str,
+        history_chars: int | None,
+        checkpoint: Checkpoint | None,
+        snapshot: dict[str, Any] | None,
+    ) -> AgentSession[T]:
+        session = cls(history_chars=history_chars, checkpoint=checkpoint)
+        session._scope = scope
+        session._binding = binding
+        if binding.agent.window and history_chars is None:
+            session.messages = _History()
+        if snapshot is not None:
+            session._commit(list(_messages(snapshot["messages"])))
+        return session
 
     def snapshot(self) -> dict[str, Any]:
         """Export only this owner's committed data. Store a pending Checkpoint separately."""
@@ -198,6 +216,17 @@ class AgentSession(Generic[T]):
         if self._running is not run:
             raise RuntimeError("Session ownership changed")
         self._running = None
+
+    def _publish(
+        self, pending: list[Message], final: Message, state: Checkpoint | None
+    ) -> None:
+        """Append a complete turn, or leave the reserved decision to its owner."""
+        if self._decision:
+            self._decision.draft = [*pending, final]
+        elif state:
+            self._commit([*state.history, *pending, final], reset=True)
+        else:
+            self._commit([*pending, final])
 
     def _commit(self, pending: list[Message], *, reset: bool = False) -> None:
         """Append settled rows, or replace the transcript after checkpoint replay."""

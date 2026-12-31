@@ -198,9 +198,9 @@ class _Usage:
         self,
         limit: Budget,
         *,
-        final: bool,
-        stopped: bool,
-        preview: bool,
+        final: bool = False,
+        stopped: bool = False,
+        preview: bool = False,
         resuming: bool = False,
     ) -> AgentRound:
         tokens, calls = limit._balance(self.rounds, self.calls, self.tokens)

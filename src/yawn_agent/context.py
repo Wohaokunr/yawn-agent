@@ -611,3 +611,9 @@ class ContextWindow:
                 item = replace(item, continuation=None)
             result.append(item)
         return tuple(result)
+
+
+def evicted_reads(pending: list[Message], visible: tuple[Message, ...]) -> set[str]:
+    """Call IDs may repeat across tasks. Only exact, unshortened rows count."""
+    retained = {id(m) for m in visible if m.role == "tool"}
+    return {m.call_id for m in pending if m.role == "tool" and id(m) not in retained}

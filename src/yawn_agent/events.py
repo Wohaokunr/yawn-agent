@@ -76,3 +76,12 @@ class Input:
     kind: InputKind
     text: str = field(repr=False)
     receipt: Receipt
+
+    def finish(self, reason: str, checkpointed: bool) -> None:
+        if checkpointed and self.receipt.status == "in_context":
+            self.receipt._settle("checkpointed")
+            return
+        expected = {"pause": "paused", "cancel": "cancelled", "revoke": "revoked"}.get(
+            self.kind
+        )
+        self.receipt._settle("processed" if expected == reason else "unconsumed")

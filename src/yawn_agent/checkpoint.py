@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass, field, fields, replace
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -14,7 +15,57 @@ from .model import Media, Message, Reply, ToolCall, committed_rows
 from .tools import unique_json_fields
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from .tools import Structured, Tool
+
+
+def tool_bindings(
+    tools: dict[str, Tool],
+    catalog: Sequence[Tool],
+    allowed: frozenset[str] | None,
+    operations: tuple[ToolCall, ...],
+    history: tuple[Message, ...],
+    boundary: int,
+) -> tuple[str, ...]:
+    # Pending calls and receipts need the active directory. Completed reads
+    # can come from a group no longer offered to the model.
+    keys = [t._binding if (t := tools.get(call.name)) else "" for call in operations]
+    for row in history[boundary:]:
+        for call in row.calls:
+            definition = tools.get(call.name)
+            if definition is None and catalog:
+                definition = next(
+                    (
+                        t
+                        for t in catalog
+                        if t.spec.name == call.name
+                        and not t.writes
+                        and (allowed is None or call.name in allowed)
+                    ),
+                    None,
+                )
+            keys.append(definition._binding if definition else "")
+    return tuple(keys)
+
+
+def output_binding(spec: Structured | None, context: bool) -> str:
+    # The host rebinds business predicates and ephemeral context on resume.
+    # A plain turn must never resume a task that required validation.
+    if spec is None and not context:
+        return ""
+    signature = (
+        (
+            spec.instructions,
+            spec.validate is not None,
+            spec.repairs,
+            sorted(spec.rules.items()),
+        )
+        if spec
+        else None,
+        context,
+    )
+    return sha256(repr(signature).encode()).hexdigest()
 
 
 def _encode(value: Any) -> Any:

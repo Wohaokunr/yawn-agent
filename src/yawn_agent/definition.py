@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from .agent import AgentRun
 from .budget import Budget, Exhausted
-from .checkpoint import _messages
-from .context import _History
 from .engine import minimum
 from .model import Message, ModelRequest
 from .session import AgentSession
@@ -118,11 +116,7 @@ class Agent(Generic[T]):
             agent = replace(
                 self, budget=self.budget.tightened(Budget._load(snapshot["budget"]))
             )
-        session: AgentSession[T] = AgentSession(
-            history_chars=history_chars, checkpoint=checkpoint
-        )
-        session._scope = scope
-        session._binding = _Binding(
+        binding = _Binding(
             agent,
             allowed_tools=frozenset(allowed_tools)
             if allowed_tools is not None
@@ -135,11 +129,7 @@ class Agent(Generic[T]):
             persist=persist,
             on_event=on_event,
         )
-        if agent.window and history_chars is None:
-            session.messages = _History()
-        if snapshot is not None:
-            session._commit(list(_messages(snapshot["messages"])))
-        return session
+        return AgentSession._bound(binding, scope, history_chars, checkpoint, snapshot)
 
     def _directory(
         self,
