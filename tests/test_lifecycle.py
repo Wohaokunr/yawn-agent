@@ -25,6 +25,33 @@ class Model:
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_negative_receipt_never_hides_a_successful_same_batch_write(self):
+        from yawn_agent import ToolOutput
+
+        effects = []
+        for durable in (True, False):
+            effects.clear()
+
+            @tool(writes=True)
+            def save():
+                effects.append(1)
+                return ToolOutput(
+                    "ok" if len(effects) == 1 else "no",
+                    status="success" if len(effects) == 1 else "failed",
+                )
+
+            a, b, c = (ToolCall(k, "save", "{}") for k in "abc")
+            model = Model(
+                Reply(tool_calls=(a, b)), Reply(tool_calls=(c,)), Reply("done")
+            )
+            session = Agent(model, [save]).session(
+                persist=(lambda _: None) if durable else None
+            )
+            result = await session.run("go")
+            self.assertEqual(
+                (result.dispatched, result.reused, effects), (2, 1, [1, 1])
+            )
+
     async def test_preview_reuses_whole_batch_schema_and_preserves_intent(self):
         @tool
         def count(n: int):

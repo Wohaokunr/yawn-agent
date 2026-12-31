@@ -331,6 +331,12 @@ class AgentSession(Generic[T]):
         ):
             raise RuntimeError("Run consumed or session busy")
         self._check_binding(run)
+        if (
+            isinstance(run.agent, Agent)
+            and run.allowed_tools is not None
+            and not run._tools.keys() <= run.allowed_tools
+        ):
+            raise ValueError("Tool selection exceeds the current grant")
         if self.uncertain:
             raise RuntimeError(
                 "Verify the previous write and reconcile its operation ID"

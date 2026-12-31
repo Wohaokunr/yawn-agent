@@ -18,6 +18,123 @@ from yawn_agent import (
 
 
 class ResumeInterruptions(IsolatedAsyncioTestCase):
+    async def test_protected_read_binding_cannot_disappear_during_recovery(self):
+        @tool(version="1")
+        def read():
+            return "private"
+
+        @tool(version="1", writes=True)
+        def save():
+            self.fail()
+
+        model = AsyncMock()
+        calls = tuple(ToolCall(n, n, "{}") for n in ("read", "save"))
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+
+        def review(item):
+            return Wait("confirm", "save?", "1") if item.call.name == "save" else None
+
+        session = Agent(model, [read, save]).session(review=review)
+        (pending,) = (await session.run("go")).waiting
+        cp = Checkpoint.load(session.checkpoint.dumps(lambda _: True), lambda *_: True)
+        without_read = Agent(model, [save]).session(checkpoint=cp, review=review)
+        with self.assertRaisesRegex(ValueError, "binding"):
+            await without_read.resume({pending.id: False})
+        self.assertFalse(cp._spent)
+        self.assertEqual(model.complete.await_count, 1)
+
+    async def test_prewrite_failure_keeps_local_negative_receipt_with_same_id(self):
+        @tool(writes=True)
+        def save():
+            self.fail()
+
+        model, intents = AsyncMock(), []
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "save", "{}"),)),
+            Reply("done"),
+        ]
+
+        def persist(cp):
+            if cp.writes:
+                intents.append(cp.writes[0])
+                raise OSError("store")
+
+        session = Agent(model, [save]).session(
+            review=lambda _: Wait("confirm", "save?", "1"), persist=persist
+        )
+        (p,) = (await session.run("go")).waiting
+        with self.assertRaises(OSError):
+            await session.resume({p.id: True})
+        (receipt,) = session.checkpoint.writes
+        self.assertEqual(
+            (receipt.status, receipt.dispatched, receipt.id),
+            ("not_executed", False, intents[0].id),
+        )
+        self.assertEqual(session.checkpoint.history[-1].text, "Write not executed.")
+        self.assertEqual((await session.resume(inference_only=True)).dispatched, 0)
+
+    async def test_pause_keeps_admitted_batch_across_multiple_resumes(self):
+        effects = []
+
+        @tool
+        def read():
+            effects.append("read")
+            return "evidence"
+
+        @tool(writes=True)
+        def save():
+            effects.append("save")
+
+        model = AsyncMock()
+        calls = tuple(ToolCall(n, n, "{}") for n in ("read", "save"))
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+
+        def observe(event):
+            if event.kind == trigger:
+                run.steer(kind="pause")
+
+        session = Agent(model, [read, save]).session(on_event=observe)
+        for trigger in ("tool_done", "permission", "tool"):
+            run = session.turn()
+            paused = await (run.run("go") if not effects else run.resume())
+            self.assertEqual(
+                (paused.reason, paused.calls, paused.dispatched), ("paused", 1, 1)
+            )
+            self.assertEqual(session.checkpoint.operations, calls[1:])
+            self.assertEqual(session.checkpoint.history[-1].text, "evidence")
+        trigger = ""
+        self.assertEqual((await session.resume()).reason, "stop")
+        self.assertEqual(effects, ["read", "save"])
+
+    async def test_parallel_pause_before_first_slot_only_resumes_unstarted_read(self):
+        effects = []
+
+        @tool(parallel_safe=True, thread_limit=1)
+        def read():
+            effects.append("read")
+
+        @tool(parallel_safe=True)
+        async def fast():
+            effects.append("fast")
+            run.steer(kind="pause")
+            read._slots.release()
+
+        calls = tuple(ToolCall(n, n, "{}") for n in ("read", "fast"))
+        model = AsyncMock()
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+        session = Agent(
+            model, [read, fast], Budget(batch=ToolLimits(parallel=2))
+        ).session()
+        run = session.turn()
+        await read._slots.acquire()
+        result = await run.run("go")
+        self.assertEqual(
+            (result.calls, result.dispatched, result.reason), (1, 1, "paused")
+        )
+        self.assertEqual(session.checkpoint.operations, calls[:1])
+        self.assertEqual((await session.resume()).calls, 2)
+        self.assertEqual(effects, ["fast", "read"])
+
     async def test_noncontiguous_dispatch_keeps_the_queued_read(self):
         effects = []
 

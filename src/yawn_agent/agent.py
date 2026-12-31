@@ -500,10 +500,37 @@ class AgentRun(Generic[T]):
             isinstance(self.agent, Agent) and self.agent.project is not None,
         )
 
-    def _binding(self, operations: tuple[ToolCall, ...]) -> tuple[str, ...]:
-        return tuple(
-            self._tools[c.name]._binding for c in operations if c.name in self._tools
-        )
+    def _binding(
+        self,
+        operations: tuple[ToolCall, ...],
+        history: tuple[Message, ...],
+        boundary: int,
+    ) -> tuple[str, ...]:
+        # Pending calls and receipts need the active directory. Completed reads
+        # can come from a group no longer offered to the model.
+        keys = [
+            t._binding if (t := self._tools.get(call.name)) else ""
+            for call in operations
+        ]
+        for row in history[boundary:]:
+            for call in row.calls:
+                definition = self._tools.get(call.name)
+                if definition is None and isinstance(self.agent, Agent):
+                    definition = next(
+                        (
+                            t
+                            for t in self.agent.tools
+                            if t.spec.name == call.name
+                            and not t.writes
+                            and (
+                                self.allowed_tools is None
+                                or call.name in self.allowed_tools
+                            )
+                        ),
+                        None,
+                    )
+                keys.append(definition._binding if definition else "")
+        return tuple(keys)
 
     def _contract_key(self) -> str:
         # The host rebinds business predicates and ephemeral context on resume.
@@ -538,9 +565,17 @@ class AgentRun(Generic[T]):
                 project=isinstance(self.agent, Agent)
                 and self.agent.project is not None,
             )
-        bound = operations + tuple(w.call for w in self._writes)
         boundary = (
             self._resume.protected_from if self._resume else len(self.session.messages)
+        )
+        history = paired_history(
+            chain(
+                self._resume.history if self._resume else self.session.messages,
+                self._pending,
+            ),
+            boundary,
+            self._writes,
+            (batch.reply, batch.outputs) if batch else None,
         )
         return Checkpoint(
             run_id=self.run_id,
@@ -548,21 +583,13 @@ class AgentRun(Generic[T]):
             budget=self._budget,
             elapsed=perf_counter() - self._started,
             seen=frozenset(self._seen),
-            history=paired_history(
-                chain(
-                    self._resume.history if self._resume else self.session.messages,
-                    self._pending,
-                ),
-                boundary,
-                self._writes,
-                (batch.reply, batch.outputs) if batch else None,
-            ),
+            history=history,
             protected_from=boundary,
             operations=operations,
             waiting=waiting,
             groups=self.active_groups,
             allowed=self.allowed_tools,
-            binding=self._binding(bound),
+            binding=self._binding(operations, history, boundary),
             guards=self._guards(),
             shared_id=self.shared.id if self.shared else "",
             parent_id=self._parent.run_id if self._parent else "",
@@ -654,8 +681,9 @@ class AgentRun(Generic[T]):
             raise ValueError("Missing or mismatched checkpoint")
         if state.groups != self.active_groups or state.selected != self._selected:
             raise ValueError("Tool selection changed")
-        bound = state.operations + tuple(w.call for w in state.writes)
-        if state.binding != self._binding(bound) or len(state.binding) != len(bound):
+        if "" in state.binding or state.binding != self._binding(
+            state.operations, state.history, state.protected_from
+        ):
             raise ValueError("Tool binding changed")
         approved = state._answers(answers or {}, self._budget, inference_only)
         return await self._start(None, inference_only, state=state, approved=approved)
@@ -929,6 +957,7 @@ class AgentRun(Generic[T]):
     ) -> AgentResult[T] | None:
         calls = message.tool_calls
         batch = self._batch
+        restored = batch is not None
         if batch is None:
             for call in calls:
                 await self._emit("proposed", call)
@@ -959,6 +988,13 @@ class AgentRun(Generic[T]):
             and self._writes[-1].status == "unknown"
         ):
             self.session.checkpoint = self._snapshot()
+        if (
+            not terminal
+            and (restored or batch.outputs or batch.started)
+            and len(batch.outputs) < len(batch.items)
+            and self._control() == "pause"
+        ):
+            return await self._park()
         if batch.answers:
             if self._control() == "cancel":
                 return self._result("cancelled")
@@ -1201,7 +1237,7 @@ class AgentRun(Generic[T]):
                 except BaseException:
                     # No call was made. An interrupted commit must be checked
                     # against the host's durable cursor before recovering.
-                    self._writes.pop()
+                    self._writes[-1] = replace(self._writes[-1], status="not_executed")
                     raise
                 try:
                     await self._recheck(item, review, write_key)
@@ -1306,8 +1342,12 @@ class AgentRun(Generic[T]):
     def _completed(self, key: str, step: int) -> bool:
         if key:
             for receipt in reversed(self._writes):
-                if receipt.key == key and receipt.step < step:
-                    return receipt.status == "success"
+                if (
+                    receipt.key == key
+                    and receipt.step < step
+                    and receipt.status == "success"
+                ):
+                    return True
         return False
 
     async def _prepare(
@@ -1478,10 +1518,14 @@ class AgentRun(Generic[T]):
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch.items[start:end]
                 )
-                batch.started = None
                 for result in results:
+                    # A control can supersede a queued sibling after others start.
+                    if batch.items[len(outputs)][0].call.id not in batch.started:
+                        break
                     reason = batch.settle(result, streak)
                     terminal = terminal or reason
+                else:
+                    batch.started = None
                 await self._authorize()
                 if terminal:
                     break
@@ -1517,11 +1561,7 @@ class AgentRun(Generic[T]):
                     # Settle the completed prefix before reporting the refusal.
                     terminal = exc.reason
                     break
-                if result is None or (
-                    self._redirect()
-                    and self.calls < item.number
-                    and call.id in batch.answers
-                ):
+                if result is None or (self._redirect() and self.calls < item.number):
                     break
                 self._usage.calls = item.number
                 if (

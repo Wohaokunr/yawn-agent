@@ -9,6 +9,44 @@ from yawn_agent import Agent, AgentRun, Reply, ToolCall, Wait, tool
 
 
 class Directory(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_tool_selection_rejected_before_claim(self):
+        @tool
+        def read():
+            self.fail()
+
+        model = AsyncMock()
+        model.complete.return_value = Reply("done")
+        session = Agent(model, [read]).session()
+        run = session.turn()
+        run.allowed_tools = frozenset()
+        with self.assertRaisesRegex(ValueError, "selection"):
+            await run.run("go")
+        model.complete.assert_not_awaited()
+        self.assertEqual(session.recovery, "none")
+
+    async def test_closing_read_group_preserves_its_protected_binding(self):
+        @tool(group="report", version="1")
+        def read():
+            return "evidence"
+
+        @tool(confirm=lambda _: Wait("confirm", "save?", "1"))
+        def save():
+            self.fail()
+
+        model = AsyncMock()
+        calls = tuple(ToolCall(n, n, "{}") for n in ("read", "save"))
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+
+        def observe(event):
+            if event.kind == "tool_done":
+                run.activate()
+
+        session = Agent(model, [read, save]).session(on_event=observe)
+        run = session.turn()
+        run.activate("report")
+        (pending,) = (await run.run("go")).waiting
+        self.assertEqual((await session.resume({pending.id: False})).text, "done")
+
     async def test_selection_and_bound(self):
         def entry(i):
             def lookup(key: str):
