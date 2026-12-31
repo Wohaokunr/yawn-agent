@@ -1106,12 +1106,11 @@ class AgentRun(Generic[T]):
                     elapsed=perf_counter() - log.started,
                 )
             elif log.previous or log.writes:
-                if not self._live():
-                    session._park(self._snapshot(log, trace), revoked=True)
-                elif reason != "stop" and (
-                    decision or reason != "stopped" or log.batch
+                revoked = not self._live()
+                if revoked or (
+                    reason != "stop" and (decision or reason != "stopped" or log.batch)
                 ):
-                    session._park(self._snapshot(log, trace))
+                    session._park(self._snapshot(log, trace), revoked=revoked)
         finally:
             session._release(self)
         saved = session.checkpoint

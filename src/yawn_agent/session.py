@@ -370,8 +370,8 @@ class AgentSession(Generic[T]):
         if self._running:
             self._running._interrupt()
 
-    def revoke(self) -> None:
-        """Withdraw an active run or wake a member waiting for admission."""
+    def _revoke_member(self) -> None:
+        """Only Team.leave can withdraw a bound member between runs."""
         if self.epoch is None:
             return
         if run := self._running:

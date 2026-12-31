@@ -1,12 +1,12 @@
 # 审批、检查点与恢复协议
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 标准会话由宿主控制存储和所有权。运行负责生成可接管的数据、检查绑定、保留已消费额度与写入事实。原生 `RunPlan` 的确认与恢复事务由宿主独立维护。
 
 ## Wait
 
-[源码](../../src/yawn_agent/checkpoint.py#L90)
+[源码](../../src/yawn_agent/checkpoint.py#L101)
 
 ```text
 Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
@@ -24,7 +24,7 @@ Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
 
 ## Pending
 
-[源码](../../src/yawn_agent/checkpoint.py#L103)
+[源码](../../src/yawn_agent/checkpoint.py#L114)
 
 | 属性 | 类型 | 含义 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## WriteReceipt
 
-[源码](../../src/yawn_agent/checkpoint.py#L125)
+[源码](../../src/yawn_agent/checkpoint.py#L143)
 
 单项外部操作凭据。标准本地写入通过 `ToolContext.operation_id` 把 `id` 传给目标。带写入标志的外部交接在接受结果时沿用对应等待项 ID。凭据不保存未经投影的工具返回正文。
 
@@ -62,7 +62,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## Checkpoint
 
-[源码](../../src/yawn_agent/checkpoint.py#L186)
+[源码](../../src/yawn_agent/checkpoint.py#L204)
 
 未决任务的一次性恢复状态。使用 `session.checkpoint` 获取，由运行构造。以下为格式 3 的逻辑字段分组，持久化请使用 `dumps` 和 `load`。
 
@@ -83,13 +83,7 @@ Pending.respond(value: str | bool) -> Pending
 
 已经关闭可选组的历史读工具仍需在定义及授权中，待办与写入工具须保持可用。绑定校验只比较可表达的结构。检查函数的实现、校验谓词引用的数据库版本、动态上下文内容和真实身份必须由宿主复核。工具重新注册时应提供稳定版本标识，改变实现或授权范围时更新版本。
 
-### Checkpoint.respond
-
-```text
-Checkpoint.respond(answers: Mapping[str, bool | str]) -> tuple[Pending, ...]
-```
-
-按等待项 ID 合并答复并返回新的 `Pending` 元组。支持部分答复，已消费版本、遗漏必须重交的原结果、未知 ID、已回答项或类型错误会抛出 `ValueError`。该方法不派发工具。
+答复由 [AgentSession.resume](core.md#agentsessionresume) 在领取时合并。可部分答复，标记为 `redeliver` 的结果必须重新提交原文，禁止重复操作。
 
 ### Checkpoint.resolved
 

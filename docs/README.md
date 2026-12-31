@@ -1,6 +1,6 @@
 # YawnAgent 中文项目文档
 
-**核心版本**　`0.7.0rc6`　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
+**核心版本**　`0.7.0rc7`　　**Python**　`>=3.10, <4`　　**核心运行依赖**　标准库
 
 YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记忆、审批恢复和多成员协作能力。应用通过模型协议连接推理实现，并负责业务身份、持久化和最终交付。
 
@@ -12,7 +12,7 @@ YawnAgent 为异步 Python 应用提供模型调用、工具执行、会话记�
 | [系统架构](architecture/overview.md) | 组件关系、模块职责、设计目标、对象所有权与系统边界 |
 | [运行生命周期](architecture/lifecycle.md) | 执行时序、方法调用、状态转换、预算判定、失败与提交语义 |
 | [API 参考与符号索引](api/README.md) | 构造签名、参数类型、对象属性、方法、返回值、异常和副作用 |
-| [版本迁移](releases/0.7.0rc6/migration.md) | 从 rc5 升级至 rc6 的行为与接口变化 |
+| [版本迁移](releases/0.7.0rc7/migration.md) | 从 rc6 升级至 rc7 的行为与接口变化 |
 
 rc5 的[工程验收](releases/0.7.0rc5/review.md)、[故障注入矩阵](releases/0.7.0rc5/interruptions.md)、[执行成本](performance/performance-rc5.md)和[恢复设计研究](research/recovery-rc5.md)分别记录结论、验证边界、原始样本及来源。
 

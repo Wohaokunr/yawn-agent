@@ -1,6 +1,6 @@
 # 核心 API · 定义、会话与运行
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 本页定义标准会话的创建、调用、恢复与结果访问契约。所有公开名称均从 `yawn_agent` 导入。`T` 为定义的默认输出类型，`U` 为单次运行指定的输出类型。
 
@@ -75,7 +75,7 @@ Agent.session(
 
 ## AgentSession
 
-[源码](../../src/yawn_agent/session.py#L31)
+[源码](../../src/yawn_agent/session.py#L34)
 
 ```text
 AgentSession(
@@ -183,9 +183,55 @@ AgentSession.clear() -> None
 
 清空历史，使先前创建的运行失效并尝试中断当前执行。已有未知写入时抛出 `RuntimeError`。若清空发生在写入执行期间，运行结束后仍可能产生仅供对账的检查点。此方法为同步调用，调用方仍须等待在途任务退出。
 
+### 会话与调度器的协作契约
+
+`binding` 为创建时的授权绑定。`epoch` 是当前身份标记，撤销后不可用。以下操作供调度器使用。应用发送通知、收集和接纳结果时优先通过 Team，保持同批资格复核和事务顺序。
+
+```text
+AgentSession.validate(run: AgentRun) -> object | None
+```
+
+校验运行的静态授权，返回身份标记。
+
+```text
+AgentSession.owns(run: AgentRun) -> bool
+```
+
+判断是否为当前独占运行。
+
+```text
+AgentSession.available_to(run: AgentRun) -> bool
+```
+
+检查是否允许该运行发起子任务。
+
+```text
+AgentSession.reserved(kind: type[D]) -> D | None
+```
+
+按类型取得当前预留，缺失或类型不匹配时返回 None。
+
+```text
+AgentSession.check_notice(text: str) -> None
+```
+
+检查当前收件状态和输入限制，不写入历史。
+
+```text
+AgentSession.tell(message: Message) -> Receipt | None
+```
+
+在整组通过检查后投递。运行中的收件人返回回执，空闲者直接提交。
+
+```text
+AgentSession.accept(key: U, result: AgentResult[T], notify: Callable[[U, AgentResult[T]], bool | None] | None = None) -> AgentResult[T]
+```
+
+在有效预留内接纳候选。同步回调拒绝或抛错时回滚候选增量。
+
 ## AgentRun
 
-[源码](../../src/yawn_agent/agent.py#L58)
+[源码](../../src/yawn_agent/agent.py#L55)
 
 ```text
 AgentRun(
@@ -200,16 +246,16 @@ AgentRun(
     reads: ReadCache | None = None,
     on_event: Callable[[Event], None] | None = None,
     *,
-    active_groups: frozenset[str] = frozenset(),
+    active_groups: InitVar[frozenset[str]] = frozenset(),
     dry_run: bool = False,
-    shared: SharedBudget | None = None,
+    shared: InitVar[SharedBudget | None] = None,
     persist: Callable[[Checkpoint], None] | None = None,
     review: Callable[[Invocation], Wait | None] | None = None,
     scope: str = '',
 )
 ```
 
-一次性执行对象。`agent` 可为标准定义或 [RunPlan](host.md#runplan)。对已绑定的 `session`，框架检查定义、共享账户、原有检查回调和工具授权。推荐通过 `session.turn` 取得绑定正确的对象。
+一次性执行对象。`InitVar` 表示构造输入。若需查询共享账户请保留宿主原引用；`usage` 由执行器管理，业务读取返回结果上的累计字段。`agent` 可为标准定义或 [RunPlan](host.md#runplan)。对已绑定的 `session`，框架检查定义、共享账户、原有检查回调和工具授权。推荐通过 `session.turn` 取得绑定正确的对象。
 
 | 参数或属性 | 契约 |
 | --- | --- |

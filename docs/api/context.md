@@ -1,6 +1,6 @@
 # 上下文、历史留存与大结果存储
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 标准会话使用 `Message` 序列，原生宿主可以保留字典形式的消息。两种格式的窗口算法和适用范围不同。
 
@@ -13,7 +13,7 @@
 
 ## ContextWindow
 
-[源码](../../src/yawn_agent/context.py#L475)
+[源码](../../src/yawn_agent/context.py#L476)
 
 ```text
 ContextWindow(
@@ -42,15 +42,15 @@ ContextWindow.fit(messages: tuple[Message, ...], *, protected_from: int) -> tupl
 
 ## ContextOverflow
 
-[源码](../../src/yawn_agent/context.py#L212)
+[源码](../../src/yawn_agent/context.py#L210)
 
 `ValueError` 子类。表示必要消息无法容纳，或发现孤立工具结果、错误调用关联、重复 ID 等无效批次。标准执行循环在上下文准备路径将其转换为 `context_limit`。
 
 ## 历史索引与成本
 
-[会话索引](../../src/yawn_agent/context.py#L307)为普通历史行维护累计字符偏移，为固定消息维护位置。成功提交通常只验证并追加增量。留存按完整轮次处理，每条非固定消息至少计一个字符。单轮超过整个留存上限时该轮可能全部淘汰，固定指令与未完成交换另行保护。
+[会话索引](../../src/yawn_agent/context.py#L313)为普通历史行维护累计字符偏移，为固定消息维护位置。成功提交通常只验证并追加增量。留存按完整轮次处理，每条非固定消息至少计一个字符。单轮超过整个留存上限时该轮可能全部淘汰，固定指令与未完成交换另行保护。
 
-[窗口选择](../../src/yawn_agent/context.py#L484)在索引有效、未启用摘要、请求尾部以用户消息开始时，优先二分定位后缀并校准轮次边界。空行和超长工具结果可能使留存计量与可见计量不同，差异接近当前窗口时改为从尾部局部计量。正式历史仍保留原有工具正文。
+[窗口选择](../../src/yawn_agent/context.py#L491)在索引有效、未启用摘要、请求尾部以用户消息开始时，优先二分定位后缀并校准轮次边界。空行和超长工具结果可能使留存计量与可见计量不同，差异接近当前窗口时改为从尾部局部计量。正式历史仍保留原有工具正文。
 
 列表编辑会使索引失效，下一次提交可能需要重建。完整恢复、固定消息、头部淘汰、摘要、未开启窗口的全历史请求和全量快照仍可能随历史增长。性能数据见[混合历史测量](../performance/performance-rc5.md)。
 
@@ -126,7 +126,7 @@ Results.clear() -> None
 
 ## anchored_window
 
-[源码](../../src/yawn_agent/context.py#L79)
+[源码](../../src/yawn_agent/context.py#L78)
 
 ```text
 anchored_window(
@@ -156,12 +156,11 @@ Window(
     moved: bool,
     reason: str,
     chars: int,
-    dropped: int = 0,
     anchor: tuple[str, int] | None = None,
 )
 ```
 
-`messages` 为选择结果，`start` 与 `dropped` 表示起始位置和跳过的前缀条数，`chars` 为保留正文字符数，`anchor` 供下一次使用。`moved` 表示是否重新选取窗口，`reason` 可为 `empty`、`fresh`、`kept`、`anchor_gone`、`over_budget`。
+`messages` 为选择结果，`start` 是起始下标，也等于跳过的前缀条数，`chars` 为保留正文字符数，`anchor` 供下一次使用。`moved` 表示是否重新选取窗口，`reason` 可为 `empty`、`fresh`、`kept`、`anchor_gone`、`over_budget`。
 
 ## clip_message
 
@@ -175,7 +174,7 @@ clip_message(text: str, limit: int, *, marker: str = '…') -> str
 
 ## compact_tools
 
-[源码](../../src/yawn_agent/context.py#L161)
+[源码](../../src/yawn_agent/context.py#L159)
 
 ```text
 compact_tools(

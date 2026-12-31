@@ -17,9 +17,9 @@ rc5 两项实验在再次中断处均保留 1 项操作和 1 份已收到的答�
 | 所有者 | 事实和释放时机 | 收敛结果 |
 | --- | --- | --- |
 | [Agent 与 AgentSession](../../../src/yawn_agent/session.py) | 定义保存模型、工具、策略上限。会话保存正式历史、代次、独占运行、席位及待办 | 删除团队各自的忙碌映射，直接入口和跨团队入口检查同一预留 |
-| [逻辑任务](../../../src/yawn_agent/checkpoint.py#L134) | 任务号、工具绑定、已见提案、写入事实、累计预算与答复跨恢复移交 | `Checkpoint._answers` 负责待办自身的输入约束。已消费版本不可重答 |
-| [单次执行](../../../src/yawn_agent/agent.py#L1651) | 运行号、控制、阶段耗时、临时消息、读缓存与清理 | `_finish_checkpoint` 在释放会话前从当前事实封存状态，取消和异常不重新安装旧副本 |
-| [单轮](../../../src/yawn_agent/agent.py#L817) | 许可、动态上下文、反馈、当轮余额和请求绑定 | 请求与工具结束后解除回调所有权。重复统计局限于本次循环，纠偏清零 |
+| [逻辑任务](../../../src/yawn_agent/checkpoint.py) | 任务号、工具绑定、已见提案、写入事实、累计预算与答复跨恢复移交 | `Checkpoint._answers` 负责待办自身的输入约束。已消费版本不可重答 |
+| [单次执行](../../../src/yawn_agent/agent.py) | 运行号、控制、阶段耗时、临时消息、读缓存与清理 | `_finish_checkpoint` 在释放会话前从当前事实封存状态，取消和异常不重新安装旧副本 |
+| [单轮](../../../src/yawn_agent/agent.py) | 许可、动态上下文、反馈、当轮余额和请求绑定 | 请求与工具结束后解除回调所有权。重复统计局限于本次循环，纠偏清零 |
 | [工具批次](../../../src/yawn_agent/batch.py) | 已答映射、已结算前缀、正在并行的调用 ID | `remaining` 统一处理预检前、串行和并行空缺。`settle` 共用重复检测和结果提示 |
 | [外部操作](../../api/recovery.md) | 已交接的结果、绑定引用、目标操作 ID、执行状态 | 持久化选项不再决定是否记录明确失败。外部交接始终用原等待 ID，未知项末置 |
 | 宿主 | 平台身份、原生协议、业务去重、资料版本、可靠领取、决定与交付 | `RunPlan` 的回填事务归业务。框架不从一条回复推断交付或费用为零 |
@@ -84,7 +84,7 @@ rc5 两项实验在再次中断处均保留 1 项操作和 1 份已收到的答�
 
 [团队](../../api/team.md)使用 `Team.collect` 保证席位与裁决，`WorkerPool` 管全局和单键容量，`ready_tasks` 计算可运行依赖，`run_team` 运行宿主自管的作业，`child` 继承有限工具与账户。成员退出或重新加入不能复用旧授权。慢成员仍会延迟整体返回，可用同步 `on_result` 提前提交已完成项。嵌套委派不得在同一有限容量的父槽中等待子槽。跨成员只传有权查看的证据、版本和任务号，变化频繁的公共资料使用临时上下文。无需统一角色系统或消息总线。
 
-模型路径为 [`_request` 与 `_infer`](../../../src/yawn_agent/agent.py#L715) → [适配器](../../../integrations/yawn-agent-inference/src/yawn_agent_inference/__init__.py#L187) → `yawn_inference.client.Client`、`RequestQueue`、`retry.complete_with_retry` 与 `transport.Endpoint`。原生宿主在自己的模型层处理路由和排队。`usage.combine_usage` 保留部分已知量，模型限额禁止未知余额继续发送。确认未发送的无路由失败可以计零。首尝试报 3、重试缺报得到 `tokens=None`、`reported_tokens=3`、`attempts=2`。本地模拟同时核对了先缺后有与多次部分报告。公开协议回退可能产生多个传输尝试，协议拒绝的额外账单需核实。
+模型路径为 [`_request` 与 `_infer`](../../../src/yawn_agent/agent.py) → [适配器](../../../integrations/yawn-agent-inference/src/yawn_agent_inference/__init__.py#L187) → `yawn_inference.client.Client`、`RequestQueue`、`retry.complete_with_retry` 与 `transport.Endpoint`。原生宿主在自己的模型层处理路由和排队。`usage.combine_usage` 保留部分已知量，模型限额禁止未知余额继续发送。确认未发送的无路由失败可以计零。首尝试报 3、重试缺报得到 `tokens=None`、`reported_tokens=3`、`attempts=2`。本地模拟同时核对了先缺后有与多次部分报告。公开协议回退可能产生多个传输尝试，协议拒绝的额外账单需核实。
 
 共享 token 限额继续串行结算。构造上下文在锁外，发送前在锁内重新取余额并复核。估计输入和输出上限不能证明真实输入及重试成本的上界。同时预支同一余额会使成员透支，强行切片也会在大请求下产生浪费。慢请求可能阻塞同一受限账户，独立账户及不限制 token 的任务仍可并行。实际报告超过上限照实保留。预算是完整对象，只修改一维应用 `dataclasses.replace` 保留原本的轮次和批次上限。
 

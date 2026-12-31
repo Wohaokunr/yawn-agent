@@ -1,6 +1,6 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / 0.7.0rc6
+[项目文档](../README.md) / 0.7.0rc7
 
 本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 52 个顶层导出。按职责划分为八个领域。适配器和第三方客户端的接口由各自的包定义。
 
@@ -45,7 +45,7 @@
 | `ContextWindow` | [`fit`](context.md#contextwindowfit) |
 | `Results` | [`current`](context.md#resultscurrent)、[`save`](context.md#resultssave)、[`project`](context.md#resultsproject)、[`query`](context.md#resultsquery)、[`clear`](context.md#resultsclear) |
 | `Pending` | [`respond`](recovery.md#pendingrespond) |
-| `Checkpoint` | [`respond`](recovery.md#checkpointrespond)、[`resolved`](recovery.md#checkpointresolved)、[`dumps`](recovery.md#checkpointdumps)、[`load`](recovery.md#checkpointload) |
+| `Checkpoint` | [`resolved`](recovery.md#checkpointresolved)、[`dumps`](recovery.md#checkpointdumps)、[`load`](recovery.md#checkpointload) |
 | `Team` | [`join`](team.md#teamjoin)、[`leave`](team.md#teamleave)、[`tell`](team.md#teamtell)、[`collect`](team.md#teamcollect)、[`snapshot`](team.md#teamsnapshot) |
 | `WorkerPool` | [`slot`](team.md#workerpoolslot) |
 

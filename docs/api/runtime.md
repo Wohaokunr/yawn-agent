@@ -1,12 +1,12 @@
 # 运行条件、资源计量与事件
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 本页区分执行前的预算约束、运行期间的累计计量和返回给调用方的结果记录。模型请求次数、传输尝试次数、工具提案数与实际派发数分别统计。
 
 ## Budget
 
-[源码](../../src/yawn_agent/budget.py#L58)
+[源码](../../src/yawn_agent/budget.py#L72)
 
 ```text
 Budget(
@@ -59,6 +59,12 @@ Budget.remaining(
 - 工具余额最低为零，仍可保留纯文本收尾机会。未知用量应显式传 `tokens=None`。
 - 标准检查点在恢复时自行还原累计量，传入的是总上限。将已扣减的余额再次作为总上限会重复扣减。
 
+```text
+Budget.load(data: dict[str, Any]) -> Budget
+```
+
+从可信快照重建预算并验证各项上限。
+
 ## ToolLimits
 
 [源码](../../src/yawn_agent/tools.py#L295)
@@ -71,7 +77,7 @@ ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
 
 ## SharedBudget
 
-[源码](../../src/yawn_agent/budget.py#L278)
+[源码](../../src/yawn_agent/budget.py#L323)
 
 ```text
 SharedBudget(limit: Budget)
@@ -149,6 +155,12 @@ SharedBudget.claim(count: int, *, final: bool = False) -> None
 
 检查并增加共享工具消耗。普通工具还要求后续推理轮次可用。
 
+```text
+SharedBudget.admission(limit: Budget) -> tuple[asyncio.Lock | None, float | None]
+```
+
+返回请求需要取得的计量锁与有效模型时限。只有设置共享 token 上限时才串行计量。
+
 ## AgentRound
 
 [源码](../../src/yawn_agent/engine.py#L40)
@@ -174,7 +186,7 @@ AgentRound(
 
 ## AgentResult
 
-[源码](../../src/yawn_agent/engine.py#L60)
+[源码](../../src/yawn_agent/engine.py#L80)
 
 冻结的单次执行结果，泛型参数为结构化值类型。恢复后计量字段包含同一任务此前的消耗。多次执行结果不能直接相加。
 
@@ -217,7 +229,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 ## Event
 
-[源码](../../src/yawn_agent/events.py#L13)
+[源码](../../src/yawn_agent/events.py#L23)
 
 冻结的运行事件。`on_event` 同步接收生命周期元数据，`AgentRun.stream` 还能接收临时正文。`run.events` 只保留选定事件，达到 256 条后先删除最早 64 条。
 
@@ -241,7 +253,7 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 ## Receipt
 
-[源码](../../src/yawn_agent/events.py#L55)
+[源码](../../src/yawn_agent/events.py#L65)
 
 ```text
 Receipt(run_id: str)

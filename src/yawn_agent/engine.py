@@ -56,9 +56,12 @@ class AgentRound:
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True, init=False)
 class Totals:
     """The same cumulative measurements survive a stop and a handoff."""
+
+    # On Python 3.10 the concrete dataclasses allocate all inherited slots.
+    __slots__ = ()
 
     rounds: int = 0
     tokens: int | None = None

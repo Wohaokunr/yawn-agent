@@ -495,6 +495,7 @@ class Batch:
             await policy.authorize(call)
             result = ToolOutput(approval.answer)
             if key:
+                policy.selection.sources.clear()
                 trace.usage.position(item.number)
                 record(
                     writes,
@@ -522,13 +523,13 @@ class Batch:
         call = item.call
         tool = self.tools.get(call.name)
         slots = tool._slots if tool else None
-        sources = policy.selection.sources
         cache = policy.reads
         key = (
             cache.key(call.name, item.arguments)
             if cache and not (tool and tool.writes)
             else None
         )
+        sources = policy.selection.sources
         if key is None:
             sources.clear()
         elif cache and (source := sources.get(key)):
@@ -572,31 +573,24 @@ class Batch:
                     except BaseException:
                         writes[-1] = replace(writes[-1], status="not_executed")
                         raise
+                    ready = False
                     try:
                         await self.verify(item, wait, write_key, policy)
                         if trace.usage.shared:
                             trace.usage.shared.check(needs_round=True)
-                    except BaseException:
-                        record(
-                            writes,
-                            item,
-                            write_key,
-                            "not_executed",
-                            wait,
-                            save,
-                            dispatched=False,
-                        )
-                        raise
-                    if policy.inbox.redirects():
-                        record(
-                            writes,
-                            item,
-                            write_key,
-                            "not_executed",
-                            wait,
-                            save,
-                            dispatched=False,
-                        )
+                        ready = not policy.inbox.redirects()
+                    finally:
+                        if not ready:
+                            record(
+                                writes,
+                                item,
+                                write_key,
+                                "not_executed",
+                                wait,
+                                save,
+                                dispatched=False,
+                            )
+                    if not ready:
                         return SUPERSEDED
             trace.stage("execute")
             trace.usage.dispatch()
@@ -813,7 +807,8 @@ class Selection:
         self, groups: frozenset[str], names: frozenset[str], tools: dict[str, Tool]
     ) -> None:
         self.groups, self.names, self.tools = groups, names, tools
-        self.sources.clear()
+        # In-flight reads keep their old directory, including during tool_done.
+        self.sources = {}
 
     def forget(self, call_ids: set[str]) -> None:
         for key, source in tuple(self.sources.items()):

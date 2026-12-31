@@ -1,6 +1,6 @@
 # 团队协作、并发与任务调度
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 `Team` 协调具备独立会话的长期成员。`WorkerPool` 控制运行容量。已有任务表和业务依赖的宿主可单独使用 `ready_tasks` 与 `run_team`。本页的 `K` 表示可哈希的成员或作业键。
 

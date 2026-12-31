@@ -1,10 +1,10 @@
 # yawn-agent
 
-**0.7.0rc6 · 本地候选** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc6/migration.md)
+**0.7.0rc7 · 本地候选** · [中文项目文档](docs/README.md) · [API 参考](docs/api/README.md) · [中文使用指南](docs/guide/README.md) · [API 与迁移说明](docs/releases/0.7.0rc7/migration.md)
 
 YawnAgent 使用 Python 标准库执行异步模型请求、工具调用和可恢复会话。一次普通对话只需 `result = await Agent(model).session().run("你好")`。连续交互或需要恢复时，请保留同一个会话。
 
-升级前先在旧环境处理格式 2 的未决检查点。格式 3 保留审批所需的原始位置。参见[迁移说明](docs/releases/0.7.0rc6/migration.md)与[执行时序](docs/architecture/lifecycle.md)。
+本版沿用检查点格式 3。会话领取任务，批次结算工具，预算账本记录消耗。原生宿主用 `Window.start` 统计裁剪，待答通过 `session.resume(answers)` 接管。参见[迁移说明](docs/releases/0.7.0rc7/migration.md)与[执行时序](docs/architecture/lifecycle.md)。
 
 Implement `async complete(request: ModelRequest) -> Reply` and reuse one `Agent` across independent sessions. Bind one conversation with `session = agent.session()` and use `await session.run("Hello")` for each new task. `session.turn()` creates an addressable single-use `AgentRun` for streaming, steering and delegation. Explicit `AgentRun(agent, session)` remains supported. A session accepts only one active run and commits history only after a successful final answer. Use a separate session per identity and visibility scope. Tool results remain in history. Provider continuations are discarded on commit by default. Only use `AgentSession(retain_continuations=True)` for a trusted, isolated in-memory conversation that needs opaque state across turns. Never serialize those messages or reuse that session across identities.
 
@@ -24,9 +24,9 @@ session = Agent(Echo()).session()
 print(asyncio.run(session.run("hello")).text)
 ```
 
-For a typed answer pass a trusted dataclass as `output=Answer` to Agent or a single turn. Add `Structured(Answer, validate=...)` for business rules. See the [API audit and migration guide](docs/releases/0.7.0rc6/migration.md) and [team ownership and recovery](docs/releases/0.7.0rc4/team.md).
+For a typed answer pass a trusted dataclass as `output=Answer` to Agent or a single turn. Add `Structured(Answer, validate=...)` for business rules. See the [API audit and migration guide](docs/releases/0.7.0rc7/migration.md) and [team ownership and recovery](docs/releases/0.7.0rc4/team.md).
 
-## Typed turns and independent members · 0.7.0rc6
+## Typed turns and independent members · 0.7.0rc7
 
 Run this offline after installing the core wheel.
 
@@ -77,7 +77,7 @@ Inspect `session.recovery` after the run exits. Resolve an uncertain write at it
 
 Use `result.completed` for a final answer and `result.committed` for conversation history. A delivery acknowledgement is separate. A task keeps its ID across runs. Replace its cumulative usage by task ID instead of summing snapshots. When `tokens` is unknown, `reported_tokens` preserves the known lower bound. A token cap still blocks additional requests.
 
-Use `@tool(writes=True, version="1")` to configure a declaration or `tool(existing_function, writes=True, version="1")` to keep the original callable. Large `Results.project` writes are asynchronous. Finish older checkpoints with the original wheels before switching. See the [migration guide](docs/releases/0.7.0rc6/migration.md).
+Use `@tool(writes=True, version="1")` to configure a declaration or `tool(existing_function, writes=True, version="1")` to keep the original callable. Large `Results.project` writes are asynchronous. Finish older checkpoints with the original wheels before switching. See the [migration guide](docs/releases/0.7.0rc7/migration.md).
 
 ## Small applications
 
@@ -206,7 +206,7 @@ For prepared plans, `run.settled_tools` contains the names of actual successful 
 
 From rc2, use named arguments other than the first text argument when constructing AgentResult. Read `exhausted` from the result. It follows `reason == "budget"`. Replace call-ID reconciliation with operation IDs and check the new in-flight Team.tell behavior above.
 
-Use 0.7.0rc6 with adapter 0.7.0rc4 and inference 0.1.15 for metered retries. See the [execution lifecycle](docs/architecture/lifecycle.md). [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Checkpoint format 3 requires the new loader. Session and shared account snapshots remain at format 1. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
+Use 0.7.0rc7 with adapter 0.7.0rc4 and inference 0.1.15 for metered retries. See the [execution lifecycle](docs/architecture/lifecycle.md). [Local stdio](integrations/yawn-agent-mcp/README.md) is a separate opt-in. The core has no third-party runtime dependencies. Finish or reconcile old tasks in their original environment first. Checkpoint format 3 requires the new loader. Session and shared account snapshots remain at format 1. It refuses legacy or unknown versions before claiming. No reverse conversion is supported. Stop consumers before rollback and restore the original wheels and their own compatible state together.
 
 Bind `persist=job.save` to the session for durable writes. This synchronous transaction must check the current owner and cursor, atomically replace the record and return None, raising on failure. It saves the approved intent before dispatch, then updates each outcome. After a crash a pre-dispatch record is uncertain until verified by the target. Persist the reconciled state before proceeding. Use explicit tool versions across processes, rotating the version on any implementation, authority or binding change. Never transfer a live parent or allow two owners to spend the same shared account. After verification, inference-only recovery may also discard a pending local suffix. Resolve external handoffs separately. A host must seal success, manage expiry and revocation, and record delivery independently. See [organize](examples/organize.py) for SQLite claims and independent target evidence.
 

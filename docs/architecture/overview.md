@@ -1,6 +1,6 @@
 # 系统架构
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / YawnAgent 0.7.0rc7
 
 ## 定位与设计目标
 
@@ -34,7 +34,12 @@ flowchart TB
     Batch --> Tool["工具函数或宿主派发"]
     Tool --> Replay["有序回填"]
     Replay --> Round
-    Run --> State["Checkpoint"]
+    Run --> Log["Transcript 未提交增量"]
+    Log --> State["Checkpoint"]
+    Session -->|领取与封存| State
+    Batch -->|认领与结算| Budget
+    Run --> Signals["Inbox 干预与回执"]
+    Run --> Trace["Trace 事件与计时"]
     Run --> Result["AgentResult"]
     State --> Store["宿主持久存储"]
     Result --> Host
@@ -69,10 +74,12 @@ flowchart LR
     definition --> agent
     definition --> session
     agent --> session
+    agent --> events
     agent --> batch
     agent --> concurrency
     session --> context
     session --> checkpoint
+    batch --> concurrency
     batch --> checkpoint
     batch --> budget
     checkpoint --> budget
@@ -92,12 +99,17 @@ flowchart LR
 | `Agent` | 应用或配置版本 | 应用创建，按配置变更重新构造 | 模型、工具集合、固定指令、默认策略 |
 | `AgentSession` | 单一身份的一段对话 | `Agent.session` 创建，应用持有 | 已提交历史、绑定的检查函数、未决检查点 |
 | `_Binding` | 会话绑定期 | 由定义创建，随会话释放 | 静态工具上限、守卫和共享账户身份，不持久化可调用对象 |
-| `Decision` | 一次成员预留 | 调度进入时捕获代次，退出释放 | 工作任务、候选回合和接纳状态 |
+| `Decision` | 一次成员预留 | 进入时将决定对象本身预留给会话，退出释放 | 工作任务、候选回合和接纳状态 |
 | `_Usage` | 一个逻辑任务 | 新建或从当前游标恢复 | 本地累计值，在回复、错误和未决状态间使用同一份计量 |
 | `WriteReceipt` | 一个操作 | 意图、派发、对账沿用一个操作 ID | 操作状态、提案位置和绑定，宿主另存目标证据 |
-| `AgentRun` | 一次运行或一次恢复 | `turn` 或构造器创建，结束后不可复用 | 当前阶段、临时消息、批次、计量、事件、结果 |
+| `AgentRun` | 一次运行或一次恢复 | `turn` 或构造器创建，结束后不可复用 | 一次性入口、身份代次、控制、事件和最终结果 |
+| `Transcript` | 一次执行 | 领取前校验当前游标，退出按需生成下一版本 | 待提交行、已见调用、写入证据和未结算批次 |
+| `Selection` | 本次工具授权 | 由静态定义筛选，重新选择时清除读引用 | 活跃组、指定工具名、目录和可重用读取 |
+| `Policy` | 本次调度 | 在截止时间确定后绑定，调用完成后释放 | 仅提供授权、停止、工具目录及输出投影等能力 |
+| `Trace` 与 `Inbox` | 本次发布和控制 | 流提前关闭先解除队列，清理后终结回执 | 阶段计时、观察通道、排队输入及待交付回执 |
+| `WorkerPool` | 同一事件循环 | 进入时按总量与键认领，离开时再准入 | 活跃计数和等待顺序，成员等候子任务时归还容量 |
 | `AgentRound` | 一轮推理 | 运行循环计算，进入模型前可再次收紧 | 序号、收尾条件、可用额度、本轮回调 |
-| `Batch` | 一批工具提案 | 预检成功后创建，完成或转入检查点后释放 | 原回复、校验结果、审批答复、已完成输出 |
+| `Batch` | 一批工具提案 | 持有提案，预检成功后纳入可恢复范围 | 原回复、校验结果、审批答复、已完成输出 |
 | `AgentResult` | 一次运行的返回值 | 由运行或团队生成，宿主按需留存 | 结束原因、提交状态、可见内容、累计消耗 |
 | `Checkpoint` | 未决任务的一次可领取版本 | 运行生成，恢复、对账或放弃时消费 | 配对历史、待办、写入凭据、预算和绑定条件 |
 | `SharedBudget` | 一组相关任务 | 宿主创建或恢复一次，相关运行共享 | 已用轮次、工具额度、总用量、活跃时间 |

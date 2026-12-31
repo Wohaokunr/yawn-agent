@@ -227,7 +227,7 @@ class Team(Generic[K]):
 
     def leave(self, name: K) -> None:
         """Revoke running work and fence queued requests even on same-session rejoin."""
-        self._members.pop(name).revoke()
+        self._members.pop(name)._revoke_member()
 
     def snapshot(self, *, only: Iterable[K] | None = None) -> dict[K, dict[str, Any]]:
         """Export idle members together, or just the seats committing a decision.
@@ -399,7 +399,7 @@ class Team(Generic[K]):
                 await visit(guarded, final=True)
             ordered = {}
             for name, (member, _) in requests.items():
-                result = results[name]
+                result = results.pop(name)
                 if not member.valid:
                     result = withhold(result, "revoked")
                 elif on_result is None and result.completed:

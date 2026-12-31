@@ -1,6 +1,6 @@
 # 模型协议与结构化输出
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc7
 
 本规范定义核心与模型实现之间的消息格式、工具提案、用量上报及结构化结果校验。核心包不依赖供应商 SDK。
 
@@ -147,7 +147,7 @@ ModelError(
 
 ## Structured
 
-[源码](../../src/yawn_agent/tools.py#L362)
+[源码](../../src/yawn_agent/tools.py#L354)
 
 ```text
 Structured(

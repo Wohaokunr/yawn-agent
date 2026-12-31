@@ -1,6 +1,6 @@
 # 运行生命周期与状态约束
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc6
+[项目文档](../README.md) / YawnAgent 0.7.0rc7
 
 本规范说明 `AgentRun` 的执行顺序、状态变更和异常退出契约。下划线方法为实现定位信息，不属于宿主扩展接口。
 
@@ -26,6 +26,8 @@ sequenceDiagram
     participant H as 宿主
     participant S as AgentSession
     participant R as AgentRun
+    participant U as 预算账本
+    participant B as Batch
     participant M as Model
     participant T as Tool
     H->>S: session.run(message)
@@ -33,27 +35,29 @@ sequenceDiagram
     R->>S: 校验绑定并取得独占权
     loop 仍有推理或工具工作
         R->>R: 处理控制、检查余额、组装上下文
-        R->>R: 排队后复核授权与共享额度
+        R->>U: 排队后复核授权与共享额度
         R->>M: complete(request)
         M-->>R: Reply 或异常
-        R->>R: 结算当次用量
+        R->>U: 结算已知或未知用量
         alt 存在工具提案
-            R->>R: 整批预检、逐项授权及审查
+            R->>B: 整批预检、逐项授权及审查
             break 需要审批
                 R->>S: 保存待办与已结算前缀
                 R-->>H: waiting，结束本次执行
             end
-            R->>T: 执行已批准操作
-            T-->>R: 工具结果
-            R->>R: 记录写入状态并按序回填
+            B->>U: 认领工具额度
+            B->>T: 执行已批准操作
+            T-->>B: 工具结果
+            B-->>R: 先结算写入凭据，再交回有序前缀
         else 最终文本
             R->>R: 输出校验及最终授权
         end
     end
     opt 已获得可接受答案
         R->>S: 正式提交或暂存团队草稿
-        R-->>H: 返回结果
     end
+    R->>S: 封存未决事实、释放执行权
+    R-->>H: 返回结果或传播异常
 ```
 
 图中 `waiting` 是本次执行的返回边界。后续 `resume` 创建新的执行周期，先处理剩余工具后缀，再按需请求模型。直接调用 `AgentRun.run` 时，运行对象已由调用方创建。
@@ -122,21 +126,21 @@ sequenceDiagram
 
 | 阶段 | 主要实现 | 进入条件及状态变化 |
 | --- | --- | --- |
-| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L199)、[`_start`](../../src/yawn_agent/agent.py#L1568) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
-| `prepare` | [`_run`](../../src/yawn_agent/agent.py#L858)、[`_context`](../../src/yawn_agent/agent.py#L1005) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
-| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L731) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
-| `preflight` | [`_tools_reply`](../../src/yawn_agent/agent.py#L941)、[`_prepare`](../../src/yawn_agent/agent.py#L1312) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
-| `authorization` | [`_execute`](../../src/yawn_agent/agent.py#L1404)、[`_reviewed_call`](../../src/yawn_agent/agent.py#L1351) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
-| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L611)、[`_snapshot`](../../src/yawn_agent/agent.py#L538) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
-| `execute`、`project` | [`_dispatch`](../../src/yawn_agent/agent.py#L1145)、[`_settle_write`](../../src/yawn_agent/agent.py#L1279) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
-| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L1089) | 按原始提案顺序回填已结算的输出前缀 |
-| `validate` | [`Structured.parse`](../../src/yawn_agent/tools.py#L394) | 验证最终输出。允许纠错时只追加最近一次诊断并关闭工具 |
-| `commit` | [`_commit`](../../src/yawn_agent/session.py#L244)、[`Decision.accept`](../../src/yawn_agent/session.py#L429) | 普通会话提交完整增量，团队保留候选记录等待接受，原生计划由宿主提交 |
-| 退出 | [`_finish` 清理段](../../src/yawn_agent/agent.py#L1696) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
+| 取得会话 | [`_claim`](../../src/yawn_agent/session.py#L216)、[`_start`](../../src/yawn_agent/agent.py#L789) | 检查单次使用、会话占用、绑定、代次和未决写入。恢复时消费旧检查点，恢复累计量和已见提案 |
+| `prepare` | [`AgentRun._advance`](../../src/yawn_agent/agent.py#L918)、[`_context`](../../src/yawn_agent/agent.py#L463) | 检查控制和本任务余额，注入待处理输入，计算收尾条件与本轮上下文 |
+| `queue`、`inference` | [`_request`、`_infer`](../../src/yawn_agent/agent.py#L517) | 进入共享计量区间后再次核对权限、额度与时限，调用前计入轮次，退出时结算真实用量 |
+| `preflight` | [`AgentRun._process`](../../src/yawn_agent/agent.py#L1020)、[`Batch.prepare`](../../src/yawn_agent/batch.py#L95) | 审查本轮工具边界，解析整批提案并验证静态约束。预览到此结束 |
+| `authorization` | [`Batch.execute`](../../src/yawn_agent/batch.py#L368)、[`Batch.resolve`](../../src/yawn_agent/batch.py#L462) | 复核许可、动态可用性、审批引用和已有操作。权限复核还可出现在模型返回后和最终提交前 |
+| `waiting`、`persist` | [`_park`](../../src/yawn_agent/agent.py#L684)、[`_snapshot`](../../src/yawn_agent/agent.py#L725) | 配对已完成前缀，保存待办与累计状态。写入前后也可单独进入持久化阶段 |
+| `execute`、`project` | [`Batch.dispatch`](../../src/yawn_agent/batch.py#L513)、[`record`](../../src/yawn_agent/batch.py#L652) | 认领额度、派发工具、更新写入凭据，再转换模型可见结果 |
+| `replay` | [`_replay`](../../src/yawn_agent/agent.py#L659) | 按原始提案顺序回填已结算的输出前缀 |
+| `validate` | [`Structured.parse`](../../src/yawn_agent/tools.py#L386) | 验证最终输出。允许纠错时只追加最近一次诊断并关闭工具 |
+| `commit` | [`_commit`](../../src/yawn_agent/session.py#L291)、[`AgentSession.accept`](../../src/yawn_agent/session.py#L399) | 普通会话提交完整增量，团队保留候选记录等待接受，原生计划由宿主提交 |
+| 退出 | [`_finish` 清理段](../../src/yawn_agent/agent.py#L1095) | 处理未核实写入、结束输入回执、释放会话占用、清理临时批次和读缓存、发布结束事件 |
 
 `phase` 描述结果生成时的阶段。恢复位置由检查点确定。多个阶段可重复进入。诊断应同时使用结果、会话检查点和业务记录。
 
-普通推理从 `_start` 领取会话，`_begin` 同步接管任务，`_drive` 在限时范围运行 `_run`，再由 `AgentSession._publish` 提交。无论是否成功，`_finish` 在处理游标后归还执行权。模型请求和工具上下文的回调只在所属调用内有效。观察回调与主动控制分开，宿主提交、审批和持久化失败仍向调用者传播。
+普通推理从 `_start` 取得执行权并同步接管任务，`_advance` 在限时范围处理模型决定。新工具提案和恢复后缀共用 `_process`，最终由 `AgentSession._publish` 提交。无论是否成功，`_finish` 在处理游标后归还执行权。模型请求和工具上下文的回调只在所属调用内有效。观察回调与主动控制分开，宿主提交、审批和持久化失败仍向调用者传播。
 
 ## 预算判定
 
@@ -173,10 +177,10 @@ sequenceDiagram
 
 1. `Checkpoint.load` 在验证数据后调用宿主的 `claim(scope, id)`。存储认领与本进程执行权分开。宿主应有独占记录、到期策略和已交回答复的可靠副本。
 2. `AgentRun.resume` 比对本次定义、预算上限、身份、工具及受保护历史绑定。`Checkpoint._answers` 检查外部义务、额度及答复类型。上述检查拒绝时，尚未消费本地检查点。
-3. `AgentSession._claim` 复核会话代次、预留席位、未决写入和检查点对象身份，消费当前版本。`_begin` 在任何可等待边界前恢复任务 ID、计量、写入事实和附有答复的 `Batch`，然后发出 `resumed`。每个运行仍有独立 ID。
+3. `AgentSession._claim` 复核会话代次、预留席位、未决写入和检查点对象身份，消费当前版本。`_start` 在任何可等待边界前恢复任务 ID、计量、写入事实和附有答复的 `Batch`，然后发出 `resumed`。每个运行仍有独立 ID。
 4. `_verify_writes` 核对旧写入的权限、规范化参数和审批指纹。受保护交换中的读取也需重新核实当前许可。未结算调用重新预检。每一项在使用答复之前重做许可和审批判断。一个待办的答复只允许合并一次。
 5. `Batch.remaining` 在预检前保留原提案，串行时按实际记账位置划分，发生并行空缺时按已开始的调用 ID 排除。`Batch.settle` 按提案顺序形成可回填前缀。已开始但不连续的读可能没有正文，写入始终串行。`_snapshot` 仅持久化已配对历史及必要的写入占位。禁止持久化待投影的外部原文。
-6. `_park`、`_finish_checkpoint` 从当前事实生成下一版本。恢复间发生的写入、已接受的外部结果和已消耗预算不会随旧版本回滚。存储事务如未确认成功，先核对持久游标。撤权只留最少的写入依据，禁止恢复原上下文。
+6. `_park`、`_finish` 从当前事实生成下一版本。恢复间发生的写入、已接受的外部结果和已消耗预算不会随旧版本回滚。存储事务如未确认成功，先核对持久游标。撤权只留最少的写入依据，禁止恢复原上下文。
 7. 会话只在正式接纳时纳入完成的交互。团队按席位接纳，未接纳草稿不能进入快照。宿主另行核实业务事务和最终交付。参见[故障矩阵](../releases/0.7.0rc5/interruptions.md)。
 
 普通首轮中，尚无派发、待答项或认领事实的新提案若被控制信号抢先，可留给下一轮重新推理。已开始批次的暂停保留待执行项。实时纠偏可以舍弃过时的本地提案，不能据此消除已经交回的外部结果。持续权限变化应通过 `current`、`permit` 及撤权处理，不能依赖工具在目录中的显示状态。

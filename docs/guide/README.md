@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-适用版本为 `yawn-agent 0.7.0rc6`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+适用版本为 `yawn-agent 0.7.0rc7`，支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。每个 Python 代码块都是完整脚本，可以单独保存成 `demo.py` 运行。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
@@ -27,11 +27,11 @@
 $dist = '.\dist'
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
-uv pip install --python $python "$dist\yawn_agent-0.7.0rc6-py3-none-any.whl"
+uv pip install --python $python "$dist\yawn_agent-0.7.0rc7-py3-none-any.whl"
 & $python -I -c "from importlib.metadata import version; print(version('yawn-agent'))"
 ```
 
-看到 `0.7.0rc6` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
+看到 `0.7.0rc7` 就可以继续。只有源码时，把上面的 wheel 安装命令换成 `uv pip install --python $python .`。已有带 pip 的 Python 环境也可以直接用 `python -m pip install .`。从源码构建需要能取得构建依赖。
 
 ## 第一次对话
 
@@ -406,7 +406,7 @@ unknown 1
 
 ## 保存和恢复
 
-当前检查点使用格式 3。请先用原版本完成或对账旧待办。恢复后按 `session.recovery` 确定下一步，参见[迁移说明](../releases/0.7.0rc6/migration.md)。
+当前检查点使用格式 3。请先用原版本完成或对账旧待办。恢复后按 `session.recovery` 确定下一步，参见[迁移说明](../releases/0.7.0rc7/migration.md)。
 
 先分清两种数据。`chat.snapshot()` 保存已提交会话和待办的标识。`chat.checkpoint` 保存未完成任务的执行位置、审批项、已用额度和写入凭据。只有会话快照时，无法继续一个待审批任务。
 
@@ -683,4 +683,4 @@ asyncio.run(main())
 | 多轮讨论与定向交接 | [roundtable.py](../../examples/roundtable.py) |
 | 隐藏身份、暗票、成员退出和断点续局 | [werewolf.py](../../examples/werewolf.py) |
 
-狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc6 迁移说明](../releases/0.7.0rc6/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。
+狼人杀使用第 4 版存档。旧游戏须由原版本完成。重新接管要保持原种子、规则、模型配置及存储目标，独占新版本后旧进程不得继续写入。从源码仓库根目录执行 `& $python -I -X utf8 examples/werewolf.py --seed 7` 即可离线跑完一局。更多细节见 [API 与 rc7 迁移说明](../releases/0.7.0rc7/migration.md)、[架构与故障边界](../architecture/lifecycle.md)和[本地 MCP 工具接入](../../integrations/yawn-agent-mcp/README.md)。

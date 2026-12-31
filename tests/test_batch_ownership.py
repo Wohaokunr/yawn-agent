@@ -11,6 +11,7 @@ from yawn_agent import (
     RunPlan,
     ToolCall,
     ToolOutput,
+    Wait,
     call_key,
     tool,
 )
@@ -18,6 +19,11 @@ from yawn_agent import (
 
 class BatchOwnership(IsolatedAsyncioTestCase):
     async def test_reselect_drops_prior_read_even_if_name_stays_visible(self):
+        for kind, call_id in (("permission", "b"), ("tool_done", "a")):
+            with self.subTest(kind=kind, call_id=call_id):
+                await self.change_during(kind, call_id)
+
+    async def change_during(self, kind, call_id):
         count = 0
 
         @tool
@@ -27,7 +33,7 @@ class BatchOwnership(IsolatedAsyncioTestCase):
             return str(count)
 
         def observe(event):
-            if event.kind == "permission" and event.call_id == "b":
+            if event.kind == kind and event.call_id == call_id:
                 run.activate("extra")
 
         model = AsyncMock()
@@ -90,3 +96,39 @@ class BatchOwnership(IsolatedAsyncioTestCase):
         self.assertEqual(
             (result.reason, result.dispatched, effects), ("revoked", 0, [])
         )
+
+    async def test_external_write_invalidates_prior_reads(self):
+        count = 0
+
+        @tool
+        def read():
+            nonlocal count
+            count += 1
+            return str(count)
+
+        @tool(writes=True)
+        def save():
+            raise AssertionError("The operation was already executed by the host")
+
+        def review(item):
+            if item.call.id == "a":
+                return Wait("confirm", "Read?", "before")
+            if item.call.id == "e":
+                return Wait("external", "Result?", "write")
+            return None
+
+        model = AsyncMock()
+        calls = (
+            ToolCall("a", "read", "{}"),
+            ToolCall("e", "save", "{}"),
+            ToolCall("b", "read", "{}"),
+        )
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+        session = Agent(model, [read, save]).session(review=review)
+        read_request, external = (await session.run("go")).waiting
+        run = session.turn()
+        run.reads = ReadCache(call_key, lambda _: "duplicate")
+        result = await run.resume({read_request.id: True, external.id: "ok"})
+        self.assertEqual((result.dispatched, result.reused, count), (2, 0, 2))
+        self.assertEqual([w.id for w in result.writes], [external.id])
+        self.assertEqual(model.complete.await_args.args[0].messages[-1].text, "2")
