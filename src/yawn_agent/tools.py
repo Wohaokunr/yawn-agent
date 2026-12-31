@@ -61,7 +61,7 @@ class ToolContext:
             or not re.fullmatch(r"[a-z][a-z0-9_]{0,23}", stage)
         ):
             raise ValueError("Invalid progress")
-        if self._report:
+        if self._report is not None:
             await self._report(done, total, stage)
 
 
@@ -85,7 +85,7 @@ class Tool:
     _parameters: dict[str, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.confirm:
+        if self.confirm is not None:
             object.__setattr__(self, "writes", True)
         if self.parallel_safe and self.writes:
             raise ValueError("Writes must be serial")
@@ -96,7 +96,7 @@ class Tool:
                 self.context,
                 self.writes,
                 self.group,
-                bool(self.confirm),
+                self.confirm is not None,
                 self.spec._schema,
             )
         )

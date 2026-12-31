@@ -197,3 +197,26 @@ class Claims(IsolatedAsyncioTestCase):
         session = Agent(model, [lookup]).session(permit=permit, review=review)
         result = await session.run("check")
         self.assertEqual((result.reason, effects), ("revoked", []))
+
+    async def test_external_result_revoked_by_review_keeps_only_operation_id(self):
+        effects = []
+        model = AsyncMock()
+        model.complete.return_value = Reply(tool_calls=(ToolCall("a", "save", "{}"),))
+        permit = AsyncMock(return_value=True)
+        revoke = False
+
+        def review(_):
+            if revoke:
+                permit.return_value = False
+            return Wait("external", "save?", "v1")
+
+        chat = Agent(model, [definition(effects)]).session(permit=permit, review=review)
+        (pending,) = (await chat.run("go")).waiting
+        revoke = True
+        result = await chat.resume({pending.id: "private"})
+        self.assertEqual(
+            (result.reason, effects, model.complete.await_count), ("revoked", [], 1)
+        )
+        state = chat.checkpoint
+        self.assertEqual((state.writes[0].id, state.history), (pending.id, ()))
+        self.assertNotIn("private", state.dumps(lambda _: True))

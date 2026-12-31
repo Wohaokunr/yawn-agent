@@ -46,15 +46,15 @@ def review_call(
     if not definition:
         return None, ""
     wait = None
-    if review or definition.confirm:
+    if review is not None or definition.confirm is not None:
         before = call_key(item.call.name, item.arguments)
-        if definition.confirm:
+        if definition.confirm is not None:
             wait = definition.confirm(item)
             if not isinstance(wait, Wait) or wait.kind != "confirm":
                 raise ValueError("A write confirmation is required")
-            if review and review(item) not in (None, wait):
+            if review is not None and review(item) not in (None, wait):
                 raise ValueError("Conflicting approval policies")
-        elif review:
+        elif review is not None:
             wait = review(item)
         if before != call_key(item.call.name, item.arguments):
             raise Revoked
@@ -312,7 +312,7 @@ def prepare(
         if plan is None:
             decision = tools[call.name].normalize(values)
         else:
-            decision = plan.preflight(item) if plan.preflight else None
+            decision = plan.preflight(item) if plan.preflight is not None else None
         if isinstance(decision, dict):
             item = replace(item, arguments=decision)
             decision = True
@@ -344,7 +344,7 @@ def prepare(
             if not controls or preview:
                 over = True
             elif rejection is None:
-                assert plan and plan.repair
+                assert plan and plan.repair is not None
                 rejection = ToolOutput(plan.repair(call, "budget"), status="denied")
         batch.append((item, rejection))
     if over or invalid:

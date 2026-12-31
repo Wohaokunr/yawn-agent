@@ -159,7 +159,7 @@ class Agent(Generic[T]):
             step.current,
             step.max_output_tokens,
         )
-        if self.estimate_input and step.remaining_tokens is not None:
+        if self.estimate_input is not None and step.remaining_tokens is not None:
             estimate = self.estimate_input(request)
             if type(estimate) is not int or estimate < 0:
                 raise ValueError("Invalid input estimate")

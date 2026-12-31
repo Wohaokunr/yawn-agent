@@ -127,7 +127,9 @@ class AgentRun(Generic[T]):
             self.allowed_tools = frozenset(self.allowed_tools)
         if self.session._binding:
             self.session._binding.check(self)
-        if (self.review or self.persist) and isinstance(self.agent, RunPlan):
+        if (self.review is not None or self.persist is not None) and isinstance(
+            self.agent, RunPlan
+        ):
             raise ValueError("Prepared plans own their confirmation transactions")
         self._budget = (
             _limit.tightened(self.agent.budget) if _limit else self.agent.budget
@@ -176,7 +178,9 @@ class AgentRun(Generic[T]):
                 and all(self._tools.get(name) is tools[name] for name in allowed_tools)
             )
 
-        if self.persist and any(tools[name].writes for name in allowed_tools):
+        if self.persist is not None and any(
+            tools[name].writes for name in allowed_tools
+        ):
             raise ValueError("A delegated write needs its own durable owner")
         child = AgentRun(
             agent,
@@ -407,7 +411,7 @@ class AgentRun(Generic[T]):
             not self._closed
             or result is not self.result
             or result.reason != "stop"
-            or (self.current and await self.current() is not True)
+            or (self.current is not None and await self.current() is not True)
             or self.session._epoch != self._epoch
         ):
             raise ValueError("No matching completed delivery")
@@ -447,7 +451,13 @@ class AgentRun(Generic[T]):
             )
         )
 
-    async def _authorize(self) -> None:
+    async def _authorize(self, call: ToolCall | None = None) -> None:
+        if (
+            call is not None
+            and self.permit is not None
+            and await self.permit(call) is not True
+        ):
+            raise Revoked
         if (
             self.current is not None and await self.current() is not True
         ) or not self._live():
@@ -480,7 +490,7 @@ class AgentRun(Generic[T]):
                     text=text,
                 )
             )
-            if blocked and self.on_text:
+            if blocked and self.on_text is not None:
                 await self._authorize()
                 if self._redirect():
                     return
@@ -554,7 +564,7 @@ class AgentRun(Generic[T]):
         )
 
     def _save(self, state: Checkpoint) -> None:
-        if self.persist:
+        if self.persist is not None:
             outcome = self.persist(state)
             if outcome is not None:
                 if iscoroutine(outcome):
@@ -602,7 +612,7 @@ class AgentRun(Generic[T]):
                     self.shared.claim(1)
         state = self._snapshot(handoff=bool(waiting))
         self.session.checkpoint = state
-        if self.persist:
+        if self.persist is not None:
             self._stage("persist")
             self._save(state)
             self._stage("waiting")
@@ -654,9 +664,6 @@ class AgentRun(Generic[T]):
         for receipt in self._writes:
             call = receipt.call
             await self._authorize()
-            if self.permit and await self.permit(call) is not True:
-                raise Revoked
-            await self._authorize()
             raw = parse_arguments(call.arguments)
             item = Invocation(
                 call,
@@ -676,12 +683,15 @@ class AgentRun(Generic[T]):
             ):
                 raise Revoked
 
-        if self.permit:
+            await self._authorize(call)
+
+        if self.permit is not None:
+            await self._authorize()
             written = {w.call.id for w in self._writes}
             for row in state.history[state.protected_from :]:
                 for call in row.calls:
-                    if call.id not in written and await self.permit(call) is not True:
-                        raise Revoked
+                    if call.id not in written:
+                        await self._authorize(call)
 
     async def _request(
         self, step: AgentRound, feedback: Message | None
@@ -707,6 +717,7 @@ class AgentRun(Generic[T]):
                         await owner.current() is True
                         and owner is not None
                         and owner._live()
+                        and not owner._redirect()
                     )
 
                 async def publish(text: str) -> None:
@@ -761,13 +772,7 @@ class AgentRun(Generic[T]):
         request = None
         offered: dict[str, Tool] = {}
         if not isinstance(self.agent, RunPlan):
-            offered = (
-                {}
-                if step.final
-                or step.remaining_calls == 0
-                or self._budget.batch.calls == 0
-                else self._tools
-            )
+            offered = {} if step.final or step.remaining_calls == 0 else self._tools
             request = self.agent._request(step, messages, offered)
         self._check_time(model_deadline)
         if not self._live():
@@ -787,6 +792,8 @@ class AgentRun(Generic[T]):
         except ModelError as exc:
             report = exc
             if str(exc) == "revoked":
+                if self._redirect() and self._live():
+                    return None
                 raise Revoked from exc
             raise
         finally:
@@ -964,7 +971,9 @@ class AgentRun(Generic[T]):
         self, step: AgentRound, feedback: Message | None
     ) -> tuple[Message, ...]:
         assert not isinstance(self.agent, RunPlan)
-        context = await self.agent.context(step) if self.agent.context else ()
+        context = (
+            await self.agent.context(step) if self.agent.context is not None else ()
+        )
         prefix = self.agent._prefix
         if self._contract:
             prefix += (Message("system", self._contract.instructions),)
@@ -1085,9 +1094,7 @@ class AgentRun(Generic[T]):
     ) -> None:
         name = item.call.name
         decision, binding = review_call(item, batch.tools.get(name), self.review)
-        if self.permit and await self.permit(item.call) is not True:
-            raise Revoked
-        await self._authorize()
+        await self._authorize(item.call)
         if (
             not self._live()
             or self._tools_closed()
@@ -1125,7 +1132,13 @@ class AgentRun(Generic[T]):
             return ToolOutput(self.reads.duplicate(source[1]))
         blocked = self._stream is not None and self._stream.full()
         await self._emit("tool", item.call, retain=True)
-        if queued or blocked or self.on_event or review or self.review:
+        if (
+            queued
+            or blocked
+            or self.on_event is not None
+            or review is not None
+            or self.review is not None
+        ):
             # Either the subscriber or a synchronous observer may change access.
             await self._recheck(batch, item, review, write_key)
         if not self._live():
@@ -1141,7 +1154,7 @@ class AgentRun(Generic[T]):
             batch.started.add(item.call.id)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
-            if self.persist:
+            if self.persist is not None:
                 # A crash anywhere after this atomic claim needs target evidence.
                 try:
                     self._settle_write(
@@ -1200,7 +1213,7 @@ class AgentRun(Generic[T]):
             raise
         # A last-hop denial never reached the target. Close any durable intent,
         # but do not invent a write receipt when no intent was published.
-        if write_key and (result.status != "denied" or self.persist):
+        if write_key and (result.status != "denied" or self.persist is not None):
             if result.status in ("cancelled", "interrupted"):
                 result = replace(result, status="unknown")
             self._settle_write(
@@ -1211,7 +1224,7 @@ class AgentRun(Generic[T]):
                 else "not_executed",
                 review,
             )
-        if not isinstance(self.agent, RunPlan) and self.agent.project:
+        if not isinstance(self.agent, RunPlan) and self.agent.project is not None:
             result = await self._project(item, result)
         await self._emit("tool_done", item.call, result.status)
         if key is not None and result.cacheable:
@@ -1219,7 +1232,7 @@ class AgentRun(Generic[T]):
         return result
 
     async def _project(self, item: Invocation, result: ToolOutput) -> ToolOutput:
-        assert not isinstance(self.agent, RunPlan) and self.agent.project
+        assert not isinstance(self.agent, RunPlan) and self.agent.project is not None
         self._stage("project")
         await self._authorize()
         text = self.agent.project(item, result)
@@ -1253,7 +1266,7 @@ class AgentRun(Generic[T]):
                     dispatched=dispatched,
                 )
             )
-        if self.persist and self._live():
+        if self.persist is not None and self._live():
             previous = self._phase
             self._stage("persist")
             self._save(self._snapshot())
@@ -1319,9 +1332,10 @@ class AgentRun(Generic[T]):
                 request,
                 review=self.review,
                 writes=self._writes,
-                together=not (
-                    self.permit or self.shared or self.current or self.stop_tools
-                ),
+                together=self.permit is None
+                and self.shared is None
+                and self.current is None
+                and self.stop_tools is None,
                 project=not isinstance(self.agent, RunPlan)
                 and self.agent.project is not None,
             )
@@ -1331,6 +1345,8 @@ class AgentRun(Generic[T]):
             await self._emit("denied", call)
         elif approval and approval.wait.kind != "confirm":
             assert isinstance(approval.answer, str)
+            # The host already acted. Recheck after review, before revealing the answer.
+            await self._authorize(call)
             result = ToolOutput(approval.answer)
             if key:
                 self._usage.calls = item.number
@@ -1340,7 +1356,7 @@ class AgentRun(Generic[T]):
             if (
                 approval.wait.kind == "external"
                 and not isinstance(self.agent, RunPlan)
-                and self.agent.project
+                and self.agent.project is not None
             ):
                 result = await self._project(item, result)
         else:
@@ -1658,7 +1674,7 @@ class AgentRun(Generic[T]):
             self._processed.clear()
         try:
             if (
-                self.persist
+                self.persist is not None
                 and self.session.checkpoint
                 and reason in {"failed", "timeout", "cancelled"}
                 and self._phase != "persist"

@@ -322,7 +322,7 @@ class Team(Generic[K]):
                         if callable(output) and not isinstance(output, type)
                         else output
                     )
-                    extra = context(name) if context else ()
+                    extra = context(name) if context is not None else ()
                     if not self._owns(name, member):
                         return "revoked"
                     await member.submit(prompts[name], contract, extra, deadline)

@@ -221,7 +221,7 @@ class _Usage:
             ),
             stopped,
             tokens,
-            calls,
+            calls if limit.batch.calls else 0,
             max_output_tokens=minimum(tokens, limit.max_output_tokens),
         )
 
@@ -380,7 +380,9 @@ class SharedBudget:
             step,
             final=step.final or (not preview and self.rounds + 1 == self.limit.rounds),
             remaining_tokens=remaining,
-            remaining_calls=minimum(step.remaining_calls, self.remaining_calls),
+            remaining_calls=minimum(step.remaining_calls, self.remaining_calls)
+            if self.limit.batch.calls
+            else 0,
             max_output_tokens=minimum(
                 minimum(step.max_output_tokens, remaining), self.limit.max_output_tokens
             ),
