@@ -35,7 +35,6 @@ from .tools import (
     OutputError,
     ReadCache,
     ToolContext,
-    ToolLimits,
     ToolOutput,
     call_key,
     parse_arguments,
@@ -44,7 +43,7 @@ from .tools import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from .engine import Budget
+    from .budget import Budget
     from .model import ToolCall, ToolSpec
     from .team import _Seat
     from .tools import Structured, Tool
@@ -721,7 +720,12 @@ class AgentRun(Generic[T]):
         # Providers may retain a request. Only the pending call owns a live binding.
         owner: AgentRun | None = self
         try:
-            if step.on_text is not None or step.current is not None or self.reads:
+            streaming = (
+                (self.on_text is not None or self._stream is not None)
+                and not self.dry_run
+                and self._contract is None
+            )
+            if streaming or self.current is not None or self.reads or self._settled:
 
                 async def current() -> bool:
                     if owner is None or not owner._live():
@@ -744,23 +748,22 @@ class AgentRun(Generic[T]):
                 step = replace(
                     step,
                     forget_reads=forget_reads if self.reads else None,
-                    current=current if step.current is not None else None,
-                    on_text=publish if step.on_text else None,
+                    settled_tools=self._settled,
+                    current=current if self.current is not None else None,
+                    on_text=publish if streaming else None,
                 )
             messages = (
                 await self._context(step, feedback) if isinstance(agent, Agent) else ()
             )
             await self._emit("model", retain=True)
-            meter = (
-                shared._meter if shared and shared.limit.tokens is not None else None
+            meter, duration = (
+                shared._admission(self._budget)
+                if shared
+                else (None, self._budget.model_seconds)
             )
             if meter:
                 self._stage("queue")
             async with meter or nullcontext():
-                duration = minimum(
-                    self._budget.model_seconds,
-                    shared.limit.model_seconds if shared else None,
-                )
                 if duration is None:
                     return await self._infer(step, messages)
                 deadline = perf_counter() + duration
@@ -791,9 +794,7 @@ class AgentRun(Generic[T]):
             raise _Revoked
         if self._redirect():
             return None
-        if shared:
-            shared.begin()
-        self._usage.rounds += 1
+        self._usage.begin(shared)
         self._stage("inference")
         report: Reply | ModelError | None = None
         try:
@@ -809,9 +810,7 @@ class AgentRun(Generic[T]):
                 raise _Revoked from exc
             raise
         finally:
-            if shared:
-                shared.settle(report)
-            self._usage.settle(report)
+            self._usage.settle(report, shared)
             del report  # Break a ModelError -> traceback -> frame cycle.
 
     async def _run(
@@ -843,16 +842,14 @@ class AgentRun(Generic[T]):
                     if control == "pause"
                     else self._result("cancelled")
                 )
-            remaining, calls_left = self._usage.offer(self._budget)
             if self._batch:
                 self._offered = self._tools
-                step = AgentRound(
-                    self._step,
-                    False,
-                    False,
-                    remaining,
-                    calls_left,
-                    current=self.current,
+                step = self._usage.offer(
+                    self._budget,
+                    final=False,
+                    stopped=False,
+                    preview=False,
+                    resuming=True,
                 )
                 if outcome := await self._tools_reply(self._batch.reply, step, streak):
                     return outcome
@@ -864,28 +861,11 @@ class AgentRun(Generic[T]):
                 feedback = None
             injected = self._inject()
             await self._emit("context")
-            stopped = self._tools_closed()
-            final = (
-                stopped
-                or inference_only
-                or len(streak) >= 3
-                or self._usage.repairs > 0
-                or (not self.dry_run and self._step + 1 == self._budget.rounds)
-            )
-            step = AgentRound(
-                self._step,
-                final,
-                stopped,
-                remaining,
-                calls_left,
-                self._publish
-                if (self.on_text is not None or self._stream is not None)
-                and not self.dry_run
-                and self._contract is None
-                else None,
-                self.current,
-                minimum(remaining, self._budget.max_output_tokens),
-                settled_tools=self._settled,
+            step = self._usage.offer(
+                self._budget,
+                final=inference_only or len(streak) >= 3,
+                stopped=self._tools_closed(),
+                preview=self.dry_run,
             )
             try:
                 request = await self._request(step, feedback)
@@ -1357,22 +1337,12 @@ class AgentRun(Generic[T]):
         """A single pure binding/validation pass shared by previews and dispatch."""
         self._stage("preflight")
         plan = self.agent if isinstance(self.agent, RunPlan) else None
-        limits = self._budget.batch
-        if self.shared:
-            shared_limits = self.shared.limit.batch
-            limits = ToolLimits(
-                min(limits.calls, shared_limits.calls),
-                min(limits.arguments, shared_limits.arguments),
-            )
-            # A pending external request already consumed its slot at handoff.
-            # Verify the saved suffix against its own limit and claim new work live.
-            if not restored or not restored.answers:
-                step = replace(
-                    step,
-                    remaining_calls=minimum(
-                        step.remaining_calls, self.shared.remaining_calls
-                    ),
-                )
+        step, limits = self._usage.preflight(
+            step,
+            self._budget,
+            self.shared,
+            handed_off=bool(restored and restored.answers),
+        )
         allowed = (
             self._offered.keys()
             if isinstance(self.agent, Agent)

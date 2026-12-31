@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 from .checkpoint import _encode, _messages
 from .context import _History, retain_history
-from .engine import Budget, minimum
+from .engine import minimum
+from .budget import Budget
 from .model import Message, committed_rows
 from .tools import Structured
 

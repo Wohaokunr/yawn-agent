@@ -8,19 +8,22 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .checkpoint import Checkpoint
-from .engine import AgentRound, Budget, minimum
+from .engine import AgentRound, StopRun, minimum
 from .model import ModelError, Reply
+from .tools import ToolLimits
+
+if TYPE_CHECKING:
+    from .checkpoint import Checkpoint
 
 
-class Exhausted(Exception):
+class Exhausted(StopRun):
     """No further business operation may be started."""
 
     def __init__(self, reason: str = "budget") -> None:
-        self.reason = reason
+        super().__init__(reason)
 
 
 def token_balance(
@@ -37,10 +40,113 @@ def token_balance(
     return left
 
 
+def batch_limits(first: ToolLimits, second: ToolLimits) -> ToolLimits:
+    return ToolLimits(
+        min(first.calls, second.calls),
+        min(first.arguments, second.arguments),
+        min(first.parallel, second.parallel),
+    )
+
+
 def accumulate(total: int | None, amount: int | None) -> int | None:
     if total is None or type(amount) is not int or amount < 0:
         return None
     return total + amount
+
+
+@dataclass(frozen=True, slots=True)
+class Budget:
+    rounds: int = 8
+    seconds: float | None = None
+    tokens: int | None = None
+    batch: ToolLimits = field(default_factory=ToolLimits)
+    tool_calls: int | None = None
+    max_output_tokens: int | None = None
+    model_seconds: float | None = None
+
+    @classmethod
+    def _load(cls, data: dict[str, Any]) -> Budget:
+        return cls(**{**data, "batch": ToolLimits(**data["batch"])})
+
+    def tightened(self, original: Budget) -> Budget:
+        """Intersect live limits with the original grant across every dimension."""
+        return Budget(
+            rounds=min(self.rounds, original.rounds),
+            tool_calls=minimum(self.tool_calls, original.tool_calls),
+            seconds=minimum(self.seconds, original.seconds),
+            tokens=minimum(self.tokens, original.tokens),
+            max_output_tokens=minimum(
+                self.max_output_tokens, original.max_output_tokens
+            ),
+            model_seconds=minimum(self.model_seconds, original.model_seconds),
+            batch=batch_limits(self.batch, original.batch),
+        )
+
+    def remaining(
+        self,
+        *,
+        rounds: int,
+        tool_calls: int,
+        seconds: float,
+        tokens: int | None = 0,
+        original: Budget | None = None,
+    ) -> tuple[Budget, Budget | None]:
+        """Tighten a host-owned task limit and subtract its cumulative active usage."""
+
+        if (
+            any(type(n) is not int or n < 0 for n in (rounds, tool_calls))
+            or not math.isfinite(seconds)
+            or seconds < 0
+            or (tokens is not None and (type(tokens) is not int or tokens < 0))
+        ):
+            raise ValueError("Invalid cumulative usage")
+        cap = self.tightened(original) if original else self
+        if cap.seconds is not None and seconds >= cap.seconds:
+            raise asyncio.TimeoutError
+        try:
+            left, calls = cap._balance(rounds, tool_calls, tokens)
+        except Exhausted:
+            return cap, None
+        return cap, replace(
+            cap,
+            rounds=cap.rounds - rounds,
+            tool_calls=calls,
+            seconds=cap.seconds - seconds if cap.seconds is not None else None,
+            tokens=left,
+        )
+
+    def _balance(
+        self, rounds: int, calls: int, tokens: int | None
+    ) -> tuple[int | None, int | None]:
+        left = token_balance(self.tokens, tokens)
+        if rounds >= self.rounds:
+            raise Exhausted
+        return left, None if self.tool_calls is None else max(
+            0, self.tool_calls - calls
+        )
+
+    def __post_init__(self) -> None:
+        if type(self.rounds) is not int or self.rounds < 1:
+            raise ValueError("rounds must be a positive integer")
+        if self.tokens is not None and (
+            type(self.tokens) is not int or self.tokens < 1
+        ):
+            raise ValueError("tokens must be a positive integer")
+        if self.tool_calls is not None and (
+            type(self.tool_calls) is not int or self.tool_calls < 0
+        ):
+            raise ValueError("tool_calls must be a nonnegative integer")
+        if self.max_output_tokens is not None and (
+            type(self.max_output_tokens) is not int or self.max_output_tokens < 1
+        ):
+            raise ValueError("max_output_tokens must be a positive integer")
+        for limit in (self.seconds, self.model_seconds):
+            if limit is not None and (
+                type(limit) not in (int, float)
+                or not math.isfinite(limit)
+                or limit <= 0
+            ):
+                raise ValueError("Time limits must be finite and positive")
 
 
 @dataclass
@@ -63,7 +169,16 @@ class _Usage:
     def restore(cls, state: Checkpoint) -> _Usage:
         return cls(**{f.name: getattr(state, f.name) for f in fields(cls)})
 
-    def settle(self, reply: Reply | ModelError | None) -> None:
+    def begin(self, shared: SharedBudget | None) -> None:
+        if shared:
+            shared.begin()
+        self.rounds += 1
+
+    def settle(
+        self, reply: Reply | ModelError | None, shared: SharedBudget | None
+    ) -> None:
+        if shared:
+            shared.settle(reply)
         self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
         tokens = reply.tokens if reply else None
         known = reply.reported_tokens if reply and tokens is None else tokens
@@ -79,14 +194,51 @@ class _Usage:
         if isinstance(reply, Reply):
             self.proposals += len(reply.tool_calls)
 
-    def offer(self, limit: Budget) -> tuple[int | None, int | None]:
-        tokens = token_balance(limit.tokens, self.tokens)
-        if self.rounds >= limit.rounds:
-            raise Exhausted
-        calls = (
-            None if limit.tool_calls is None else max(0, limit.tool_calls - self.calls)
+    def offer(
+        self,
+        limit: Budget,
+        *,
+        final: bool,
+        stopped: bool,
+        preview: bool,
+        resuming: bool = False,
+    ) -> AgentRound:
+        tokens, calls = limit._balance(self.rounds, self.calls, self.tokens)
+        return AgentRound(
+            self.rounds - int(resuming),
+            not resuming
+            and (
+                final
+                or stopped
+                or self.repairs > 0
+                or (not preview and self.rounds + 1 == limit.rounds)
+            ),
+            stopped,
+            tokens,
+            calls,
+            max_output_tokens=minimum(tokens, limit.max_output_tokens),
         )
-        return tokens, calls
+
+    @staticmethod
+    def preflight(
+        step: AgentRound,
+        limit: Budget,
+        shared: SharedBudget | None,
+        *,
+        handed_off: bool,
+    ) -> tuple[AgentRound, ToolLimits]:
+        limits = limit.batch
+        if shared:
+            limits = batch_limits(limits, shared.limit.batch)
+            # An external task already consumed its shared slot at handoff.
+            if not handed_off:
+                step = replace(
+                    step,
+                    remaining_calls=minimum(
+                        step.remaining_calls, shared.remaining_calls
+                    ),
+                )
+        return step, limits
 
     def check(self, limit: Budget, shared: SharedBudget | None, *, more: bool) -> None:
         token_balance(limit.tokens, self.tokens, more=more)
@@ -108,6 +260,13 @@ class SharedBudget:
     _active: int = field(default=0, init=False, repr=False)
     _inflight: int = field(default=0, init=False, repr=False)
     _meter: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    def _admission(self, limit: Budget) -> tuple[asyncio.Lock | None, float | None]:
+        """Only capped token accounting requires single-flight model requests."""
+        return (
+            self._meter if self.limit.tokens is not None else None,
+            minimum(limit.model_seconds, self.limit.model_seconds),
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """Capture a private account for a host-owned atomic transaction.

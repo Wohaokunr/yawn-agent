@@ -2,7 +2,7 @@
 
 from .agent import AgentRun
 from .batch import RunPlan
-from .budget import SharedBudget
+from .budget import Budget, SharedBudget
 from .checkpoint import Checkpoint, Pending, Wait, WriteReceipt
 from .context import (
     ContextOverflow,
@@ -12,7 +12,7 @@ from .context import (
     clip_message,
     compact_tools,
 )
-from .engine import AgentResult, AgentRound, Budget
+from .engine import AgentResult, AgentRound
 from .events import Event, Receipt
 from .model import (
     Media,

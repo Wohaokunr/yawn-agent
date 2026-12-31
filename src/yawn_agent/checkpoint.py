@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from .engine import Budget
+from .budget import Budget
 from .model import Media, Message, Reply, ToolCall, committed_rows
 from .tools import unique_json_fields
 
