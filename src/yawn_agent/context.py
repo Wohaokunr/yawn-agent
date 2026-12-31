@@ -87,60 +87,70 @@ def anchored_window(
     message_chars: int = 1500,
 ) -> Window:
     """Select a stable, user-led window of text turns. Store the anchor by session."""
-    items: list[dict[str, str]] = []
-    last = len(history) - 1
-    for index, item in enumerate(history):
-        content = str(item.get("content") or "")
-        if index != last:
-            content = clip_message(content, message_chars, marker=marker)
-        items.append({"role": str(item.get("role")), "content": content})
-    if not items:
+    if not history:
         return Window([], 0, moved=False, reason="empty", chars=0)
-    sizes = [len(item["content"]) for item in items]
     budget = max(int(budget), 1)
     max_count = max(int(max_count), 2)
-    start: int | None = None
+    count = len(history)
+    offset = max(0, count - max_count)
+
+    def row(index: int) -> dict[str, str]:
+        item = history[index]
+        content = str(item.get("content") or "")
+        if index != count - 1:
+            content = clip_message(content, message_chars, marker=marker)
+        return {"role": str(item.get("role")), "content": content}
+
+    # No valid window can include more than max_count rows. Older data
+    # matters only when distinguishing a lost anchor from a full window.
+    items = [row(i) for i in range(offset, count)]
+    sizes = [len(item["content"]) for item in items]
+    start = None
     reason = "fresh"
     if previous is not None:
         key, tail = previous
+
         # Prefer an extended history over an identical suffix of repeated turns.
-        for strict in (True, False):
-            for index in range(len(items) - 1, -1, -1):
-                distance = len(items) - index
-                if (distance > tail if strict else distance == tail) and _anchor_key(
-                    items, index
-                ) == key:
-                    start = index
-                    break
-            if start is not None:
+        def matches(index: int) -> bool:
+            if index >= offset:
+                return _anchor_key(items, index - offset) == key
+            return (
+                ":".join(
+                    _fingerprint(row(i))
+                    for i in range(index, min(count, index + ANCHOR_SPAN))
+                )
+                == key
+            )
+
+        for index in range(min(count, count - tail) - 1, -1, -1):
+            if matches(index):
+                start = index - offset
                 break
+        if start is None and 0 < tail <= count and matches(count - tail):
+            start = count - tail - offset
         if start is None:
             reason = "anchor_gone"
-        elif sum(sizes[start:]) > budget or len(items) - start > max_count:
+        elif start < 0 or sum(sizes[start:]) > budget:
             reason = "over_budget"
             start = None
         else:
             reason = "kept"
     moved = start is None
     if start is None:
-        if reason != "over_budget":
-            # 第一次 / 重启后 / 换了新对话：按满预算装。
-            start = _fit_start(sizes, budget, max_count)
-        else:
-            # 一次挪一大块：留出 drop_ratio 的余量，接下来很多轮起点都不用动。
+        if reason == "over_budget":
             keep = 1.0 - min(max(float(drop_ratio), 0.2), 0.8)
-            start = _fit_start(sizes, int(budget * keep), max(int(max_count * keep), 2))
+            budget = int(budget * keep)
+            max_count = max(int(max_count * keep), 2)
+        start = _fit_start(sizes, budget, max_count)
     start = _user_start(items, start)
-    kept = items[start:]
-    if kept and kept[0]["role"] != "user":
-        kept = []
+    kept = items[start:] if items[start]["role"] == "user" else []
     return Window(
         kept,
-        start,
+        offset + start,
         moved,
         reason,
-        sum(len(item["content"]) for item in kept),
-        dropped=start,
+        sum(sizes[start:]) if kept else 0,
+        dropped=offset + start,
         anchor=(_anchor_key(items, start), len(items) - start) if kept else None,
     )
 
@@ -575,6 +585,8 @@ class ContextWindow:
         if evicted and self.summarize and space > 0:
             history = tuple(
                 replace(row, media=(), continuation=None)
+                if row.media or row.continuation is not None
+                else row
                 for i, row in enumerate(rows)
                 if removed[i]
             )

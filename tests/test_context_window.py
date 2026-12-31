@@ -257,6 +257,21 @@ class OfflineStub:
 
 
 class ContextTests(unittest.TestCase):
+    def test_anchored_history_formats_only_the_visible_tail(self):
+        from yawn_agent import anchored_window
+
+        rows = [{"role": "user", "content": str(i)} for i in range(2000)]
+        old = anchored_window(rows[:-1], budget=200, max_count=16)
+        with patch(
+            "yawn_agent.context.clip_message", side_effect=lambda text, *a, **k: text
+        ) as clip:
+            window = anchored_window(
+                rows, budget=200, max_count=16, previous=old.anchor
+            )
+        self.assertEqual((window.reason, window.start), ("over_budget", 1991))
+        self.assertEqual(window.messages, rows[1991:])
+        self.assertLess(clip.call_count, 24)
+
     def test_native_compaction_invalidates_only_later_private_replay(self):
         class Assistant(dict):
             continuation = object()
