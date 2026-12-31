@@ -7,7 +7,7 @@ import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
-from time import monotonic
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
@@ -50,6 +50,8 @@ class _Usage:
     rounds: int = 0
     calls: int = 0
     attempts: int | None = 0
+    repairs: int = 0
+    reported_tokens: int = 0
     proposals: int = 0
     dispatched: int = 0
     reused: int = 0
@@ -63,7 +65,10 @@ class _Usage:
 
     def settle(self, reply: Reply | ModelError | None) -> None:
         self.attempts = accumulate(self.attempts, reply.attempts if reply else None)
-        self.tokens = accumulate(self.tokens, reply.tokens if reply else None)
+        tokens = reply.tokens if reply else None
+        if type(tokens) is int and tokens >= 0:
+            self.reported_tokens += tokens
+        self.tokens = accumulate(self.tokens, tokens)
         self.input_tokens = accumulate(
             self.input_tokens, reply.input_tokens if reply else None
         )
@@ -119,7 +124,7 @@ class SharedBudget:
             "calls": self.calls,
             "tokens": None if self._inflight else self.tokens,
             "elapsed": self.elapsed
-            + (monotonic() - self._started if self._active else 0),
+            + (perf_counter() - self._started if self._active else 0),
         }
 
     @classmethod
@@ -150,19 +155,19 @@ class SharedBudget:
     def active(self) -> Iterator[float | None]:
         """Meter the union of active runs. Waiting for human input is idle time."""
         if not self._active:
-            self._started = monotonic()
+            self._started = perf_counter()
         self._active += 1
         try:
             limit = self.limit.seconds
             yield (
                 None
                 if limit is None
-                else limit - self.elapsed - (monotonic() - self._started)
+                else limit - self.elapsed - (perf_counter() - self._started)
             )
         finally:
             self._active -= 1
             if not self._active:
-                self.elapsed += monotonic() - self._started
+                self.elapsed += perf_counter() - self._started
 
     @property
     def remaining_calls(self) -> int | None:
@@ -187,7 +192,7 @@ class SharedBudget:
         if (
             self.limit.seconds is not None
             and self._active
-            and self.elapsed + (monotonic() - self._started) >= self.limit.seconds
+            and self.elapsed + (perf_counter() - self._started) >= self.limit.seconds
         ):
             raise asyncio.TimeoutError
         return remaining

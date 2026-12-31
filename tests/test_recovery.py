@@ -1,7 +1,7 @@
 import asyncio
 import json
 import unittest
-from time import monotonic
+from time import perf_counter
 from unittest.mock import AsyncMock, Mock
 
 from yawn_agent import (
@@ -540,7 +540,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
         ).session(review=lambda _: Wait("confirm", "ok?", "v1"), persist=persist)
         with (
-            patch("yawn_agent.agent.monotonic", return_value=monotonic()) as clock,
+            patch(
+                "yawn_agent.agent.perf_counter", return_value=perf_counter()
+            ) as clock,
             self.assertRaises(asyncio.TimeoutError),
         ):
             await session.run("go")
@@ -566,7 +568,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         session = Agent(
             Offline(write()), [tool(save, writes=True)], budget=Budget(seconds=1)
         ).session(review=review)
-        with patch("yawn_agent.agent.monotonic", return_value=monotonic()) as clock:
+        with patch(
+            "yawn_agent.agent.perf_counter", return_value=perf_counter()
+        ) as clock:
             late = False
             (request,) = (await session.run("go")).waiting
             late = True
@@ -575,3 +579,26 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 await run.resume({request.id: True})
         assert run.result
         self.assertEqual(run.result.dispatched, 0)
+
+    async def test_reported_token_floor_survives_missing_meter_and_resume(self):
+        @tool(writes=True, version="v1")
+        def save():
+            return "ok"
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("p", "save", "{}"),), tokens=7),
+            ModelError("lost"),
+            Reply("ok", tokens=3),
+        ]
+        session = Agent(model, [save]).session()
+        run = session.turn()
+        with self.assertRaises(ModelError):
+            await run.run("go")
+        self.assertEqual((run.result.tokens, run.result.reported_tokens), (None, 7))
+        self.assertEqual(session.recovery, "resume")
+        final = await session.resume()
+        self.assertEqual((final.tokens, final.reported_tokens), (None, 10))
+        self.assertTrue(final.completed)
+        self.assertIsNone(final.cost(1, 1))
+        self.assertEqual(session.recovery, "none")

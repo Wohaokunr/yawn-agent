@@ -366,6 +366,23 @@ class AgentSession(Generic[T]):
             self.messages[0 if reset else len(self.messages) :] = rows
 
     @property
+    def recovery(
+        self,
+    ) -> Literal["busy", "none", "resume", "redeliver", "reconcile", "discard"]:
+        """The current session action. A checkpoint never grants permission by itself."""
+        if self._running or self._seat or self._draft is not None:
+            return "busy"
+        if not self.checkpoint:
+            return "none"
+        if self.uncertain:
+            return "reconcile"
+        if self.checkpoint.reconciliation_only:
+            return "discard"
+        if any(p.redeliver for p in self.checkpoint.waiting):
+            return "redeliver"
+        return "resume"
+
+    @property
     def uncertain(self) -> WriteReceipt | None:
         """The operation to verify. Its id, not call.id, belongs to the destination."""
         if self.checkpoint and self.checkpoint.writes:

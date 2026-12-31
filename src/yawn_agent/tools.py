@@ -8,7 +8,7 @@ import math
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from hashlib import sha256
 from inspect import Parameter, getdoc, isawaitable, iscoroutinefunction, signature
 from types import MappingProxyType
@@ -20,6 +20,7 @@ from typing import (
     ParamSpec,
     TypeVar,
     get_type_hints,
+    overload,
 )
 from uuid import uuid4
 
@@ -163,8 +164,9 @@ async def run_blocking(
         raise
 
 
+@overload
 def tool(
-    function: Callable[..., Any],
+    function: Callable[..., object],
     *,
     group: str = "",
     version: str | None = None,
@@ -173,8 +175,46 @@ def tool(
     discoverable: bool = True,
     confirm: Callable[[Invocation], Wait] | None = None,
     thread_limit: int | None = None,
-) -> Tool:
-    """Bind a trusted Python function. Use a closure for non-model arguments."""
+) -> Tool: ...
+
+
+@overload
+def tool(
+    function: None = None,
+    *,
+    group: str = "",
+    version: str | None = None,
+    writes: bool = False,
+    parallel_safe: bool = False,
+    discoverable: bool = True,
+    confirm: Callable[[Invocation], Wait] | None = None,
+    thread_limit: int | None = None,
+) -> Callable[[Callable[..., object]], Tool]: ...
+
+
+def tool(
+    function: Callable[..., object] | None = None,
+    *,
+    group: str = "",
+    version: str | None = None,
+    writes: bool = False,
+    parallel_safe: bool = False,
+    discoverable: bool = True,
+    confirm: Callable[[Invocation], Wait] | None = None,
+    thread_limit: int | None = None,
+) -> Tool | Callable[[Callable[..., object]], Tool]:
+    """Bind a trusted Python function directly or as a configured decorator."""
+    if function is None:
+        return partial(
+            tool,
+            group=group,
+            version=version,
+            writes=writes,
+            parallel_safe=parallel_safe,
+            discoverable=discoverable,
+            confirm=confirm,
+            thread_limit=thread_limit,
+        )
     if thread_limit is not None and (
         type(thread_limit) is not int
         or thread_limit < 1

@@ -61,7 +61,11 @@ class AgentResult(Generic[T]):
     input_tokens: int | None = None
     output_tokens: int | None = None
 
+    run_id: str = ""
     task_id: str = ""
+    reported_tokens: int = 0
+    repairs: int = 0
+    issue: tuple[str, str] | None = None
     calls: int = 0
     elapsed: float = 0.0
     writes: tuple[WriteReceipt, ...] = field(default=(), repr=False)
@@ -73,12 +77,17 @@ class AgentResult(Generic[T]):
     value: T | None = field(default=None, repr=False)
 
     @property
+    def completed(self) -> bool:
+        """The model produced an accepted final output, independent of delivery."""
+        return self.reason == "stop"
+
+    @property
     def exhausted(self) -> bool:
         return self.reason == "budget"
 
     def require(self) -> T:
         """Return the validated output, or raise without exposing provider text."""
-        if self.reason != "stop" or self.value is None:
+        if not self.completed or self.value is None:
             from .model import ModelError
 
             raise ModelError(self.reason if self.reason != "stop" else "missing_output")

@@ -136,7 +136,7 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             review=lambda _: Wait("external", "run", "v1"), shared=meter
         ).turn()
         allowed = frozenset({"remote"})
-        with patch("yawn_agent.budget.monotonic", return_value=1) as now:
+        with patch("yawn_agent.budget.perf_counter", return_value=1) as now:
             child = parent.child(member, allowed_tools=allowed)
             (pending,) = (await child.run("work")).waiting
             self.assertEqual(meter.calls, 1)
@@ -204,7 +204,7 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
 
     def test_parallel_time_charged_once(self):
         meter = SharedBudget(Budget(seconds=8))
-        with patch("yawn_agent.budget.monotonic", return_value=10) as now:
+        with patch("yawn_agent.budget.perf_counter", return_value=10) as now:
             with meter.active() as total:
                 self.assertEqual(total, 8)
                 now.return_value = 12

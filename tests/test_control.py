@@ -156,3 +156,40 @@ class Control(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         gc.collect()
         self.assertIsNone(ref())
+
+    async def test_steering_at_queue_boundary_prevents_obsolete_request(self):
+        for kind in ("pause", "correct", "cancel", "revoke"):
+            await self.before_send(kind)
+
+    async def before_send(self, kind):
+        controls = []
+
+        def observe(event):
+            if event.kind == "start":
+                run.steer("note")
+            if event.kind == "model" and not controls:
+                controls.append(
+                    run.steer("changed" if kind == "correct" else "", kind=kind)
+                )
+
+        model = AsyncMock()
+        model.complete.return_value = Reply("ok", attempts=1, tokens=7)
+        session = Agent(model).session(on_event=observe)
+        run = session.turn()
+        result = await run.run("go")
+        self.assertEqual(
+            (result.run_id, result.rounds, result.attempts),
+            (run.run_id, int(kind == "correct"), int(kind == "correct")),
+        )
+        self.assertEqual(model.complete.await_count, int(kind == "correct"))
+        if kind == "correct":
+            self.assertEqual(
+                [m.text for m in model.complete.await_args.args[0].messages],
+                ["go", "note", "changed"],
+            )
+        if kind == "pause":
+            self.assertEqual(session.recovery, "resume")
+            self.assertEqual(
+                [m.text for m in session.checkpoint.history], ["go", "note"]
+            )
+        self.assertEqual(await controls[0].wait(), "processed")

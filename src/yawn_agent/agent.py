@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from inspect import iscoroutine
 from itertools import chain, islice
-from time import monotonic
+from time import perf_counter
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
 
@@ -92,7 +92,6 @@ class AgentRun(Generic[T]):
     )
     _processed: list[Receipt] = field(default_factory=list, init=False, repr=False)
     _inputs: list[Input] = field(default_factory=list, init=False, repr=False)
-    _repairs: int = field(default=0, init=False)
     _phase: str = field(default="", init=False)
     _since: float = field(default=0, init=False)
     _elapsed: dict[str, float] = field(default_factory=dict, init=False, repr=False)
@@ -245,7 +244,7 @@ class AgentRun(Generic[T]):
         if self.on_event is None and self._stream is None:
             self._phase = phase
             return
-        now = monotonic()
+        now = perf_counter()
         if self._phase:
             self._elapsed[self._phase] = (
                 self._elapsed.get(self._phase, 0.0) + now - self._since
@@ -390,6 +389,8 @@ class AgentRun(Generic[T]):
 
     def _inject(self) -> int:
         for item in self._inputs:
+            if item.receipt.status == "in_context":
+                continue
             if item.kind == "member":
                 self._pending.append(Message("assistant", "[member data] " + item.text))
             else:
@@ -460,7 +461,7 @@ class AgentRun(Generic[T]):
         deadline = self._deadline
         if model_deadline is not None:
             deadline = minimum(deadline, model_deadline)
-        if deadline is not None and monotonic() >= deadline:
+        if deadline is not None and perf_counter() >= deadline:
             raise asyncio.TimeoutError
 
     def _tools_closed(self) -> bool:
@@ -550,7 +551,7 @@ class AgentRun(Generic[T]):
             run_id=self.run_id,
             scope=self.scope,
             budget=self._budget,
-            elapsed=monotonic() - self._started,
+            elapsed=perf_counter() - self._started,
             seen=frozenset(self._seen),
             history=paired_history(
                 chain(
@@ -571,7 +572,6 @@ class AgentRun(Generic[T]):
             shared_id=self.shared.id if self.shared else "",
             parent_id=self._parent.run_id if self._parent else "",
             writes=tuple(self._writes),
-            repairs=self._repairs,
             selected=self._selected,
             contract=self._contract_key(),
             task_id=self.task_id,
@@ -724,7 +724,7 @@ class AgentRun(Generic[T]):
 
     async def _request(
         self, step: AgentRound, feedback: Message | None
-    ) -> tuple[AgentRound, Reply | None]:
+    ) -> tuple[AgentRound, Reply | None] | None:
         agent, shared = self.agent, self.shared
         if shared:
             step = shared.offer(step, preview=self.dry_run)
@@ -773,7 +773,7 @@ class AgentRun(Generic[T]):
                 )
                 if duration is None:
                     return await self._infer(step, messages)
-                deadline = monotonic() + duration
+                deadline = perf_counter() + duration
                 return await _by_deadline(
                     self._infer(step, messages, deadline), deadline
                 )
@@ -785,7 +785,7 @@ class AgentRun(Generic[T]):
         step: AgentRound,
         messages: tuple[Message, ...],
         model_deadline: float | None = None,
-    ) -> tuple[AgentRound, Reply | None]:
+    ) -> tuple[AgentRound, Reply | None] | None:
         # Recheck after preparation, queuing and any timed task handoff.
         await self._authorize()
         shared = self.shared
@@ -797,6 +797,10 @@ class AgentRun(Generic[T]):
             else None
         )
         self._check_time(model_deadline)
+        if not self._live():
+            raise _Revoked
+        if self._redirect():
+            return None
         if shared:
             shared.begin()
         self._usage.rounds += 1
@@ -865,7 +869,7 @@ class AgentRun(Generic[T]):
                 continue
 
             self._stage("prepare")
-            if any(item.kind == "correct" for item in self._inputs):
+            if self._inputs and any(item.kind == "correct" for item in self._inputs):
                 streak.clear()
                 feedback = None
             injected = self._inject()
@@ -875,7 +879,7 @@ class AgentRun(Generic[T]):
                 stopped
                 or inference_only
                 or len(streak) >= 3
-                or self._repairs > 0
+                or self._usage.repairs > 0
                 or (not self.dry_run and self._step + 1 == self._budget.rounds)
             )
             step = AgentRound(
@@ -894,7 +898,10 @@ class AgentRun(Generic[T]):
                 settled_tools=self._settled,
             )
             try:
-                step, message = await self._request(step, feedback)
+                request = await self._request(step, feedback)
+                if request is None:
+                    continue
+                step, message = request
             except ContextOverflow:
                 return self._result("context_limit")
             await self._emit(
@@ -936,11 +943,13 @@ class AgentRun(Generic[T]):
                     value = output.parse(text)
                 except ArgumentError as error:
                     if (
-                        self._repairs >= output.repairs
+                        self._usage.repairs >= output.repairs
                         or self._usage.rounds >= self._budget.rounds
                     ):
-                        return self._result("invalid_output")
-                    self._repairs += 1
+                        return self._result(
+                            "invalid_output", issue=(error.field, error.rule)
+                        )
+                    self._usage.repairs += 1
                     feedback = Message("user", str(error))
                     continue
             if isinstance(self.agent, Agent):
@@ -1564,6 +1573,7 @@ class AgentRun(Generic[T]):
         text: str = "",
         *,
         value: T | None = None,
+        issue: tuple[str, str] | None = None,
         committed: bool = False,
         planned: tuple[ToolCall, ...] = (),
         checks: tuple[CallCheck, ...] = (),
@@ -1571,13 +1581,15 @@ class AgentRun(Generic[T]):
     ) -> AgentResult[T]:
         return AgentResult(
             text=text,
+            run_id=self.run_id,
+            issue=issue,
             reason=reason,
             value=value,
             planned=planned,
             checks=checks,
             waiting=waiting,
             task_id=self.task_id,
-            elapsed=monotonic() - self._started,
+            elapsed=perf_counter() - self._started,
             phase=self._phase,
             committed=committed,
             writes=tuple(self._writes)
@@ -1604,7 +1616,7 @@ class AgentRun(Generic[T]):
         ):
             raise ValueError("A prepared plan owns its input transcript")
         self.session._claim(self, state, seat)
-        self._started = monotonic()
+        self._started = perf_counter()
         self._deadline = team_deadline
         if self._parent:
             self._deadline = minimum(self._deadline, self._parent._deadline)
@@ -1613,7 +1625,6 @@ class AgentRun(Generic[T]):
             if state:
                 self._resume = state
                 self.task_id = state.task_id
-                self._repairs = state.repairs
                 self._usage = _Usage.restore(state)
                 self._writes.extend(state.writes)
                 self._seen.update(state.seen)
@@ -1635,7 +1646,7 @@ class AgentRun(Generic[T]):
                 )
             with self.shared.active() if self.shared else nullcontext(None) as left:
                 if left is not None:
-                    self._deadline = minimum(self._deadline, monotonic() + left)
+                    self._deadline = minimum(self._deadline, perf_counter() + left)
                 # Team already owns a timer for its entire admission window.
                 deadline = None if self._deadline == team_deadline else self._deadline
                 while True:
@@ -1711,7 +1722,7 @@ class AgentRun(Generic[T]):
                 # Retire the old cursor before saving the true elapsed time.
                 pending._consume()
                 self.session.checkpoint = replace(
-                    pending, id=uuid4().hex, elapsed=monotonic() - self._started
+                    pending, id=uuid4().hex, elapsed=perf_counter() - self._started
                 )
             if self.session.checkpoint is None and (state or self._writes):
                 if not self._live():

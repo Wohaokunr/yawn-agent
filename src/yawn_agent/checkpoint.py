@@ -161,6 +161,7 @@ class Checkpoint:
     dispatched: int = 0
     reused: int = 0
     repairs: int = 0
+    reported_tokens: int = 0
     selected: frozenset[str] = frozenset()
     contract: str = ""
     reconciliation_only: bool = False
@@ -273,13 +274,24 @@ class Checkpoint:
             )
         ):
             raise ValueError("Resolve incompatible checkpoints before upgrading")
-        counts = ("rounds", "calls", "proposals", "dispatched", "reused", "repairs")
+        counts = (
+            "rounds",
+            "calls",
+            "proposals",
+            "dispatched",
+            "reused",
+            "repairs",
+            "reported_tokens",
+        )
         metered = ("tokens", "input_tokens", "output_tokens", "attempts")
         if (
             any(type(data.get(k)) is not int or data[k] < 0 for k in counts)
             or any(
                 data[k] is not None and (type(data[k]) is not int or data[k] < 0)
                 for k in metered
+            )
+            or (
+                data["tokens"] is not None and data["tokens"] != data["reported_tokens"]
             )
             or type(data["elapsed"]) not in (int, float)
             or not math.isfinite(data["elapsed"])

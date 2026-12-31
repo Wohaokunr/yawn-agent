@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from graphlib import TopologicalSorter
 from inspect import iscoroutine
 from itertools import chain
-from time import monotonic
+from time import perf_counter
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from .context import _History
@@ -154,7 +154,7 @@ async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
     """Drain on timeout, even if a late guard absorbs cancellation."""
     if deadline is None:
         return await work
-    timeout = deadline - monotonic()
+    timeout = deadline - perf_counter()
     if timeout <= 0 and iscoroutine(work):
         work.close()
         raise asyncio.TimeoutError
@@ -164,7 +164,7 @@ async def _by_deadline(work: Awaitable[T], deadline: float | None) -> T:
     except asyncio.CancelledError:
         await cancel_and_join((task,))
         raise
-    if not done or monotonic() >= deadline:
+    if not done or perf_counter() >= deadline:
         await cancel_and_join((task,))
         raise asyncio.TimeoutError
     return task.result()
@@ -258,6 +258,7 @@ def _hidden(result: AgentResult[T], reason: str) -> AgentResult[T]:
         if result.reason == "stop" and reason != "rejected"
         else result.phase,
         text="",
+        issue=None,
         value=None,
         writes=(),
         waiting=(),
@@ -452,7 +453,7 @@ class Team(Generic[K]):
             min(len(members), self._pool._capacity()[0]) if self._pool else len(members)
         )
         results: dict[K, AgentResult[T]] = {}
-        deadline = None if timeout is None else monotonic() + timeout
+        deadline = None if timeout is None else perf_counter() + timeout
 
         async def work(name: K) -> None:
             member = members[name]
@@ -581,7 +582,7 @@ class Team(Generic[K]):
             # Without async guards the ownership pass below is the entire
             # publication check. No second wave of tasks is necessary.
             if any(seat.current is not None for seat in members.values()):
-                deadline = None if timeout is None else monotonic() + timeout
+                deadline = None if timeout is None else perf_counter() + timeout
                 await visit(recheck)
             ordered = {}
             for key, member in members.items():

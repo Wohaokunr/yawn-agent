@@ -194,6 +194,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         self.assertNotIn('"protected"', body)
         session.checkpoint = Checkpoint.load(body, lambda *_: True)
         self.assertTrue(session.checkpoint.waiting[0].redeliver)
+        self.assertEqual(session.recovery, "redeliver")
         for invalid in ({}, {p.id: False}):
             with self.assertRaisesRegex(ValueError, "Resubmit"):
                 await session.resume(invalid)
@@ -275,6 +276,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         self.assertNotIn("private", body)
         session.checkpoint = Checkpoint.load(body, lambda *_: True)
         self.assertEqual(session.uncertain.id, operation)
+        self.assertEqual(session.recovery, "reconcile")
         self.assertEqual(session.checkpoint.writes[0].id, b.id)
         session.reconcile(operation, outcome="success")
         self.assertIsNone(session.uncertain)

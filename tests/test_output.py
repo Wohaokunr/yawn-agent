@@ -61,6 +61,12 @@ class TypedDelivery(IsolatedAsyncioTestCase):
                 (answer.reason, answer.value, answer.text), (expected, None, "")
             )
             self.assertEqual(model.complete.await_count, rounds)
+            self.assertEqual(answer.repairs, rounds - 1)
+            self.assertEqual(
+                answer.issue,
+                ("$.evidence", "type") if expected == "invalid_output" else None,
+            )
+            self.assertFalse(answer.completed)
             self.assertFalse(session.messages)
 
     async def test_private_context_and_registered_feedback_last_one_turn(self):
