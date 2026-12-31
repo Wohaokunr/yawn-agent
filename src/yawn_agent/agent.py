@@ -81,7 +81,7 @@ class AgentRun(Generic[T]):
     result: AgentResult[T] | None = field(default=None, init=False)
     events: list[Event] = field(default_factory=list, init=False)
     _inbox: Inbox = field(default_factory=Inbox, init=False, repr=False)
-    _selection: Selection = field(default_factory=Selection, init=False, repr=False)
+    _selection: Selection = field(init=False, repr=False)
     _context_rows: tuple[Message, ...] = field(default=(), kw_only=True, repr=False)
     _contract: Structured[T] | None = field(default=None, init=False, repr=False)
     usage: _Usage = field(init=False, repr=False)
@@ -111,12 +111,18 @@ class AgentRun(Generic[T]):
             shared=shared,
         )
         self._epoch = self.session.validate(self)
-        if not isinstance(self.agent, RunPlan):
+        if isinstance(self.agent, RunPlan):
+            self._selection = Selection()
+        else:
             contract = _output if _output is not None else self.agent.output
             self._contract = (
                 Structured(contract) if isinstance(contract, type) else contract
             )
-            self.activate(*active_groups)
+            groups = frozenset(active_groups)
+            self._selection = Selection(
+                groups,
+                tools=self.agent._directory(groups, frozenset(), self.allowed_tools),
+            )
 
     @property
     def calls(self) -> int:
@@ -315,35 +321,31 @@ class AgentRun(Generic[T]):
         # those callbacks unwind, including after a delayed transport admission.
         return (
             self.current is None or await self.current() is True
-        ) and self._eligible()
+        ) and self._can_delegate(ancestors=False)
 
-    def _eligible(self) -> bool:
+    def _can_delegate(self, *, ancestors: bool = True) -> bool:
         return (
             self.session.available_to(self)
             and not self._inbox.redirects()
-            and self._valid()
+            and self._live(ancestors=ancestors)
         )
 
-    def _can_delegate(self) -> bool:
-        return self._eligible() and (
-            self._parent is None or self._parent._can_delegate()
-        )
-
-    def _valid(self) -> bool:
+    def _live(self, *, ancestors: bool = True) -> bool:
+        parent = self._parent
         return (
             (self.result is None or self.session.owns(self))
             and self._epoch is not None
             and self._epoch is self.session.epoch
             and self._inbox.control() != "revoke"
             and (
-                self._parent is None
-                or (self.allowed_tools or frozenset())
-                <= self._parent._selection.tools.keys()
+                parent is None
+                or (
+                    (self.allowed_tools or frozenset())
+                    <= parent._selection.tools.keys()
+                    and (not ancestors or parent._can_delegate())
+                )
             )
         )
-
-    def _live(self) -> bool:
-        return self._valid() and (self._parent is None or self._parent._can_delegate())
 
     def _check(self) -> None:
         if not self._live():
@@ -794,28 +796,24 @@ class AgentRun(Generic[T]):
         inference_only: bool = False,
         publisher: Trace | None = None,
     ) -> AgentResult[T]:
-        if isinstance(self.agent, RunPlan) and (
-            message is not None or self.session.messages
-        ):
-            raise ValueError("A prepared plan owns its input transcript")
         if self.result or (publisher is None and self._stream is not None):
             raise RuntimeError("Run consumed")
-        if (
-            not isinstance(self.agent, RunPlan)
-            and self.allowed_tools is not None
-            and not self._selection.tools.keys() <= self.allowed_tools
-        ):
-            raise ValueError("Tool selection exceeds the current grant")
-
-        session, inbox = self.session, self._inbox
-        plan = self.agent if isinstance(self.agent, RunPlan) else None
-        agent = None if isinstance(self.agent, RunPlan) else self.agent
+        session, inbox, usage = self.session, self._inbox, self.usage
+        if isinstance(self.agent, RunPlan):
+            if message is not None or session.messages:
+                raise ValueError("A prepared plan owns its input transcript")
+            plan, project = self.agent, None
+        else:
+            if (
+                self.allowed_tools is not None
+                and not self._selection.tools.keys() <= self.allowed_tools
+            ):
+                raise ValueError("Tool selection exceeds the current grant")
+            plan, project = None, self.agent.project
 
         state = self._resume_state() if answers is not None else None
         approved = (
-            state._answers(answers or {}, self.usage.limit, inference_only)
-            if state
-            else ()
+            state._answers(answers or {}, usage.limit, inference_only) if state else ()
         )
         log = Transcript(state)
         if state and state.operations and not inference_only:
@@ -824,7 +822,6 @@ class AgentRun(Generic[T]):
                 self._selection.tools,
                 {p.call.id: p for p in approved},
             )
-        usage = self.usage
         session._claim(self, self._epoch, state, decision)
         if state:
             usage.restore(state)
@@ -838,16 +835,12 @@ class AgentRun(Generic[T]):
                 log.pending.append(
                     Message("user", message) if isinstance(message, str) else message
                 )
-            with (
-                self.usage.shared.active()
-                if self.usage.shared
-                else nullcontext(None) as left
-            ):
+            with usage.shared.active() if usage.shared else nullcontext(None) as left:
                 deadline = team_deadline
                 if self._parent:
                     deadline = minimum(deadline, self._parent._deadline)
-                if self.usage.limit.seconds is not None:
-                    deadline = minimum(deadline, log.started + self.usage.limit.seconds)
+                if usage.limit.seconds is not None:
+                    deadline = minimum(deadline, log.started + usage.limit.seconds)
                 if left is not None:
                     deadline = minimum(deadline, perf_counter() + left)
                 self._deadline = deadline
@@ -861,7 +854,7 @@ class AgentRun(Generic[T]):
                     deadline,
                     inbox,
                     plan,
-                    agent.project if agent else None,
+                    project,
                     self.reads,
                 )
                 timer = None if deadline == team_deadline else deadline
@@ -938,14 +931,14 @@ class AgentRun(Generic[T]):
         feedback = None
         while True:
             await policy.authorize()
-            trace.step = usage.rounds - int(log.batch is not None)
+            batch = log.batch
+            trace.step = usage.rounds - int(batch is not None)
             control = inbox.control()
             if control == "cancel":
                 return log.result(trace, "cancelled")
             if control == "pause":
                 break
-            restored = log.batch is not None
-            if restored:
+            if batch:
                 step = usage.offer(resuming=True)
             else:
                 trace.stage("prepare")
@@ -1015,8 +1008,8 @@ class AgentRun(Generic[T]):
                     if self.dry_run:
                         raise StopRun("budget")
                     continue
-                log.batch = Batch(reply, offered)
-            outcome = await self._process(log, step, restored, streak, policy, trace)
+                batch = Batch(reply, offered)
+            outcome = await self._process(log, step, batch, streak, policy, trace)
             if outcome:
                 return outcome
             if log.batch:
@@ -1028,14 +1021,12 @@ class AgentRun(Generic[T]):
         self,
         log: Transcript,
         step: AgentRound,
-        restored: bool,
+        batch: Batch,
         streak: list[str],
         policy: Policy,
         trace: Trace,
     ) -> AgentResult[T] | None:
-        batch = log.batch
-        assert batch
-        state = log.previous if restored else None
+        state = log.previous if log.batch else None
         checks, reason, width = await batch.prepare(
             policy,
             step,
@@ -1056,9 +1047,9 @@ class AgentRun(Generic[T]):
                 checks=checks,
             )
         if reason:
-            if not restored:
-                log.batch = None
             raise StopRun(reason)
+        # Only an accepted proposal can become a recoverable suffix.
+        log.batch = batch
 
         def persist() -> None:
             if self._live():
@@ -1083,7 +1074,7 @@ class AgentRun(Generic[T]):
         if (
             not terminal
             and control == "pause"
-            and (restored or batch.outputs or batch.started)
+            and (state or batch.outputs or batch.started)
             and len(batch.outputs) < len(batch.items)
         ):
             return None

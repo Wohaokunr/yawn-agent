@@ -207,7 +207,10 @@ class AgentSession(Generic[T]):
         return (
             self.epoch is not None
             and self.checkpoint is None
-            and (self.owns(run) or not self.busy)
+            and (
+                self._running is run
+                or (self._running is None and self._decision is None)
+            )
         )
 
     def _claim(
