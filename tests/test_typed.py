@@ -142,7 +142,11 @@ class TypedTools(unittest.IsolatedAsyncioTestCase):
             pending = await session.run("archive")
             self.assertIn(path, pending.waiting[0].wait.prompt)
             finished = await session.resume({pending.waiting[0].id: True})
-            self.assertFalse(executed or finished.writes or session.uncertain)
+            self.assertFalse(executed or session.uncertain)
+            (receipt,) = finished.writes
+            self.assertEqual(
+                (receipt.status, receipt.dispatched), ("not_executed", True)
+            )
             self.assertEqual(
                 session.messages[2].text, "Invalid argument $.order (construction)"
             )

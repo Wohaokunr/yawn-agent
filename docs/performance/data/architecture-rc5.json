@@ -1,0 +1,2356 @@
+{
+  "source": [
+    "393d04d",
+    "9a925cc"
+  ],
+  "before": {
+    "fields": 49,
+    "field_names": [
+      "_batch",
+      "_budget",
+      "_context_rows",
+      "_contract",
+      "_deadline",
+      "_elapsed",
+      "_epoch",
+      "_inputs",
+      "_last_issue",
+      "_offered",
+      "_owner",
+      "_parent",
+      "_pending",
+      "_phase",
+      "_processed",
+      "_reads",
+      "_repairs",
+      "_repeats",
+      "_resume",
+      "_seen",
+      "_selected",
+      "_settled",
+      "_since",
+      "_started",
+      "_step",
+      "_stream",
+      "_tools",
+      "_usage",
+      "_writes",
+      "active_groups",
+      "agent",
+      "allowed_tools",
+      "current",
+      "dry_run",
+      "events",
+      "on_event",
+      "on_text",
+      "permit",
+      "persist",
+      "reads",
+      "regenerate",
+      "result",
+      "review",
+      "run_id",
+      "scope",
+      "session",
+      "shared",
+      "stop_tools",
+      "task_id"
+    ],
+    "method_count": 54,
+    "cc": 621,
+    "depth_path": [
+      "stream",
+      "resume",
+      "_start",
+      "_run",
+      "_tools_reply",
+      "_execute",
+      "_reviewed_call",
+      "_invoke",
+      "_dispatch",
+      "_recheck",
+      "_authorize",
+      "_live",
+      "_closed"
+    ],
+    "users": {
+      "_batch": 4,
+      "_budget": 11,
+      "_context_rows": 3,
+      "_contract": 5,
+      "_deadline": 2,
+      "_elapsed": 2,
+      "_epoch": 5,
+      "_inputs": 8,
+      "_last_issue": 2,
+      "_offered": 10,
+      "_owner": 3,
+      "_parent": 6,
+      "_pending": 5,
+      "_phase": 5,
+      "_processed": 3,
+      "_reads": 5,
+      "_repairs": 3,
+      "_repeats": 3,
+      "_resume": 6,
+      "_seen": 3,
+      "_selected": 4,
+      "_settled": 3,
+      "_since": 1,
+      "_started": 6,
+      "_step": 4,
+      "_stream": 7,
+      "_tools": 7,
+      "_usage": 10,
+      "_writes": 9,
+      "active_groups": 5,
+      "agent": 19,
+      "allowed_tools": 7,
+      "current": 8,
+      "dry_run": 9,
+      "events": 1,
+      "on_event": 5,
+      "on_text": 2,
+      "permit": 6,
+      "persist": 8,
+      "reads": 3,
+      "regenerate": 1,
+      "result": 3,
+      "review": 5,
+      "run_id": 5,
+      "scope": 4,
+      "session": 13,
+      "shared": 12,
+      "stop_tools": 5,
+      "task_id": 6
+    },
+    "nested": {
+      "_Usage": [
+        "rounds",
+        "calls",
+        "attempts",
+        "proposals",
+        "dispatched",
+        "reused",
+        "tokens",
+        "input_tokens",
+        "output_tokens"
+      ],
+      "Batch": [
+        "reply",
+        "items",
+        "answers",
+        "outputs"
+      ],
+      "Checkpoint": [
+        "run_id",
+        "scope",
+        "budget",
+        "rounds",
+        "calls",
+        "tokens",
+        "input_tokens",
+        "output_tokens",
+        "elapsed",
+        "seen",
+        "history",
+        "protected_from",
+        "operations",
+        "waiting",
+        "groups",
+        "allowed",
+        "binding",
+        "guards",
+        "shared_id",
+        "parent_id",
+        "id",
+        "writes",
+        "task_id",
+        "attempts",
+        "proposals",
+        "dispatched",
+        "reused",
+        "repairs",
+        "selected",
+        "contract",
+        "reconciliation_only",
+        "_spent"
+      ],
+      "AgentSession": [
+        "messages",
+        "retain_continuations",
+        "checkpoint",
+        "_draft",
+        "_running",
+        "_epoch",
+        "_scope",
+        "_revoked",
+        "history_chars",
+        "_factory"
+      ]
+    },
+    "methods": {
+      "settled_tools": {
+        "line": 121,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [
+          "_settled"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "__post_init__": {
+        "line": 125,
+        "cc": 6,
+        "exceptions": 1,
+        "read": [
+          "active_groups",
+          "agent",
+          "allowed_tools",
+          "persist",
+          "review",
+          "session"
+        ],
+        "write": [
+          "_budget",
+          "_contract",
+          "_epoch",
+          "allowed_tools"
+        ],
+        "calls": [
+          "activate"
+        ]
+      },
+      "calls": {
+        "line": 139,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [
+          "_usage"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "child": {
+        "line": 142,
+        "cc": 18,
+        "exceptions": 3,
+        "read": [
+          "_selected",
+          "_tools",
+          "active_groups",
+          "agent",
+          "current",
+          "dry_run",
+          "on_event",
+          "permit",
+          "persist",
+          "review",
+          "scope",
+          "session",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_live",
+          "_redirect"
+        ]
+      },
+      "discover": {
+        "line": 196,
+        "cc": 17,
+        "exceptions": 1,
+        "read": [
+          "agent",
+          "allowed_tools"
+        ],
+        "write": [],
+        "calls": [
+          "_live"
+        ]
+      },
+      "activate": {
+        "line": 224,
+        "cc": 11,
+        "exceptions": 1,
+        "read": [
+          "_reads",
+          "_selected",
+          "active_groups",
+          "agent",
+          "allowed_tools"
+        ],
+        "write": [
+          "_reads",
+          "_selected",
+          "_tools",
+          "active_groups"
+        ],
+        "calls": []
+      },
+      "_stage": {
+        "line": 245,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_elapsed",
+          "_phase",
+          "_since",
+          "_stream",
+          "on_event"
+        ],
+        "write": [
+          "_elapsed",
+          "_phase",
+          "_since"
+        ],
+        "calls": []
+      },
+      "_emit": {
+        "line": 256,
+        "cc": 12,
+        "exceptions": 0,
+        "read": [
+          "_elapsed",
+          "_parent",
+          "_phase",
+          "_step",
+          "_stream",
+          "_usage",
+          "events",
+          "on_event",
+          "run_id",
+          "task_id"
+        ],
+        "write": [
+          "events"
+        ],
+        "calls": [
+          "calls"
+        ]
+      },
+      "stream": {
+        "line": 304,
+        "cc": 12,
+        "exceptions": 3,
+        "read": [
+          "_epoch",
+          "_started",
+          "_stream",
+          "result",
+          "session"
+        ],
+        "write": [
+          "_stream"
+        ],
+        "calls": [
+          "_control",
+          "resume",
+          "run"
+        ]
+      },
+      "steer": {
+        "line": 343,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "run_id"
+        ],
+        "write": [
+          "_inputs"
+        ],
+        "calls": [
+          "_check_steer",
+          "_interrupt"
+        ]
+      },
+      "_check_steer": {
+        "line": 358,
+        "cc": 12,
+        "exceptions": 5,
+        "read": [
+          "_inputs",
+          "agent",
+          "dry_run",
+          "scope",
+          "session"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_interrupt": {
+        "line": 372,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_owner"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_control": {
+        "line": 376,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_inputs"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_redirect": {
+        "line": 382,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_inputs"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_inject": {
+        "line": 388,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "_pending"
+        ],
+        "write": [
+          "_pending"
+        ],
+        "calls": []
+      },
+      "_consume": {
+        "line": 397,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "_processed"
+        ],
+        "write": [
+          "_inputs",
+          "_processed"
+        ],
+        "calls": []
+      },
+      "mark_delivered": {
+        "line": 403,
+        "cc": 7,
+        "exceptions": 1,
+        "read": [
+          "_epoch",
+          "current",
+          "result",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_delivered"
+        ]
+      },
+      "_delivered": {
+        "line": 415,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_processed"
+        ],
+        "write": [
+          "_processed"
+        ],
+        "calls": []
+      },
+      "_forget_reads": {
+        "line": 420,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_reads"
+        ],
+        "write": [
+          "_reads"
+        ],
+        "calls": []
+      },
+      "_closed": {
+        "line": 429,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_started",
+          "session"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_live": {
+        "line": 432,
+        "cc": 9,
+        "exceptions": 0,
+        "read": [
+          "_epoch",
+          "_parent",
+          "allowed_tools",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_control"
+        ]
+      },
+      "_authorize": {
+        "line": 449,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "current"
+        ],
+        "write": [],
+        "calls": [
+          "_check_time",
+          "_live"
+        ]
+      },
+      "_check_time": {
+        "line": 456,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "_deadline"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_tools_closed": {
+        "line": 463,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_publish": {
+        "line": 466,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_parent",
+          "_step",
+          "_stream",
+          "on_text",
+          "run_id",
+          "task_id"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_redirect"
+        ]
+      },
+      "_guards": {
+        "line": 484,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [
+          "current",
+          "permit",
+          "persist",
+          "review",
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_binding": {
+        "line": 493,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_contract_key": {
+        "line": 498,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_context_rows",
+          "_contract"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_snapshot": {
+        "line": 517,
+        "cc": 10,
+        "exceptions": 0,
+        "read": [
+          "_batch",
+          "_budget",
+          "_parent",
+          "_pending",
+          "_repairs",
+          "_resume",
+          "_seen",
+          "_selected",
+          "_started",
+          "_usage",
+          "_writes",
+          "active_groups",
+          "allowed_tools",
+          "run_id",
+          "scope",
+          "session",
+          "shared",
+          "task_id"
+        ],
+        "write": [],
+        "calls": [
+          "_binding",
+          "_contract_key",
+          "_guards",
+          "calls"
+        ]
+      },
+      "_save": {
+        "line": 557,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "persist"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_park": {
+        "line": 567,
+        "cc": 24,
+        "exceptions": 2,
+        "read": [
+          "_batch",
+          "_resume",
+          "persist",
+          "session",
+          "shared"
+        ],
+        "write": [
+          "_batch",
+          "session"
+        ],
+        "calls": [
+          "_authorize",
+          "_check_time",
+          "_control",
+          "_emit",
+          "_live",
+          "_recheck",
+          "_redirect",
+          "_replay",
+          "_result",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      },
+      "resume": {
+        "line": 619,
+        "cc": 40,
+        "exceptions": 5,
+        "read": [
+          "_budget",
+          "_parent",
+          "_selected",
+          "_started",
+          "active_groups",
+          "agent",
+          "allowed_tools",
+          "dry_run",
+          "scope",
+          "session",
+          "shared"
+        ],
+        "write": [
+          "_resume",
+          "task_id"
+        ],
+        "calls": [
+          "_binding",
+          "_contract_key",
+          "_guards",
+          "_start"
+        ]
+      },
+      "_verify_writes": {
+        "line": 685,
+        "cc": 6,
+        "exceptions": 3,
+        "read": [
+          "_offered",
+          "_writes",
+          "permit"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_review"
+        ]
+      },
+      "_request": {
+        "line": 709,
+        "cc": 21,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "agent",
+          "dry_run",
+          "reads",
+          "shared"
+        ],
+        "write": [],
+        "calls": [
+          "_context",
+          "_emit",
+          "_infer",
+          "_stage"
+        ]
+      },
+      "_infer": {
+        "line": 767,
+        "cc": 8,
+        "exceptions": 4,
+        "read": [
+          "_usage",
+          "agent",
+          "dry_run",
+          "shared"
+        ],
+        "write": [
+          "_usage"
+        ],
+        "calls": [
+          "_authorize",
+          "_check_time",
+          "_model_request",
+          "_stage"
+        ]
+      },
+      "_run": {
+        "line": 807,
+        "cc": 45,
+        "exceptions": 4,
+        "read": [
+          "_budget",
+          "_contract",
+          "_inputs",
+          "_repairs",
+          "_repeats",
+          "_resume",
+          "_settled",
+          "_step",
+          "_stream",
+          "_tools",
+          "_usage",
+          "_writes",
+          "agent",
+          "current",
+          "dry_run",
+          "on_event",
+          "on_text",
+          "regenerate",
+          "shared"
+        ],
+        "write": [
+          "_offered",
+          "_owner",
+          "_repairs",
+          "_step"
+        ],
+        "calls": [
+          "_authorize",
+          "_consume",
+          "_control",
+          "_emit",
+          "_inject",
+          "_park",
+          "_publish",
+          "_redirect",
+          "_request",
+          "_result",
+          "_stage",
+          "_tools_closed",
+          "_tools_reply",
+          "_verify_writes"
+        ]
+      },
+      "_tools_reply": {
+        "line": 930,
+        "cc": 24,
+        "exceptions": 0,
+        "read": [
+          "_writes",
+          "agent",
+          "dry_run",
+          "session"
+        ],
+        "write": [
+          "_batch",
+          "session"
+        ],
+        "calls": [
+          "_control",
+          "_emit",
+          "_execute",
+          "_park",
+          "_prepare",
+          "_redirect",
+          "_result",
+          "_snapshot",
+          "_tools_closed"
+        ]
+      },
+      "_context": {
+        "line": 975,
+        "cc": 14,
+        "exceptions": 0,
+        "read": [
+          "_context_rows",
+          "_contract",
+          "_pending",
+          "_reads",
+          "_resume",
+          "agent",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_emit",
+          "_forget_reads"
+        ]
+      },
+      "_model_request": {
+        "line": 1006,
+        "cc": 11,
+        "exceptions": 2,
+        "read": [
+          "_budget",
+          "_offered",
+          "_tools"
+        ],
+        "write": [
+          "_offered"
+        ],
+        "calls": []
+      },
+      "_handle": {
+        "line": 1038,
+        "cc": 17,
+        "exceptions": 1,
+        "read": [
+          "_offered",
+          "agent",
+          "run_id",
+          "task_id"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_replay": {
+        "line": 1092,
+        "cc": 9,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "_pending",
+          "agent"
+        ],
+        "write": [
+          "_budget"
+        ],
+        "calls": [
+          "_authorize",
+          "_stage"
+        ]
+      },
+      "_invoke": {
+        "line": 1117,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_offered"
+        ],
+        "write": [],
+        "calls": [
+          "_dispatch"
+        ]
+      },
+      "_recheck": {
+        "line": 1127,
+        "cc": 9,
+        "exceptions": 2,
+        "read": [
+          "_offered",
+          "_tools",
+          "agent",
+          "permit"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_review",
+          "_tools_closed"
+        ]
+      },
+      "_dispatch": {
+        "line": 1146,
+        "cc": 42,
+        "exceptions": 12,
+        "read": [
+          "_offered",
+          "_reads",
+          "_stream",
+          "_usage",
+          "_writes",
+          "agent",
+          "on_event",
+          "persist",
+          "reads",
+          "shared"
+        ],
+        "write": [
+          "_reads",
+          "_usage",
+          "_writes"
+        ],
+        "calls": [
+          "_authorize",
+          "_check_time",
+          "_emit",
+          "_handle",
+          "_live",
+          "_progress",
+          "_recheck",
+          "_redirect",
+          "_settle_write",
+          "_stage",
+          "calls"
+        ]
+      },
+      "_settle_write": {
+        "line": 1263,
+        "cc": 6,
+        "exceptions": 0,
+        "read": [
+          "_phase",
+          "_writes",
+          "persist"
+        ],
+        "write": [
+          "_writes"
+        ],
+        "calls": [
+          "_live",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      },
+      "_completed": {
+        "line": 1294,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_writes"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_progress": {
+        "line": 1301,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_last_issue",
+          "_repeats"
+        ],
+        "write": [
+          "_last_issue",
+          "_repeats"
+        ],
+        "calls": []
+      },
+      "_prepare": {
+        "line": 1312,
+        "cc": 9,
+        "exceptions": 0,
+        "read": [
+          "_budget",
+          "_offered",
+          "_seen",
+          "agent",
+          "allowed_tools",
+          "dry_run",
+          "shared"
+        ],
+        "write": [],
+        "calls": [
+          "_emit",
+          "_stage",
+          "calls"
+        ]
+      },
+      "_review": {
+        "line": 1360,
+        "cc": 16,
+        "exceptions": 3,
+        "read": [
+          "_offered",
+          "review"
+        ],
+        "write": [],
+        "calls": [
+          "_live"
+        ]
+      },
+      "_reviewed_call": {
+        "line": 1386,
+        "cc": 28,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "_usage",
+          "agent",
+          "current",
+          "permit",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [
+          "_usage"
+        ],
+        "calls": [
+          "_completed",
+          "_emit",
+          "_invoke",
+          "_progress",
+          "_review",
+          "_settle_write"
+        ]
+      },
+      "_execute": {
+        "line": 1448,
+        "cc": 45,
+        "exceptions": 2,
+        "read": [
+          "_budget",
+          "_offered",
+          "_repeats",
+          "_tools",
+          "_usage",
+          "agent",
+          "current",
+          "permit",
+          "reads",
+          "review",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [
+          "_settled",
+          "_usage"
+        ],
+        "calls": [
+          "_authorize",
+          "_emit",
+          "_invoke",
+          "_progress",
+          "_redirect",
+          "_replay",
+          "_reviewed_call",
+          "_stage",
+          "_tools_closed"
+        ]
+      },
+      "_result": {
+        "line": 1554,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_phase",
+          "_started",
+          "_usage",
+          "_writes",
+          "task_id"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "run": {
+        "line": 1582,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [],
+        "write": [],
+        "calls": [
+          "_start"
+        ]
+      },
+      "_start": {
+        "line": 1585,
+        "cc": 55,
+        "exceptions": 9,
+        "read": [
+          "_budget",
+          "_deadline",
+          "_epoch",
+          "_inputs",
+          "_parent",
+          "_pending",
+          "_phase",
+          "_processed",
+          "_reads",
+          "_resume",
+          "_seen",
+          "_started",
+          "_stream",
+          "_usage",
+          "_writes",
+          "agent",
+          "current",
+          "dry_run",
+          "persist",
+          "result",
+          "session",
+          "shared"
+        ],
+        "write": [
+          "_batch",
+          "_context_rows",
+          "_contract",
+          "_deadline",
+          "_inputs",
+          "_last_issue",
+          "_owner",
+          "_pending",
+          "_processed",
+          "_reads",
+          "_repairs",
+          "_resume",
+          "_seen",
+          "_started",
+          "_step",
+          "_usage",
+          "_writes",
+          "result",
+          "session"
+        ],
+        "calls": [
+          "_authorize",
+          "_control",
+          "_emit",
+          "_live",
+          "_result",
+          "_run",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      }
+    }
+  },
+  "after": {
+    "fields": 46,
+    "field_names": [
+      "_batch",
+      "_budget",
+      "_context_rows",
+      "_contract",
+      "_deadline",
+      "_elapsed",
+      "_epoch",
+      "_inputs",
+      "_offered",
+      "_owner",
+      "_parent",
+      "_pending",
+      "_phase",
+      "_processed",
+      "_reads",
+      "_resume",
+      "_seen",
+      "_selected",
+      "_settled",
+      "_since",
+      "_started",
+      "_step",
+      "_stream",
+      "_tools",
+      "_usage",
+      "_writes",
+      "active_groups",
+      "agent",
+      "allowed_tools",
+      "current",
+      "dry_run",
+      "events",
+      "on_event",
+      "on_text",
+      "permit",
+      "persist",
+      "reads",
+      "regenerate",
+      "result",
+      "review",
+      "run_id",
+      "scope",
+      "session",
+      "shared",
+      "stop_tools",
+      "task_id"
+    ],
+    "method_count": 55,
+    "cc": 647,
+    "depth_path": [
+      "stream",
+      "resume",
+      "_start",
+      "_run",
+      "_tools_reply",
+      "_execute",
+      "_reviewed_call",
+      "_invoke",
+      "_dispatch",
+      "_project",
+      "_authorize",
+      "_live",
+      "_closed"
+    ],
+    "users": {
+      "_batch": 7,
+      "_budget": 11,
+      "_context_rows": 3,
+      "_contract": 5,
+      "_deadline": 2,
+      "_elapsed": 2,
+      "_epoch": 5,
+      "_inputs": 8,
+      "_offered": 10,
+      "_owner": 3,
+      "_parent": 6,
+      "_pending": 5,
+      "_phase": 5,
+      "_processed": 3,
+      "_reads": 5,
+      "_resume": 6,
+      "_seen": 3,
+      "_selected": 4,
+      "_settled": 3,
+      "_since": 1,
+      "_started": 7,
+      "_step": 4,
+      "_stream": 7,
+      "_tools": 8,
+      "_usage": 10,
+      "_writes": 10,
+      "active_groups": 5,
+      "agent": 23,
+      "allowed_tools": 8,
+      "current": 9,
+      "dry_run": 9,
+      "events": 1,
+      "on_event": 5,
+      "on_text": 2,
+      "permit": 7,
+      "persist": 8,
+      "reads": 3,
+      "regenerate": 1,
+      "result": 3,
+      "review": 5,
+      "run_id": 6,
+      "scope": 4,
+      "session": 14,
+      "shared": 12,
+      "stop_tools": 5,
+      "task_id": 6
+    },
+    "nested": {
+      "_Usage": [
+        "rounds",
+        "calls",
+        "attempts",
+        "repairs",
+        "reported_tokens",
+        "proposals",
+        "dispatched",
+        "reused",
+        "tokens",
+        "input_tokens",
+        "output_tokens"
+      ],
+      "Batch": [
+        "reply",
+        "answers",
+        "items",
+        "outputs",
+        "started"
+      ],
+      "Checkpoint": [
+        "run_id",
+        "scope",
+        "budget",
+        "rounds",
+        "calls",
+        "tokens",
+        "input_tokens",
+        "output_tokens",
+        "elapsed",
+        "seen",
+        "history",
+        "protected_from",
+        "operations",
+        "waiting",
+        "groups",
+        "allowed",
+        "binding",
+        "guards",
+        "shared_id",
+        "parent_id",
+        "id",
+        "writes",
+        "task_id",
+        "attempts",
+        "proposals",
+        "dispatched",
+        "reused",
+        "repairs",
+        "reported_tokens",
+        "selected",
+        "contract",
+        "reconciliation_only",
+        "_spent"
+      ],
+      "AgentSession": [
+        "messages",
+        "retain_continuations",
+        "checkpoint",
+        "_draft",
+        "_seat",
+        "_running",
+        "_epoch",
+        "_scope",
+        "_revoked",
+        "history_chars",
+        "_factory"
+      ]
+    },
+    "methods": {
+      "settled_tools": {
+        "line": 119,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [
+          "_settled"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "__post_init__": {
+        "line": 123,
+        "cc": 6,
+        "exceptions": 1,
+        "read": [
+          "active_groups",
+          "agent",
+          "allowed_tools",
+          "persist",
+          "review",
+          "session"
+        ],
+        "write": [
+          "_budget",
+          "_contract",
+          "_epoch",
+          "allowed_tools"
+        ],
+        "calls": [
+          "activate"
+        ]
+      },
+      "calls": {
+        "line": 137,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [
+          "_usage"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "child": {
+        "line": 140,
+        "cc": 18,
+        "exceptions": 3,
+        "read": [
+          "_selected",
+          "_tools",
+          "active_groups",
+          "agent",
+          "current",
+          "dry_run",
+          "on_event",
+          "permit",
+          "persist",
+          "review",
+          "scope",
+          "session",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_live",
+          "_redirect"
+        ]
+      },
+      "discover": {
+        "line": 194,
+        "cc": 17,
+        "exceptions": 1,
+        "read": [
+          "agent",
+          "allowed_tools"
+        ],
+        "write": [],
+        "calls": [
+          "_live"
+        ]
+      },
+      "activate": {
+        "line": 222,
+        "cc": 11,
+        "exceptions": 1,
+        "read": [
+          "_reads",
+          "_selected",
+          "active_groups",
+          "agent",
+          "allowed_tools"
+        ],
+        "write": [
+          "_reads",
+          "_selected",
+          "_tools",
+          "active_groups"
+        ],
+        "calls": []
+      },
+      "_stage": {
+        "line": 243,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_elapsed",
+          "_phase",
+          "_since",
+          "_stream",
+          "on_event"
+        ],
+        "write": [
+          "_elapsed",
+          "_phase",
+          "_since"
+        ],
+        "calls": []
+      },
+      "_emit": {
+        "line": 254,
+        "cc": 12,
+        "exceptions": 0,
+        "read": [
+          "_elapsed",
+          "_parent",
+          "_phase",
+          "_step",
+          "_stream",
+          "_usage",
+          "events",
+          "on_event",
+          "run_id",
+          "task_id"
+        ],
+        "write": [
+          "events"
+        ],
+        "calls": [
+          "calls"
+        ]
+      },
+      "stream": {
+        "line": 302,
+        "cc": 15,
+        "exceptions": 3,
+        "read": [
+          "_epoch",
+          "_started",
+          "_stream",
+          "current",
+          "result",
+          "session"
+        ],
+        "write": [
+          "_stream"
+        ],
+        "calls": [
+          "_control",
+          "resume",
+          "run"
+        ]
+      },
+      "steer": {
+        "line": 345,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "run_id"
+        ],
+        "write": [
+          "_inputs"
+        ],
+        "calls": [
+          "_check_steer",
+          "_interrupt"
+        ]
+      },
+      "_check_steer": {
+        "line": 360,
+        "cc": 12,
+        "exceptions": 5,
+        "read": [
+          "_inputs",
+          "agent",
+          "dry_run",
+          "scope",
+          "session"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_interrupt": {
+        "line": 374,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_owner"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_control": {
+        "line": 378,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_inputs"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_redirect": {
+        "line": 384,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_inputs"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_inject": {
+        "line": 390,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "_pending"
+        ],
+        "write": [
+          "_pending"
+        ],
+        "calls": []
+      },
+      "_consume": {
+        "line": 401,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_inputs",
+          "_processed"
+        ],
+        "write": [
+          "_inputs",
+          "_processed"
+        ],
+        "calls": []
+      },
+      "mark_delivered": {
+        "line": 407,
+        "cc": 7,
+        "exceptions": 1,
+        "read": [
+          "_epoch",
+          "current",
+          "result",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_delivered"
+        ]
+      },
+      "_delivered": {
+        "line": 419,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_processed"
+        ],
+        "write": [
+          "_processed"
+        ],
+        "calls": []
+      },
+      "_forget_reads": {
+        "line": 424,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_reads"
+        ],
+        "write": [
+          "_reads"
+        ],
+        "calls": []
+      },
+      "_closed": {
+        "line": 433,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_started",
+          "session"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_live": {
+        "line": 436,
+        "cc": 9,
+        "exceptions": 0,
+        "read": [
+          "_epoch",
+          "_parent",
+          "allowed_tools",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_closed",
+          "_control"
+        ]
+      },
+      "_authorize": {
+        "line": 453,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "current"
+        ],
+        "write": [],
+        "calls": [
+          "_check_time",
+          "_live"
+        ]
+      },
+      "_check_time": {
+        "line": 460,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "_deadline"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_tools_closed": {
+        "line": 467,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_publish": {
+        "line": 470,
+        "cc": 8,
+        "exceptions": 0,
+        "read": [
+          "_parent",
+          "_step",
+          "_stream",
+          "on_text",
+          "run_id",
+          "task_id"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_redirect"
+        ]
+      },
+      "_guards": {
+        "line": 493,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "agent",
+          "current",
+          "permit",
+          "persist",
+          "review",
+          "stop_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_binding": {
+        "line": 503,
+        "cc": 13,
+        "exceptions": 0,
+        "read": [
+          "_tools",
+          "agent",
+          "allowed_tools"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_contract_key": {
+        "line": 535,
+        "cc": 4,
+        "exceptions": 0,
+        "read": [
+          "_context_rows",
+          "_contract"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_snapshot": {
+        "line": 554,
+        "cc": 11,
+        "exceptions": 0,
+        "read": [
+          "_batch",
+          "_budget",
+          "_parent",
+          "_pending",
+          "_resume",
+          "_seen",
+          "_selected",
+          "_started",
+          "_usage",
+          "_writes",
+          "active_groups",
+          "agent",
+          "allowed_tools",
+          "run_id",
+          "scope",
+          "session",
+          "shared",
+          "task_id"
+        ],
+        "write": [],
+        "calls": [
+          "_binding",
+          "_contract_key",
+          "_guards",
+          "calls"
+        ]
+      },
+      "_save": {
+        "line": 603,
+        "cc": 4,
+        "exceptions": 1,
+        "read": [
+          "persist"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_park": {
+        "line": 613,
+        "cc": 21,
+        "exceptions": 0,
+        "read": [
+          "_batch",
+          "_resume",
+          "persist",
+          "session",
+          "shared"
+        ],
+        "write": [
+          "session"
+        ],
+        "calls": [
+          "_authorize",
+          "_check_time",
+          "_control",
+          "_emit",
+          "_recheck",
+          "_redirect",
+          "_result",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      },
+      "resume": {
+        "line": 659,
+        "cc": 20,
+        "exceptions": 3,
+        "read": [
+          "_budget",
+          "_parent",
+          "_selected",
+          "_started",
+          "active_groups",
+          "agent",
+          "allowed_tools",
+          "dry_run",
+          "scope",
+          "session",
+          "shared"
+        ],
+        "write": [],
+        "calls": [
+          "_binding",
+          "_contract_key",
+          "_guards",
+          "_start"
+        ]
+      },
+      "_verify_writes": {
+        "line": 691,
+        "cc": 6,
+        "exceptions": 3,
+        "read": [
+          "_offered",
+          "_writes",
+          "permit"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_review"
+        ]
+      },
+      "_request": {
+        "line": 715,
+        "cc": 21,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "agent",
+          "dry_run",
+          "reads",
+          "shared"
+        ],
+        "write": [],
+        "calls": [
+          "_context",
+          "_emit",
+          "_infer",
+          "_stage"
+        ]
+      },
+      "_infer": {
+        "line": 773,
+        "cc": 10,
+        "exceptions": 5,
+        "read": [
+          "_usage",
+          "agent",
+          "dry_run",
+          "shared"
+        ],
+        "write": [
+          "_usage"
+        ],
+        "calls": [
+          "_authorize",
+          "_check_time",
+          "_live",
+          "_model_request",
+          "_redirect",
+          "_stage"
+        ]
+      },
+      "_run": {
+        "line": 817,
+        "cc": 50,
+        "exceptions": 5,
+        "read": [
+          "_batch",
+          "_budget",
+          "_contract",
+          "_inputs",
+          "_resume",
+          "_settled",
+          "_step",
+          "_stream",
+          "_tools",
+          "_usage",
+          "_writes",
+          "agent",
+          "current",
+          "dry_run",
+          "on_event",
+          "on_text",
+          "permit",
+          "regenerate",
+          "shared"
+        ],
+        "write": [
+          "_offered",
+          "_owner",
+          "_step",
+          "_usage"
+        ],
+        "calls": [
+          "_authorize",
+          "_consume",
+          "_control",
+          "_emit",
+          "_inject",
+          "_park",
+          "_publish",
+          "_redirect",
+          "_request",
+          "_result",
+          "_stage",
+          "_tools_closed",
+          "_tools_reply",
+          "_verify_writes"
+        ]
+      },
+      "_tools_reply": {
+        "line": 952,
+        "cc": 36,
+        "exceptions": 0,
+        "read": [
+          "_batch",
+          "_writes",
+          "agent",
+          "dry_run",
+          "session"
+        ],
+        "write": [
+          "_batch",
+          "_settled",
+          "session"
+        ],
+        "calls": [
+          "_control",
+          "_emit",
+          "_execute",
+          "_park",
+          "_prepare",
+          "_redirect",
+          "_replay",
+          "_result",
+          "_snapshot",
+          "_tools_closed"
+        ]
+      },
+      "_context": {
+        "line": 1018,
+        "cc": 14,
+        "exceptions": 0,
+        "read": [
+          "_context_rows",
+          "_contract",
+          "_pending",
+          "_reads",
+          "_resume",
+          "agent",
+          "session"
+        ],
+        "write": [],
+        "calls": [
+          "_emit",
+          "_forget_reads"
+        ]
+      },
+      "_model_request": {
+        "line": 1049,
+        "cc": 11,
+        "exceptions": 2,
+        "read": [
+          "_budget",
+          "_offered",
+          "_tools"
+        ],
+        "write": [
+          "_offered"
+        ],
+        "calls": []
+      },
+      "_handle": {
+        "line": 1081,
+        "cc": 17,
+        "exceptions": 1,
+        "read": [
+          "_offered",
+          "agent",
+          "run_id",
+          "task_id"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_replay": {
+        "line": 1135,
+        "cc": 9,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "_pending",
+          "agent"
+        ],
+        "write": [
+          "_budget"
+        ],
+        "calls": [
+          "_authorize",
+          "_stage"
+        ]
+      },
+      "_invoke": {
+        "line": 1160,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "_offered"
+        ],
+        "write": [],
+        "calls": [
+          "_dispatch"
+        ]
+      },
+      "_recheck": {
+        "line": 1170,
+        "cc": 9,
+        "exceptions": 2,
+        "read": [
+          "_offered",
+          "_tools",
+          "agent",
+          "permit"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_review",
+          "_tools_closed"
+        ]
+      },
+      "_dispatch": {
+        "line": 1189,
+        "cc": 39,
+        "exceptions": 12,
+        "read": [
+          "_batch",
+          "_offered",
+          "_reads",
+          "_stream",
+          "_usage",
+          "_writes",
+          "agent",
+          "on_event",
+          "persist",
+          "reads",
+          "shared"
+        ],
+        "write": [
+          "_batch",
+          "_reads",
+          "_usage",
+          "_writes"
+        ],
+        "calls": [
+          "_check_time",
+          "_emit",
+          "_handle",
+          "_live",
+          "_project",
+          "_recheck",
+          "_redirect",
+          "_settle_write",
+          "_stage"
+        ]
+      },
+      "_project": {
+        "line": 1306,
+        "cc": 3,
+        "exceptions": 0,
+        "read": [
+          "agent"
+        ],
+        "write": [],
+        "calls": [
+          "_authorize",
+          "_stage"
+        ]
+      },
+      "_settle_write": {
+        "line": 1316,
+        "cc": 6,
+        "exceptions": 0,
+        "read": [
+          "_phase",
+          "_writes",
+          "persist"
+        ],
+        "write": [
+          "_writes"
+        ],
+        "calls": [
+          "_live",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      },
+      "_completed": {
+        "line": 1347,
+        "cc": 5,
+        "exceptions": 0,
+        "read": [
+          "_writes"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "_prepare": {
+        "line": 1354,
+        "cc": 10,
+        "exceptions": 0,
+        "read": [
+          "_budget",
+          "_offered",
+          "_seen",
+          "agent",
+          "allowed_tools",
+          "dry_run",
+          "shared"
+        ],
+        "write": [],
+        "calls": [
+          "_emit",
+          "_stage",
+          "calls"
+        ]
+      },
+      "_review": {
+        "line": 1402,
+        "cc": 17,
+        "exceptions": 3,
+        "read": [
+          "_offered",
+          "review"
+        ],
+        "write": [],
+        "calls": [
+          "_live"
+        ]
+      },
+      "_reviewed_call": {
+        "line": 1432,
+        "cc": 28,
+        "exceptions": 1,
+        "read": [
+          "_budget",
+          "_usage",
+          "agent",
+          "current",
+          "permit",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [
+          "_usage"
+        ],
+        "calls": [
+          "_completed",
+          "_emit",
+          "_invoke",
+          "_project",
+          "_review",
+          "_settle_write"
+        ]
+      },
+      "_execute": {
+        "line": 1488,
+        "cc": 43,
+        "exceptions": 3,
+        "read": [
+          "_budget",
+          "_offered",
+          "_tools",
+          "_usage",
+          "agent",
+          "current",
+          "permit",
+          "reads",
+          "review",
+          "shared",
+          "stop_tools"
+        ],
+        "write": [
+          "_usage"
+        ],
+        "calls": [
+          "_authorize",
+          "_emit",
+          "_invoke",
+          "_redirect",
+          "_reviewed_call",
+          "_stage",
+          "_tools_closed",
+          "calls"
+        ]
+      },
+      "_result": {
+        "line": 1589,
+        "cc": 2,
+        "exceptions": 0,
+        "read": [
+          "_phase",
+          "_started",
+          "_usage",
+          "_writes",
+          "run_id",
+          "task_id"
+        ],
+        "write": [],
+        "calls": []
+      },
+      "run": {
+        "line": 1620,
+        "cc": 1,
+        "exceptions": 0,
+        "read": [],
+        "write": [],
+        "calls": [
+          "_start"
+        ]
+      },
+      "_finish_checkpoint": {
+        "line": 1623,
+        "cc": 15,
+        "exceptions": 0,
+        "read": [
+          "_batch",
+          "_resume",
+          "_started",
+          "_tools",
+          "_writes",
+          "session"
+        ],
+        "write": [
+          "session"
+        ],
+        "calls": [
+          "_live",
+          "_snapshot"
+        ]
+      },
+      "_start": {
+        "line": 1651,
+        "cc": 56,
+        "exceptions": 13,
+        "read": [
+          "_budget",
+          "_deadline",
+          "_epoch",
+          "_inputs",
+          "_parent",
+          "_pending",
+          "_phase",
+          "_processed",
+          "_reads",
+          "_seen",
+          "_started",
+          "_stream",
+          "_usage",
+          "_writes",
+          "agent",
+          "current",
+          "dry_run",
+          "persist",
+          "result",
+          "session",
+          "shared"
+        ],
+        "write": [
+          "_batch",
+          "_context_rows",
+          "_contract",
+          "_deadline",
+          "_inputs",
+          "_owner",
+          "_pending",
+          "_processed",
+          "_reads",
+          "_resume",
+          "_seen",
+          "_started",
+          "_step",
+          "_usage",
+          "_writes",
+          "result",
+          "session",
+          "task_id"
+        ],
+        "calls": [
+          "_authorize",
+          "_control",
+          "_emit",
+          "_finish_checkpoint",
+          "_live",
+          "_result",
+          "_run",
+          "_save",
+          "_snapshot",
+          "_stage"
+        ]
+      }
+    }
+  }
+}

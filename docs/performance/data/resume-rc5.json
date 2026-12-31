@@ -1,0 +1,221 @@
+{
+  "source": [
+    "393d04d",
+    "9a925cc"
+  ],
+  "before": {
+    "pause": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "paused",
+      "checkpoint": [
+        0,
+        0,
+        0
+      ],
+      "writes": 0,
+      "final": "stop",
+      "final_writes": 0,
+      "requests": [
+        [
+          "save"
+        ],
+        [
+          "save"
+        ]
+      ]
+    },
+    "timeout": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "timeout",
+      "checkpoint": null,
+      "writes": 0,
+      "requests": [
+        [
+          "save"
+        ]
+      ]
+    },
+    "ok": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "stop",
+      "checkpoint": null,
+      "writes": 1,
+      "requests": [
+        [
+          "save"
+        ],
+        [
+          "save",
+          "",
+          "saved"
+        ]
+      ]
+    },
+    "1": {
+      "rounds": 3,
+      "calls": 3,
+      "dispatched": 3,
+      "requests": [
+        [
+          "test"
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish."
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish.",
+          "",
+          "failed"
+        ]
+      ]
+    },
+    "2": {
+      "rounds": 3,
+      "calls": 4,
+      "dispatched": 4,
+      "requests": [
+        [
+          "test"
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed"
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed",
+          "",
+          "failed",
+          "failed"
+        ]
+      ]
+    }
+  },
+  "after": {
+    "pause": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "paused",
+      "checkpoint": [
+        1,
+        1,
+        0
+      ],
+      "writes": 0,
+      "final": "stop",
+      "final_writes": 1,
+      "requests": [
+        [
+          "save"
+        ],
+        [
+          "save",
+          "",
+          "saved"
+        ]
+      ]
+    },
+    "timeout": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "timeout",
+      "checkpoint": [
+        1,
+        1,
+        0
+      ],
+      "writes": 0,
+      "final": "stop",
+      "final_writes": 1,
+      "requests": [
+        [
+          "save"
+        ],
+        [
+          "save",
+          "",
+          "saved"
+        ]
+      ]
+    },
+    "ok": {
+      "first": "waiting",
+      "original": 1,
+      "reason": "stop",
+      "checkpoint": null,
+      "writes": 1,
+      "requests": [
+        [
+          "save"
+        ],
+        [
+          "save",
+          "",
+          "saved"
+        ]
+      ]
+    },
+    "1": {
+      "rounds": 3,
+      "calls": 3,
+      "dispatched": 3,
+      "requests": [
+        [
+          "test"
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish."
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish.",
+          "",
+          "failed"
+        ]
+      ]
+    },
+    "2": {
+      "rounds": 3,
+      "calls": 4,
+      "dispatched": 4,
+      "requests": [
+        [
+          "test"
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish."
+        ],
+        [
+          "test",
+          "",
+          "failed",
+          "failed\nSame outcome twice. Change the arguments or finish.",
+          "",
+          "failed",
+          "failed"
+        ]
+      ]
+    }
+  }
+}
