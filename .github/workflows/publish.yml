@@ -1,6 +1,17 @@
 name: Publish release to PyPI
+run-name: Publish ${{ inputs.package }} from ${{ github.ref_name }}
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Distribution to publish
+        type: choice
+        required: true
+        options:
+          - yawn-agent
+          - yawn-agent-inference
+          - yawn-agent-mcp
 
 permissions: {}
 
@@ -16,10 +27,14 @@ jobs:
       - name: Verify the release distributions
         env:
           GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ inputs.package }}
         run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
-          cd dist
+          # A workflow-only -pypi tag can publish an existing release unchanged.
+          gh release download "${GITHUB_REF_NAME%-pypi}" --repo "$GITHUB_REPOSITORY" --dir release
+          mkdir dist
+          cd release
           sha256sum --check SHA256SUMS
-          mv SHA256SUMS ..
+          name=${PACKAGE//-/_}
+          mv "$name"-*.whl "$name"-*.tar.gz ../dist/
       - name: Publish the verified files
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
