@@ -40,7 +40,7 @@ class Agent(Generic[T]):
     window: ContextWindow | None = None
     estimate_input: Callable[[ModelRequest], int] | None = None
     context: Callable[[AgentRound], Awaitable[tuple[Message, ...]]] | None = None
-    project: Callable[[Invocation, ToolOutput], str] | None = None
+    project: Callable[[Invocation, ToolOutput], str | Awaitable[str]] | None = None
 
     output: Structured[T] | type[T] | None = None
     _prefix: tuple[Message, ...] = field(init=False, repr=False, compare=False)

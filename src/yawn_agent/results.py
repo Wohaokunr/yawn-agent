@@ -11,10 +11,13 @@ import math
 import mmap
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+from .tools import run_blocking
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -114,23 +117,29 @@ class Results:
             self._path(ref).unlink(missing_ok=True)
         self._manifest.unlink()
 
-    def save(self, text: str) -> str:
+    @staticmethod
+    def _write(path: Path, text: str, offsets: list[int]) -> None:
+        lines = 0
+        with path.open("xb") as stream:
+            for i in range(0, len(text), 65536):
+                data = text[i : i + 65536].encode("utf-8")
+                base = stream.tell()
+                for newline in re.finditer(b"\n", data):
+                    lines += 1
+                    if lines % _STRIDE == 0:
+                        offsets.append(base + newline.end())
+                stream.write(data)
+
+    @contextmanager
+    def _saving(self) -> Iterator[tuple[Path, list[int]]]:
+        """Keep permission checks and index publication on the caller's thread."""
         self._require()
         ref = uuid4().hex
         path = self._path(ref)
         pending = self._manifest.with_suffix(f".{ref}")
         offsets = [0]
-        lines = 0
         try:
-            with path.open("xb") as stream:
-                for i in range(0, len(text), 65536):
-                    data = text[i : i + 65536].encode("utf-8")
-                    base = stream.tell()
-                    for newline in re.finditer(b"\n", data):
-                        lines += 1
-                        if lines % _STRIDE == 0:
-                            offsets.append(base + newline.end())
-                    stream.write(data)
+            yield path, offsets
             self._require()
             self._files[ref] = {"identity": _identity(path), "offsets": offsets}
             with pending.open("x", encoding="utf-8") as writer:
@@ -142,14 +151,20 @@ class Results:
             path.unlink(missing_ok=True)
             raise
         self._generation = _identity(self._manifest)
-        return ref
 
-    def project(self, item: Invocation, result: ToolOutput) -> str:
+    def save(self, text: str) -> str:
+        with self._saving() as (path, offsets):
+            self._write(path, text, offsets)
+        return path.name
+
+    async def project(self, item: Invocation, result: ToolOutput) -> str:
         """Keep small outputs unchanged. Never shorten a failure into a success."""
         if len(result.content) <= self._threshold:
             return result.content
+        with self._saving() as (path, offsets):
+            await run_blocking(self._write, path, result.content, offsets)
         summary = {
-            "ref": self.save(result.content),
+            "ref": path.name,
             "chars": len(result.content),
             "tool": item.call.name,
         }

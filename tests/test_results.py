@@ -1,5 +1,7 @@
+import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,6 +28,47 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             allowed=lambda: self.allowed,
             expires=self.expires,
         )
+
+    async def test_cancel_projection_joins_writer_before_removing_unpublished_file(
+        self,
+    ):
+        store = self.reopen()
+        loop = asyncio.get_running_loop()
+        writing, release = asyncio.Event(), threading.Event()
+        write = store._write
+
+        def slow(path, text, offsets):
+            write(path, text, offsets)
+            loop.call_soon_threadsafe(writing.set)
+            release.wait(2)
+
+        @tool(writes=True)
+        def archive():
+            return "private" * 5000
+
+        model = AsyncMock()
+        model.complete.return_value = Reply(
+            tool_calls=(ToolCall("a", "archive", "{}"),)
+        )
+        session = Agent(model, [archive], project=store.project).session(
+            current=store.current
+        )
+        with patch.object(store, "_write", slow):
+            task = asyncio.create_task(session.run("archive"))
+            await asyncio.wait_for(writing.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(
+            [p.name for p in (self.root / "store").iterdir()], ["index.json"]
+        )
+        self.assertEqual(session.checkpoint.writes[0].status, "success")
+        self.assertNotIn("private", session.checkpoint.dumps(lambda _: True))
 
     async def test_access_covers_reopen_replacement_deletion_and_expiry(self):
         store = self.reopen()

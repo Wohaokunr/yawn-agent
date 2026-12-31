@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from inspect import iscoroutine
+from inspect import isawaitable, iscoroutine
 from itertools import chain, islice
 from time import perf_counter
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
@@ -1256,13 +1256,21 @@ class AgentRun(Generic[T]):
         elif write_key and self.persist:
             self._settle_write(item, write_key, "not_executed", review)
         if isinstance(self.agent, Agent) and self.agent.project:
-            self._stage("project")
-            await self._authorize()
-            result = replace(result, content=self.agent.project(item, result))
+            result = await self._project(item, result)
         await self._emit("tool_done", item.call, result.status)
         if key is not None and result.cacheable:
             self._reads[key] = (item.call.id, item.step.index + 1)
         return result
+
+    async def _project(self, item: Invocation, result: ToolOutput) -> ToolOutput:
+        assert isinstance(self.agent, Agent) and self.agent.project
+        self._stage("project")
+        await self._authorize()
+        text = self.agent.project(item, result)
+        if isawaitable(text):
+            text = await text
+            await self._authorize()
+        return replace(result, content=text)
 
     def _settle_write(
         self,
@@ -1431,7 +1439,7 @@ class AgentRun(Generic[T]):
                 and isinstance(self.agent, Agent)
                 and self.agent.project
             ):
-                result = replace(result, content=self.agent.project(item, result))
+                result = await self._project(item, result)
         else:
             result = await self._invoke(item, key, request)
         return result
