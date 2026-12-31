@@ -11,12 +11,45 @@ from yawn_agent import (
     Reply,
     SharedBudget,
     ToolCall,
+    ToolLimits,
     Wait,
     tool,
 )
 
 
 class ResumeInterruptions(IsolatedAsyncioTestCase):
+    async def test_noncontiguous_dispatch_keeps_the_queued_read(self):
+        effects = []
+
+        @tool(writes=True)
+        def save():
+            effects.append("save")
+
+        @tool(parallel_safe=True, thread_limit=1)
+        def blocked():
+            effects.append("blocked")
+
+        @tool(parallel_safe=True)
+        async def fails():
+            effects.append("fails")
+            raise OSError
+
+        model = AsyncMock()
+        calls = tuple(ToolCall(n, n, "{}") for n in ("save", "blocked", "fails"))
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("done")]
+        session = Agent(
+            model, [save, blocked, fails], Budget(batch=ToolLimits(parallel=2))
+        ).session()
+        assert blocked._slots
+        async with blocked._slots:
+            with self.assertRaises(OSError):
+                await session.run("go")
+        assert session.checkpoint
+        cp = Checkpoint.load(session.checkpoint.dumps(lambda _: True), lambda *_: True)
+        self.assertEqual((cp.calls, cp.dispatched, cp.operations), (2, 2, (calls[1],)))
+        self.assertEqual((await session.resume()).calls, 3)
+        self.assertEqual(effects, ["save", "fails", "blocked"])
+
     async def test_interrupted_answer_is_recoverable_before_any_new_dispatch(self):
         for kind, answer in (("external", "saved"), ("confirm", True), ("ask", "info")):
             for fault in ("pause", "timeout", "cancel", "permission", "preflight"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from dataclasses import dataclass, field, fields, replace
@@ -237,6 +238,40 @@ class Checkpoint:
             history=history,
             dispatched=self.dispatched + int(success and not last.dispatched),
         )
+
+    def _answers(
+        self, answers: Mapping[str, bool | str], cap: Budget, inference_only: bool
+    ) -> tuple[Pending, ...]:
+        """Check outstanding obligations before changing ownership."""
+        if self._spent or self.reconciliation_only:
+            raise ValueError("Missing or mismatched checkpoint")
+        if cap.seconds is not None and self.elapsed >= cap.seconds:
+            raise asyncio.TimeoutError
+        external = any(p.wait.kind == "external" for p in self.waiting)
+        if inference_only:
+            if answers or (self.operations and (not self.writes or external)):
+                raise ValueError("Cannot skip outstanding operations")
+            return ()
+        if external:
+            _, left = cap.remaining(
+                rounds=self.rounds,
+                tool_calls=self.calls,
+                tokens=self.tokens,
+                seconds=self.elapsed,
+            )
+            if (
+                not left
+                or (
+                    left.tool_calls is not None
+                    and len(self.operations) > left.tool_calls
+                )
+                or len(self.operations) > cap.batch.calls
+                or any(len(c.arguments) > cap.batch.arguments for c in self.operations)
+            ):
+                raise ValueError(
+                    "Verify outstanding external operations before tightening limits"
+                )
+        return self.respond(answers)
 
     def respond(self, answers: Mapping[str, bool | str]) -> tuple[Pending, ...]:
         if self._spent:

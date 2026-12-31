@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
-from yawn_agent import Agent, ModelError, Reply, ToolCall, Wait, tool
+from yawn_agent import Agent, AgentRun, ModelError, Reply, ToolCall, Wait, tool
 
 
 class Flood:
@@ -24,6 +24,24 @@ class Flood:
 
 
 class Streams(unittest.IsolatedAsyncioTestCase):
+    async def test_text_callback_also_rechecks_after_backpressure(self):
+        allowed = True
+        model, direct = Flood(), []
+
+        async def current():
+            return allowed
+
+        async def publish(text):
+            direct.append(allowed)
+
+        run = AgentRun(Agent(model), current=current, on_text=publish)
+        async with run.stream("go") as feed:
+            await model.busy.wait()
+            assert run._stream and run._stream.full()
+            allowed = False
+            self.assertFalse([e async for e in feed if e.kind == "text"])
+        self.assertTrue(direct and all(direct))
+
     async def test_slow_reader_preserves_terminal_and_does_not_rerun(self):
         model = Flood()
         run = Agent(model).session().turn()

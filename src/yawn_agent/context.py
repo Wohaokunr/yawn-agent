@@ -109,11 +109,14 @@ def anchored_window(
     reason = "fresh"
     if previous is not None:
         key, tail = previous
+        first = key.partition(":")[0]
 
         # Prefer an extended history over an identical suffix of repeated turns.
         def matches(index: int) -> bool:
             if index >= offset:
                 return _anchor_key(items, index - offset) == key
+            if _fingerprint(row(index)) != first:
+                return False
             return (
                 ":".join(
                     _fingerprint(row(i))

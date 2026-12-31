@@ -44,7 +44,7 @@ class ToolContext:
     run_id: str
     operation_id: str
     _report: Callable[[int, int, str], Awaitable[None]] | None = field(
-        default=None, repr=False, compare=False
+        default=None, repr=False, compare=False, kw_only=True
     )
     current: Callable[[], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False

@@ -14,6 +14,7 @@ from yawn_agent import (
     SharedBudget,
     Team,
     ToolCall,
+    ToolOutput,
     Wait,
     tool,
 )
@@ -748,6 +749,30 @@ class Members(unittest.IsolatedAsyncioTestCase):
             await team.tell("much too long")
         self.assertEqual([m.text for m in team["B"].messages], ["new note"])
         self.assertEqual(len(team["A"].messages), 2)
+
+    async def test_stopped_write_survives_member_revocation_at_delivery(self):
+        allowed = True
+
+        @tool(writes=True)
+        def save():
+            return ToolOutput("ok", stop=True)
+
+        async def current():
+            return allowed
+
+        def observe(e):
+            nonlocal allowed
+            if e.kind == "end":
+                allowed = False
+
+        model = AsyncMock()
+        model.complete.return_value = Reply(tool_calls=(ToolCall("w", "save", "{}"),))
+        session = Agent(model, [save]).session(current=current, on_event=observe)
+        result = (await Team({"A": session}).collect({"A": "go"}))["A"]
+        self.assertEqual((result.reason, result.writes), ("revoked", ()))
+        assert session.checkpoint
+        self.assertEqual(session.checkpoint.writes[0].status, "success")
+        self.assertTrue(session.checkpoint.writes[0].id)
 
     async def test_access_ends_before_delivery_and_notice_history_is_bounded(self):
         allowed = True

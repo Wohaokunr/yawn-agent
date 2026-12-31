@@ -37,14 +37,37 @@ class Batch:
     items: Entries = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
 
-    def remaining(self, calls: int) -> tuple[ToolCall, ...]:
+    # Only live during a parallel group. Admission may skip earlier busy slots.
+    started: set[str] | None = None
+
+    def remaining(
+        self, calls: int, *, claimed: tuple[Pending, ...] | None, project: bool
+    ) -> tuple[tuple[ToolCall, ...], tuple[Pending, ...]]:
+        operations = self.reply.tool_calls
         # Calls already charged include the current dispatch even if its
         # handler or projection failed before it could append a result.
         # A restored batch owns its answers even before preflight runs.
-        if not self.items:
-            return self.reply.tool_calls
-        offset = self.items[0][0].number - 1
-        return self.reply.tool_calls[calls - offset :]
+        if self.started is not None:
+            operations = tuple(
+                c for c in operations[len(self.outputs) :] if c.id not in self.started
+            )
+        elif self.items:
+            offset = self.items[0][0].number - 1
+            operations = operations[calls - offset :]
+        waiting = []
+        for call in operations:
+            pending = self.answers.get(call.id)
+            if pending is None:
+                continue
+            if pending.wait.kind == "external":
+                # Never publish an operation without a shared quota claim.
+                if claimed is not None and not any(p.id == pending.id for p in claimed):
+                    continue
+                # A raw answer may not be serialized before projection.
+                if project and isinstance(pending.answer, str):
+                    pending = replace(pending, answer=None, redeliver=True)
+            waiting.append(pending)
+        return operations, tuple(waiting)
 
     def settle(
         self,

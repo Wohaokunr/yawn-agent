@@ -472,6 +472,7 @@ class AgentRun(Generic[T]):
         if self._redirect():
             return
         if self._stream is not None:
+            blocked = self._stream.full()
             await self._stream.put(
                 Event(
                     "text",
@@ -482,6 +483,10 @@ class AgentRun(Generic[T]):
                     text=text,
                 )
             )
+            if blocked and self.on_text:
+                await self._authorize()
+                if self._redirect():
+                    return
         if self.on_text is not None:
             await self.on_text(text)
 
@@ -522,26 +527,16 @@ class AgentRun(Generic[T]):
     def _snapshot(self, *, handoff: bool = False) -> Checkpoint:
         """Publish only paired history. A failed projection gets a neutral receipt."""
         batch = self._batch
-        operations = batch.remaining(self.calls) if batch else ()
-        waiting = (
-            tuple(batch.answers[c.id] for c in operations if c.id in batch.answers)
-            if batch
-            else ()
-        )
-        if waiting and self.shared and not handoff:
-            # Until claim succeeds, a new external proposal is not a handoff.
-            claimed = {p.id for p in self._resume.waiting} if self._resume else set()
-            waiting = tuple(
-                p for p in waiting if p.wait.kind != "external" or p.id in claimed
-            )
-        if waiting and isinstance(self.agent, Agent) and self.agent.project:
-            # An interrupted authorization cannot run the projector or persist
-            # its raw input. The host already owns the result under this ID.
-            waiting = tuple(
-                replace(p, answer=None, redeliver=True)
-                if p.wait.kind == "external" and isinstance(p.answer, str)
-                else p
-                for p in waiting
+        operations, waiting = (), ()
+        if batch:
+            claimed = None
+            if self.shared and not handoff:
+                claimed = self._resume.waiting if self._resume else ()
+            operations, waiting = batch.remaining(
+                self.calls,
+                claimed=claimed,
+                project=isinstance(self.agent, Agent)
+                and self.agent.project is not None,
             )
         bound = operations + tuple(w.call for w in self._writes)
         boundary = (
@@ -644,17 +639,6 @@ class AgentRun(Generic[T]):
         state = self.session.checkpoint
         if (
             not state
-            or state._spent
-            or state.reconciliation_only
-            or (
-                inference_only
-                and state.operations
-                and (
-                    not state.writes
-                    or answers
-                    or any(p.wait.kind == "external" for p in state.waiting)
-                )
-            )
             or self.dry_run
             or not isinstance(self.agent, Agent)
             or state.scope != self.scope
@@ -668,34 +652,12 @@ class AgentRun(Generic[T]):
             or self.session._running
         ):
             raise ValueError("Missing or mismatched checkpoint")
-        if self._budget.seconds is not None and state.elapsed >= self._budget.seconds:
-            raise asyncio.TimeoutError
         if state.groups != self.active_groups or state.selected != self._selected:
             raise ValueError("Tool selection changed")
         bound = state.operations + tuple(w.call for w in state.writes)
         if state.binding != self._binding(bound) or len(state.binding) != len(bound):
             raise ValueError("Tool binding changed")
-        if any(p.wait.kind == "external" for p in state.waiting):
-            cap = self._budget
-            _, left = cap.remaining(
-                rounds=state.rounds,
-                tool_calls=state.calls,
-                tokens=state.tokens,
-                seconds=state.elapsed,
-            )
-            if (
-                not left
-                or (
-                    left.tool_calls is not None
-                    and len(state.operations) > left.tool_calls
-                )
-                or len(state.operations) > cap.batch.calls
-                or any(len(c.arguments) > cap.batch.arguments for c in state.operations)
-            ):
-                raise ValueError(
-                    "Verify outstanding external operations before tightening limits"
-                )
-        approved = () if inference_only else state.respond(answers or {})
+        approved = state._answers(answers or {}, self._budget, inference_only)
         return await self._start(None, inference_only, state=state, approved=approved)
 
     async def _verify_writes(self) -> None:
@@ -1123,7 +1085,7 @@ class AgentRun(Generic[T]):
                 )
 
             context = ToolContext(
-                self.task_id, self.run_id, item.operation_id, report, current
+                self.task_id, self.run_id, item.operation_id, current, _report=report
             )
             args = {**args, tool.context: context}
             try:
@@ -1225,7 +1187,9 @@ class AgentRun(Generic[T]):
                 isinstance(self.agent, RunPlan) and name in self.agent.final_tools
             )
             self.shared.claim(1, final=terminal)
-        self._usage.calls = max(self.calls, item.number)
+        self._usage.calls += 1
+        if self._batch and self._batch.started is not None:
+            self._batch.started.add(item.call.id)
         if write_key:
             item = replace(item, operation_id=uuid4().hex)
             if self.persist:
@@ -1408,7 +1372,11 @@ class AgentRun(Generic[T]):
         # Keep only a fingerprint of the settled operation, independent of model IDs.
         key = call_key(
             item.call.name,
-            {"args": item.arguments, "reference": wait.reference if wait else ""},
+            {
+                "args": item.arguments,
+                "kind": wait.kind if wait else "",
+                "reference": wait.reference if wait else "",
+            },
         )
         return wait, sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -1498,13 +1466,15 @@ class AgentRun(Generic[T]):
             start = len(outputs)
             end = batch.parallel_end(self._offered, width) if parallel else start
             if end > start + 1:
+                batch.started = set()
                 results = await run_concurrent(
                     self._invoke(entry) for entry, _ in batch.items[start:end]
                 )
-                await self._authorize()
+                batch.started = None
                 for result in results:
                     reason = batch.settle(result, streak)
                     terminal = terminal or reason
+                await self._authorize()
                 if terminal:
                     break
                 continue
@@ -1600,6 +1570,34 @@ class AgentRun(Generic[T]):
 
     async def run(self, message: Message | str | None = None) -> AgentResult[T]:
         return await self._start(message, False)
+
+    def _finish_checkpoint(self, reason: str, seat: _Seat | None) -> None:
+        """Seal the current facts before releasing the session and discarding scratch state."""
+        pending = self.session.checkpoint
+        if (
+            pending
+            and reason in {"failed", "timeout", "cancelled"}
+            and not pending.reconciliation_only
+        ):
+            # The last persistence or access check can outlive the approval.
+            # Retire the old cursor before saving the true elapsed time.
+            pending._consume()
+            self.session.checkpoint = replace(
+                pending, id=uuid4().hex, elapsed=perf_counter() - self._started
+            )
+        if self.session.checkpoint is None and (self._resume or self._writes):
+            if not self._live():
+                # External results already received belong to the host even
+                # if access expired before their first policy check.
+                detached = self._snapshot()._detach(
+                    frozenset(name for name, t in self._tools.items() if t.writes)
+                )
+                if detached.writes:
+                    self.session.checkpoint = detached
+            elif reason != "stop" and (
+                seat is not None or reason != "stopped" or self._batch
+            ):
+                self.session.checkpoint = self._snapshot()
 
     async def _start(
         self,
@@ -1712,29 +1710,7 @@ class AgentRun(Generic[T]):
             raise
         finally:
             reason = self.result.reason if self.result else "interrupted"
-            pending = self.session.checkpoint
-            if (
-                pending
-                and reason in {"failed", "timeout", "cancelled"}
-                and not pending.reconciliation_only
-            ):
-                # The last persistence or access check can outlive the approval.
-                # Retire the old cursor before saving the true elapsed time.
-                pending._consume()
-                self.session.checkpoint = replace(
-                    pending, id=uuid4().hex, elapsed=perf_counter() - self._started
-                )
-            if self.session.checkpoint is None and (state or self._writes):
-                if not self._live():
-                    # External results already received belong to the host even
-                    # if access expired before their first policy check.
-                    detached = self._snapshot()._detach(
-                        frozenset(name for name, t in self._tools.items() if t.writes)
-                    )
-                    if detached.writes:
-                        self.session.checkpoint = detached
-                elif reason != "stop" and (reason != "stopped" or self._batch):
-                    self.session.checkpoint = self._snapshot()
+            self._finish_checkpoint(reason, seat)
             self._owner = None
             for item in self._inputs:
                 final = {
