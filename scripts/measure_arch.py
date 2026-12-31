@@ -15,7 +15,9 @@ def slots(cls):
     return [
         n.target.id
         for n in cls.body
-        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+        if isinstance(n, ast.AnnAssign)
+        and isinstance(n.target, ast.Name)
+        and not ast.unparse(n.annotation).startswith("InitVar[")
     ]
 
 

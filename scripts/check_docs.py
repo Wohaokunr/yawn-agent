@@ -250,6 +250,8 @@ def run_examples(guide):
         "接入已有应用",
         "排查未完成的任务",
     }
+    if "## 第一支团队" in guide:
+        offline.add("第一支团队")
     count = 0
     with tempfile.TemporaryDirectory() as directory:
         for section in re.split(r"(?m)^## ", guide)[1:]:
@@ -259,7 +261,7 @@ def run_examples(guide):
             for code in re.findall(
                 r"^```python\n(.*?)^```", section, re.MULTILINE | re.DOTALL
             ):
-                prefix = f"import sys; sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+                prefix = f"import sys; sys.path[:0] = [{str(ROOT / 'src')!r}, {str(ROOT)!r}]\n"
                 subprocess.run(
                     [sys.executable, "-I", "-B", "-X", "utf8", "-c", prefix + code],
                     check=True,

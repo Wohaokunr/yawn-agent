@@ -238,11 +238,11 @@ class InferenceModel:
 
 __all__ = [
     "InferenceModel",
+    "UsageFields",
     "assistant_message",
     "provider_reply",
     "replay_batch",
     "reply",
     "translate",
-    "UsageFields",
     "usage_fields",
 ]

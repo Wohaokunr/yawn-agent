@@ -30,13 +30,13 @@ class MappingTests(unittest.TestCase):
         partial = usage_fields({"reported_tokens": 3, "prompt_tokens": 2}, attempts=2)
         self.assertEqual(
             partial,
-            dict(
-                attempts=2,
-                tokens=None,
-                reported_tokens=3,
-                input_tokens=2,
-                output_tokens=None,
-            ),
+            {
+                "attempts": 2,
+                "tokens": None,
+                "reported_tokens": 3,
+                "input_tokens": 2,
+                "output_tokens": None,
+            },
         )
 
     def test_output_limit_and_reported_token_categories_are_independent(self):
