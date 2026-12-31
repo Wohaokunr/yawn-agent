@@ -383,7 +383,13 @@ class Team(Generic[K]):
                     finally:
                         members[name].worker = None
 
-            await run_concurrent(drain() for _ in range(width))
+            def abort() -> None:
+                nonlocal queue
+                queue = iter(())
+                for member in members.values():
+                    member.abort()
+
+            await run_concurrent((drain() for _ in range(width)), abort=abort)
 
         with ExitStack() as reservations:
             for member in members.values():

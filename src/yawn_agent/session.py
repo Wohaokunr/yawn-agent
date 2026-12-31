@@ -185,6 +185,17 @@ class AgentSession(Generic[T]):
     ) -> AgentResult[T]:
         return await self.turn().resume(answers, inference_only=inference_only)
 
+    def _available_to(self, run: AgentRun) -> bool:
+        """Only the owner or an idle, authorized session can delegate."""
+        return (
+            not self._revoked
+            and self.checkpoint is None
+            and (
+                self._running is run
+                or (self._running is None and self._decision is None)
+            )
+        )
+
     def _claim(
         self,
         run: AgentRun,
@@ -393,6 +404,10 @@ class Decision(Generic[T]):
     ) -> None:
         self.run = self.session.turn(output=output, context=context)
         await self.run._start(message, False, decision=self, team_deadline=deadline)
+
+    def abort(self) -> None:
+        if self.run is not None:
+            self.run._cancel()
 
     def finish(
         self,

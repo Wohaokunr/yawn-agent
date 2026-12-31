@@ -155,7 +155,7 @@ class AgentRun(Generic[T]):
         """Delegate an explicit subset of the parent's bindings, with an empty session."""
         if (
             not self.shared
-            or self._closed
+            or not self._can_delegate()
             or self.dry_run
             or isinstance(self.agent, RunPlan)
         ):
@@ -172,11 +172,8 @@ class AgentRun(Generic[T]):
 
         async def current() -> bool:
             return (
-                (self.current is None or await self.current() is True)
-                and not self._redirect()
-                and self._live()
-                and all(self._tools.get(name) is tools[name] for name in allowed_tools)
-            )
+                self.current is None or await self.current() is True
+            ) and self._can_delegate()
 
         if self.persist is not None and any(
             tools[name].writes for name in allowed_tools
@@ -341,7 +338,11 @@ class AgentRun(Generic[T]):
         finally:
             # Detach before cancellation so cleanup cannot block publishing 'end'.
             self._stream = None
-            await cancel_and_join([task])
+            if not task.done():
+                self._cancel()
+                await cancel_and_join([task])
+            elif not task.cancelled():
+                task.exception()
 
     def steer(
         self, text: str = "", *, kind: InputKind = "note", scope: str = ""
@@ -371,6 +372,14 @@ class AgentRun(Generic[T]):
             len(self._inputs) >= 32 or len(text) > 16384
         ):
             raise asyncio.QueueFull
+
+    def _cancel(self) -> None:
+        """Fence a provider that catches the owner's subsequent Task.cancel()."""
+        if self.session._running is self and self._control() not in {
+            "cancel",
+            "revoke",
+        }:
+            self._inputs.append(Input("cancel", "", Receipt(self.run_id)))
 
     def _interrupt(self) -> None:
         if self._owner and self._owner is not asyncio.current_task():
@@ -434,6 +443,11 @@ class AgentRun(Generic[T]):
     def _closed(self) -> bool:
         return bool(self._started) and self.session._running is not self
 
+    def _can_delegate(self) -> bool:
+        return (
+            self.session._available_to(self) and not self._redirect() and self._live()
+        )
+
     def _live(self) -> bool:
         return (
             not self._closed
@@ -442,8 +456,7 @@ class AgentRun(Generic[T]):
             and (
                 not self._parent
                 or (
-                    self._parent._live()
-                    and not self._parent._redirect()
+                    self._parent._can_delegate()
                     and all(
                         name in self._parent._tools for name in self.allowed_tools or ()
                     )

@@ -8,7 +8,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Coroutine, Iterable
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from typing import Any
 
 T = TypeVar("T")
@@ -52,7 +52,9 @@ async def by_deadline(work: Awaitable[T], deadline: float | None) -> T:
     return task.result()
 
 
-async def run_concurrent(calls: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+async def run_concurrent(
+    calls: Iterable[Coroutine[Any, Any, T]], *, abort: Callable[[], None] | None = None
+) -> list[T]:
     """Execute one independent interval, draining every sibling on first failure."""
     tasks = []
     try:
@@ -67,5 +69,7 @@ async def run_concurrent(calls: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
                 task.result()
         return [task.result() for task in tasks]
     except BaseException:
+        if abort is not None:
+            abort()
         await cancel_and_join(tasks)
         raise
