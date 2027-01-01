@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .agent import AgentRun
     from .checkpoint import Checkpoint, WriteReceipt
     from .definition import AgentSession
+    from .integrations import Models
 
 
 T = TypeVar("T")
@@ -347,9 +348,13 @@ class Decision(Interrupt, Generic[T]):
             self.worker = None
         return reason if self.valid else "revoked"
 
-    async def submit(self, run: AgentRun[T], deadline: float | None) -> None:
+    async def submit(
+        self, run: AgentRun[T], deadline: float | None, models: Models
+    ) -> None:
         self.run = run
-        await run._start(self.message, decision=self, team_deadline=deadline)
+        await run._start(
+            self.message, decision=self, team_deadline=deadline, models=models
+        )
 
     def interrupt(self) -> None:
         if self.run is not None and self.session._owns(self.run):

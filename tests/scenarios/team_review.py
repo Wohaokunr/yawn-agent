@@ -1,4 +1,4 @@
-"""Offline incident handoff. Run python -I examples/team_review.py after installation.
+"""Offline incident handoff. Run python -I tests/scenarios/team_review.py after installation.
 
 Only the synthetic language model is scripted. Tools read private versioned
 material, workers use separate conversations, and delivery is an exclusive write.

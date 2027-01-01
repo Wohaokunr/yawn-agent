@@ -7,9 +7,15 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from .agent import AgentRun
 from .budget import Budget, Exhausted
-from .checkpoint import decode_messages, encode_messages
+from .checkpoint import (
+    check_tool_binding,
+    decode_messages,
+    encode_messages,
+    warn_local_tools,
+)
 from .context import _History
 from .engine import minimum
+from .integrations import check_model
 from .model import Message, ModelRequest
 from .session import Decision, SessionState
 from .tools import Structured
@@ -22,6 +28,7 @@ if TYPE_CHECKING:
     from .context import ContextWindow
     from .engine import AgentResult, AgentRound
     from .events import Event, Receipt
+    from .integrations import Route
     from .model import Model, ToolCall, ToolSpec
     from .tools import Invocation, Tool, ToolOutput
 
@@ -32,7 +39,7 @@ D = TypeVar("D", bound=Decision)
 
 @dataclass(frozen=True, slots=True)
 class Agent(Generic[T]):
-    model: Model | None = None
+    model: Model | Route | None = None
     tools: Sequence[Tool] = ()
     budget: Budget = field(default_factory=Budget)
 
@@ -50,6 +57,7 @@ class Agent(Generic[T]):
     _default_tools: dict[str, Tool] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        check_model(self.model)
         object.__setattr__(self, "tools", tuple(self.tools))
         object.__setattr__(
             self, "_default_tools", {t.spec.name: t for t in self.tools if not t.group}
@@ -67,11 +75,16 @@ class Agent(Generic[T]):
         if len({item.spec.name for item in self.tools}) != len(self.tools):
             raise ValueError("Duplicate tool definition")
 
-    async def run(self, message: Message | str) -> AgentResult[T]:
+    async def run(
+        self,
+        message: Message | str,
+        *,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+    ) -> AgentResult[T]:
         """Start one isolated task. Use session() for follow-ups or recovery."""
         if any(t.writes for t in self.tools):
             raise ValueError("Keep agent.session() to recover or reconcile writes")
-        return await AgentRun(self).run(message)
+        return await AgentRun(self, on_text=on_text).run(message)
 
     def session(
         self,
@@ -112,11 +125,11 @@ class Agent(Generic[T]):
                 if allowed_tools is None
                 else allowed_tools.intersection(grants)
             )
-            if any(
-                t.spec.name in allowed_tools and grants[t.spec.name] != t.binding
-                for t in self.tools
-            ):
-                raise ValueError("Session tool binding changed")
+            for item in self.tools:
+                if item.spec.name in allowed_tools:
+                    check_tool_binding(
+                        item.spec.name, grants[item.spec.name], item.binding
+                    )
             if snapshot["unrestricted"] and allowed_tools == {
                 t.spec.name for t in self.tools
             }:
@@ -284,6 +297,12 @@ class AgentSession(SessionState, Generic[T]):
             raise ValueError("A recoverable conversation needs an owner scope")
         agent = binding.agent
         allowed, shared = binding.allowed_tools, binding.shared
+        tools = {
+            t.spec.name: t.binding
+            for t in agent.tools
+            if allowed is None or t.spec.name in allowed
+        }
+        warn_local_tools(tools.items())
         return {
             "format": 1,
             "scope": self.scope,
@@ -294,11 +313,7 @@ class AgentSession(SessionState, Generic[T]):
             "guards": binding.guards(),
             "groups": sorted(binding.active_groups),
             "unrestricted": allowed is None,
-            "tools": {
-                t.spec.name: t.binding
-                for t in agent.tools
-                if allowed is None or t.spec.name in allowed
-            },
+            "tools": tools,
             "messages": encode_messages(self.messages),
         }
 
@@ -310,6 +325,7 @@ class AgentSession(SessionState, Generic[T]):
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentRun[U]: ...
 
     @overload
@@ -320,6 +336,7 @@ class AgentSession(SessionState, Generic[T]):
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentRun[T]: ...
 
     def turn(
@@ -329,6 +346,7 @@ class AgentSession(SessionState, Generic[T]):
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentRun[Any]:
         """Create one addressable run. Additional limits only narrow its grant."""
         grant = self._grant
@@ -351,6 +369,7 @@ class AgentSession(SessionState, Generic[T]):
             shared=grant.shared,
             persist=grant.persist,
             on_event=grant.on_event,
+            on_text=on_text,
             _context_rows=tuple(context),
             _output=output,
             _limit=budget,
@@ -365,6 +384,7 @@ class AgentSession(SessionState, Generic[T]):
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentResult[U]: ...
 
     @overload
@@ -376,12 +396,26 @@ class AgentSession(SessionState, Generic[T]):
         context: Sequence[Message] = (),
         budget: Budget | None = None,
         allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentResult[T]: ...
 
     async def run(
-        self, message: Message | str | None = None, **options: Any
+        self,
+        message: Message | str | None = None,
+        *,
+        output: Structured[Any] | type[Any] | None = None,
+        context: Sequence[Message] = (),
+        budget: Budget | None = None,
+        allowed_tools: frozenset[str] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentResult[Any]:
-        return await self.turn(**options).run(message)
+        return await self.turn(
+            output=output,
+            context=context,
+            budget=budget,
+            allowed_tools=allowed_tools,
+            on_text=on_text,
+        ).run(message)
 
     async def resume(
         self,

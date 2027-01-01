@@ -32,7 +32,7 @@ def reload_checkpoint(session):
     session.checkpoint = Checkpoint.load(data, lambda *_: True)
 
 
-@tool
+@tool(version="1")
 def read():
     return "data"
 
@@ -146,7 +146,10 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
                 model.complete.assert_awaited_once()
 
     async def test_approval_keeps_original_index_after_read_prefix(self):
-        @tool(confirm=lambda i: Wait("confirm", f"Save #{i.index + 1}?", "v1"))
+        @tool(
+            version="1",
+            confirm=lambda i: Wait("confirm", f"Save #{i.index + 1}?", "v1"),
+        )
         def save():
             return "saved"
 
@@ -160,7 +163,9 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
         self.assertEqual((result.reason, result.dispatched), ("stop", 2))
 
     async def test_verified_write_keeps_original_number_after_second_pause(self):
-        @tool(confirm=lambda i: Wait("confirm", "Save?", f"ref:{i.number}"))
+        @tool(
+            version="1", confirm=lambda i: Wait("confirm", "Save?", f"ref:{i.number}")
+        )
         def save():
             return "saved"
 
@@ -233,11 +238,11 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
     async def test_correction_resets_local_consent_but_retains_external_result(self):
         effects = []
 
-        @tool(writes=True)
+        @tool(writes=True, version="1")
         def save():
             effects.append("local")
 
-        @tool(writes=True)
+        @tool(writes=True, version="1")
         def remote():
             self.fail("already executed by host")
 
@@ -272,7 +277,7 @@ class ExecutionBoundaries(IsolatedAsyncioTestCase):
     async def correct_during_save(self, fail):
         effects, stored, corrections, ends = [], [], [], []
 
-        @tool(confirm=lambda _: Wait("confirm", "save?", "1"))
+        @tool(version="1", confirm=lambda _: Wait("confirm", "save?", "1"))
         def save():
             effects.append("saved")
 

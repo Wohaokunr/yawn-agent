@@ -1,53 +1,22 @@
-"""No credentials or network required."""
+"""请模型调用一次加法工具，再读取它给出的答案。"""
 
 import asyncio
 
-from yawn_agent import (
-    Agent,
-    ModelRequest,
-    Reply,
-    Tool,
-    ToolCall,
-    ToolSpec,
-)
+from settings import route
+
+from yawn_agent import Agent, tool
 
 
-class CalculatorModel:
-    async def complete(self, request: ModelRequest) -> Reply:
-        last = request.messages[-1]
-        if last.role == "user":
-            assert request.tools[0].name == "add"
-            return Reply(
-                tool_calls=(ToolCall("calc_A", "add", '{"a":14,"b":28}'),),
-                finish="tool_calls",
-            )
-        assert last.role == "tool" and last.call_id == "calc_A"
-        return Reply(last.text)
-
-
-async def add(args: dict[str, object]) -> str:
-    a, b = args["a"], args["b"]
-    if not isinstance(a, int) or not isinstance(b, int):
-        raise TypeError("Expected two integers")
-    return str(a + b)
+@tool
+def add(a: int, b: int) -> int:
+    """返回两个整数的和。"""
+    return a + b
 
 
 async def main() -> None:
-    spec = ToolSpec(
-        "add",
-        "Add integers",
-        {
-            "type": "object",
-            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-            "required": ["a", "b"],
-        },
-    )
-    definition = Agent(CalculatorModel(), (Tool(spec, add),))
-    run = definition.session().turn()
-    result = await run.run("14 + 28")
-    assert result.text == "42"
-    assert [e.kind for e in run.events] == ["model", "tool", "model"]
-    print(result.text)
+    agent = Agent(model=route, tools=[add])
+    result = await agent.run("请用 add 计算 14 + 28，只返回结果。")
+    print(result.text, "实际执行工具次数", result.dispatched)
 
 
 if __name__ == "__main__":

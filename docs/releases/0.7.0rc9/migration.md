@@ -66,4 +66,4 @@ rc8 新增 `Simulation`，普通问答和原生 `RunPlan` 无需依赖它。rc9 
 - 构造 `Event` 时 `status` 之后改用关键字参数，如 `Event("end", 0, status="stop", rounds=1)`。结果、事件与检查点共用累计量字段。共享账户保留输入、输出、尝试次数和已报告 token 下界。分项未知仍为 `None`。
 - 检查点格式仍为 3，会话和共享账本格式仍为 1。旧共享账本缺失的分项无法补算。格式相同不保证模型、守卫、工具版本和作用域相符。用原环境完成或对账旧待办，保留原 wheel 与对应存档，停掉旧领取者后再启用新版本。禁止跨进程重复领取同一份快照。回退时同时恢复相匹配的包与状态。
 
-可运行的迁移见[显式收集](../../guide/README.md#多成员协作)、[自主委派](../../../examples/editorial.py)、[手动恢复与代次边界](../../../tests/test_lifecycle_boundaries.py)和[原生接入](../../guide/README.md#接入已有应用)。
+可运行的迁移见[显式收集](../../guide/README.md#11-多智能体协作)、[自主委派](../../../examples/editorial.py)、[手动恢复与代次边界](../../../tests/test_lifecycle_boundaries.py)和[原生接入](../../guide/README.md#16-长期运行的服务)。

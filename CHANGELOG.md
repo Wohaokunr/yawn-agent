@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0rc10](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc10) · 预发布版
+
+- `Agent`、`Team` 和 `Simulation` 直接接受 `Route`。官方推理集成迁入 `yawn_agent.integrations.inference`，安装选项改用 `yawn-agent[inference]`。核心仍无运行依赖，MCP 独立发布。
+- `Agent.run`、`AgentSession.run` 和 `turn` 接受异步 `on_text`。任务级复用连接，取消或挂起时收尾，宿主借出的资源保持打开。
+- **行为变更**：`Simulation.run(n)` 只推进并返回 `None`。需要完整研究记录时显式调用 `snapshot()`。居民只在需要决策时创建短任务。
+- 对跨进程恢复所需的稳定工具版本给出具名提示。校验、审批、回执和未知写入对账保持有效。线程名额和共享计量不再留住上一次已结束的事件循环。
+- [迁移清单](docs/releases/migration-rc10.md) · [调用与性能对照](docs/performance/routes-rc10.md) · [中文指南](docs/guide/README.md)
+
 ## [0.7.0rc9](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc9) · 预发布版
 
 - `WorkerPool.map` 处理有序并发，`SessionGroup` 收集已有会话的决定，`Team` 描述有负责人的协作。通信范围和工具上限跟随团队，允许同一份定义在不同团队隔离使用。

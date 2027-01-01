@@ -1,6 +1,6 @@
 # 上下文、历史留存与大结果存储
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 标准会话使用 `Message` 序列，原生宿主可以保留字典形式的消息。两种格式的窗口算法和适用范围不同。
 
@@ -193,4 +193,4 @@ compact_tools(
 
 ## 验证依据
 
-[上下文窗口](../../tests/test_context_window.py) · [大结果读取与授权](../../tests/test_results.py) · [日志调查](../../examples/investigate.py)
+[上下文窗口](../../tests/test_context_window.py) · [大结果读取与授权](../../tests/test_results.py) · [日志调查](../../tests/scenarios/investigate.py)

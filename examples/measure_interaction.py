@@ -143,7 +143,7 @@ async def sample(root: Path) -> dict:
         assert all(fresh[k].messages == s.messages for k, s in peers.items())
         assert (await fresh["0"].run("one more")).reason == "budget"
 
-    @ya.tool
+    @ya.tool(version="1")
     def save() -> str:
         raise AssertionError("Denied writes must never run")
 
@@ -166,7 +166,11 @@ async def sample(root: Path) -> dict:
     stats["resume_ms"] = ms(start)
     assert answer.text == "ok" and answer.rounds == 2
 
-    class Player(werewolf.Offline):
+    # Use the same test workload on both archived and new source trees.
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    from tests.scenarios.werewolf import Offline as PlayerStrategy
+
+    class Player(PlayerStrategy):
         calls = chars = active = peak = 0
         fixed = delayed = False
 
@@ -248,7 +252,7 @@ async def sample(root: Path) -> dict:
     )
 
     # Measure the longest gap seen by a second coroutine during real log I/O.
-    from examples.investigate import investigate
+    from tests.scenarios.investigate import investigate
 
     with TemporaryDirectory() as folder:
         task = asyncio.create_task(investigate(Path(folder)))

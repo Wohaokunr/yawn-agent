@@ -43,6 +43,15 @@ class Event(Totals):
     team_id: str = ""
 
 
+class EventQueue(asyncio.Queue[Event | None]):
+    """Backpressure for data, with room for the bounded shutdown notifications."""
+
+    finishing = False
+
+    def full(self) -> bool:
+        return not self.finishing and super().full()
+
+
 async def receive(
     queue: asyncio.Queue[Event | None], task: asyncio.Task
 ) -> AsyncIterator[Event]:
@@ -172,7 +181,7 @@ class Trace:
     usage: _Usage
     audit: list[Event]
     on_event: Callable[[Event], None] | None
-    queue: asyncio.Queue[Event | None] | None
+    queue: EventQueue | None
     step: int = 0
     phase: str = ""
     since: float = 0
@@ -229,6 +238,9 @@ class Trace:
                 del self.audit[:64]
             self.audit.append(event)
         if self.queue is not None:
+            # A parent may have to join this producer before its consumer resumes.
+            if kind in {"cancelled", "revoked", "persist_failed", "failed", "end"}:
+                self.queue.finishing = True
             await self.queue.put(event)
         if self.on_event is not None:
             with suppress(Exception, asyncio.CancelledError):

@@ -63,7 +63,7 @@ asyncio.run(main())
 | 纠偏与暂停 | 对同一个活跃 run 调 `run.steer("更正", kind="correct", scope=...)`。note 追加，correct 还会阻止尚未派发的旧提案。pause 在安全位置暂停，cancel 和 revoke 尝试中断。未消费的回执由宿主重投。收到实际送达凭据才调用 `await run.mark_delivered(result)` |
 | 正常恢复 | `await session.resume(answers)` 创建新 run，沿用 task_id 和累计量。曾用动态配置就通过 `session.turn(output=..., context=..., budget=...).resume(answers)` 重新绑定。`inference_only=True` 适用于只差回答且无需外部回填的任务 |
 | 协作 | 独立 session 交给 `Team`，用 `tell` 明确收件人、`collect` 收集，`context` 按席提供资料，`on_result` 内同步核验资料版本和身份。参见[接受、回滚与恢复](team.md) |
-| 大结果与恢复 | `Results` 外置数据，调用者管理有效期、清理和访问。`snapshot()` 保存已提交会话，待办另用 `checkpoint.dumps(accept)` 和 `Checkpoint.load(source, claim)`。示例见[文件整理](../../../examples/organize.py)与[日志调查](../../../examples/investigate.py) |
+| 大结果与恢复 | `Results` 外置数据，调用者管理有效期、清理和访问。`snapshot()` 保存已提交会话，待办另用 `checkpoint.dumps(accept)` 和 `Checkpoint.load(source, claim)`。示例见[文件整理](../../../tests/scenarios/organize.py)与[日志调查](../../../tests/scenarios/investigate.py) |
 
 先看 `reason`、`phase`、`committed`、`task_id`、`rounds`、`attempts`、`tokens` 和 `dispatched`。直接调用遇超时、外部取消、模型或宿主异常仍抛出原异常。若需要失败现场，请先持有 `run = session.turn()`，在捕获异常后检查 `run.result`。框架不会替宿主清洗第三方异常正文。不要把异常堆栈、请求、快照或模型参数原样发给用户。
 

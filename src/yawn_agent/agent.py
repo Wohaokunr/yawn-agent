@@ -19,6 +19,7 @@ from .checkpoint import (
     Wait,
     WriteReceipt,
     append_exchange,
+    check_tool_binding,
     corrected,
     output_binding,
     paired_history,
@@ -27,7 +28,8 @@ from .checkpoint import (
 from .concurrency import by_deadline, cancel_and_join
 from .context import ContextOverflow, evicted_reads
 from .engine import AgentResult, AgentRound, Revoked, StopRun, minimum
-from .events import Event, Inbox, InputKind, Receipt, Trace, receive
+from .events import Event, EventQueue, Inbox, InputKind, Receipt, Trace, receive
+from .integrations import Models
 from .model import Message, ModelError, Reply
 from .schema import ArgumentError
 from .session import SessionState
@@ -49,6 +51,10 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 U = TypeVar("U")
+
+
+class _TextError(ModelError):
+    """Keep a host callback failure distinct from similarly named provider errors."""
 
 
 @dataclass(slots=True)
@@ -75,6 +81,10 @@ class AgentRun(Generic[T]):
     scope: str = field(default="", kw_only=True, repr=False)
     _parent: AgentRun | None = field(default=None, kw_only=True, repr=False)
     _epoch: object | None = field(init=False, repr=False)
+    _models: Models | None = field(default=None, init=False, repr=False)
+    _children: dict[asyncio.Future[None], AgentRun] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _deadline: float | None = field(default=None, init=False, repr=False)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
     task_id: str = field(default="", init=False)
@@ -86,9 +96,7 @@ class AgentRun(Generic[T]):
     _contract: Structured[T] | None = field(default=None, init=False, repr=False)
     usage: _Usage = field(init=False, repr=False)
     settled_tools: frozenset[str] = field(default=frozenset(), init=False)
-    _stream: asyncio.Queue[Event | None] | None = field(
-        default=None, init=False, repr=False
-    )
+    _stream: EventQueue | None = field(default=None, init=False, repr=False)
 
     _limit: InitVar[Budget | None] = field(default=None, kw_only=True)
     _output: InitVar[Structured[T] | type[T] | None] = field(default=None, kw_only=True)
@@ -159,6 +167,8 @@ class AgentRun(Generic[T]):
             tools[name].writes for name in allowed_tools
         ):
             raise ValueError("A delegated write needs its own durable owner")
+        if agent.model is None:
+            agent = replace(agent, model=self.agent.model)
         child = AgentRun(
             agent,
             SessionState(checkpoint=checkpoint),
@@ -233,7 +243,7 @@ class AgentRun(Generic[T]):
         resume = answers is not None or inference_only
         if resume and message is not None:
             raise ValueError("Cannot submit a new task while resuming")
-        queue = self._stream = asyncio.Queue(maxsize=32)
+        queue = self._stream = EventQueue(maxsize=32)
         task = asyncio.create_task(
             self._start(
                 message,
@@ -264,7 +274,7 @@ class AgentRun(Generic[T]):
         finally:
             try:
                 if not task.done():
-                    # Continue draining even a terminal event already blocked on put.
+                    # Keep draining while a blocked producer unwinds.
                     # The consumer's cancellation must not cut short provider cleanup.
                     async def drain() -> None:
                         async for _ in receive(queue, task):
@@ -427,15 +437,16 @@ class AgentRun(Generic[T]):
             or state.selected != self._selection.names
         ):
             raise ValueError("Tool selection changed")
-        if "" in state.binding or state.binding != tool_bindings(
+        bindings = tool_bindings(
             self._selection.tools,
             self.agent.tools,
             self.allowed_tools,
             state.operations,
             state.history,
             state.protected_from,
-        ):
-            raise ValueError("Tool binding changed")
+        )
+        for (name, saved), binding in zip(state._bindings(), bindings, strict=True):
+            check_tool_binding(name, saved, binding)
         return state
 
     async def _verify_history(self, state: Checkpoint, policy: Policy) -> None:
@@ -527,7 +538,10 @@ class AgentRun(Generic[T]):
                 if self._inbox.redirects():
                     return
         if self.on_text is not None:
-            await self.on_text(text)
+            try:
+                await self.on_text(text)
+            except Exception as error:
+                raise _TextError("on_text") from error
 
     async def _request(
         self,
@@ -594,6 +608,8 @@ class AgentRun(Generic[T]):
             if meter:
                 trace.stage("queue")
             async with meter or nullcontext():
+                if meter:
+                    trace.stage("authorization")
                 if duration is None:
                     return await self._infer(policy, trace, step, messages)
                 deadline = perf_counter() + duration
@@ -633,12 +649,15 @@ class AgentRun(Generic[T]):
         try:
             if not isinstance(self.agent, RunPlan):
                 assert request is not None and self.agent.model is not None
-                report = await self.agent.model.complete(request)
+                assert self._models is not None
+                report = await self._models.bind(self.agent.model).complete(request)
             else:
                 report = await self.agent.complete(step)
             return step, report, offered
         except ModelError as exc:
             report = exc
+            if isinstance(exc, _TextError) and exc.__cause__ is not None:
+                raise exc.__cause__ from None
             if str(exc) == "revoked":
                 if self._inbox.redirects() and self._live():
                     return None
@@ -802,6 +821,7 @@ class AgentRun(Generic[T]):
         message: Message | str | None,
         *,
         decision: Decision | None = None,
+        models: Models | None = None,
         team_deadline: float | None = None,
         answers: dict[str, bool | str] | None = None,
         inference_only: bool = False,
@@ -850,6 +870,13 @@ class AgentRun(Generic[T]):
         )
         trace.stage("prepare")
         inbox.worker = asyncio.current_task()
+        joined = None
+        if self._parent and self._parent._models is not None:
+            models = self._parent._models
+            # A host task can keep working after child.run(). Join only this run.
+            joined = asyncio.get_running_loop().create_future()
+            self._parent._children[joined] = self
+        self._models = models or Models()
         try:
             await trace.emit("resumed" if state else "start")
             if message is not None:
@@ -936,7 +963,16 @@ class AgentRun(Generic[T]):
             await trace.emit("failed")
             raise
         finally:
-            await self._finish(log, trace, decision)
+            try:
+                await self._finish(log, trace, decision)
+            finally:
+                active, self._models = self._models, None
+                if joined is not None:
+                    assert self._parent is not None
+                    del self._parent._children[joined]
+                    joined.set_result(None)
+                elif models is None:
+                    await active.aclose()
         return self.result
 
     async def _advance(
@@ -1154,6 +1190,10 @@ class AgentRun(Generic[T]):
             self._context_rows = ()
             self._contract = None
             self._selection.sources.clear()
+            if self._children:
+                for child in self._children.values():
+                    child._abort()
+                await cancel_and_join((), pending=self._children)
             trace.stage(trace.phase)
             await trace.emit("end", status=reason)
 

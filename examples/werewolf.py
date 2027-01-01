@@ -1,17 +1,11 @@
-"""七人 AI 狼人杀。安装 yawn-agent 后运行 python -I examples/werewolf.py --seed 7。
-
-默认用可复现的离线策略。加 --live 接入 yawn-agent-inference，环境变量与
-roundtable.py 相同。仅局末亮牌，夜间决定和验人记录不进入公共记录。
-"""
+"""七人 AI 狼人杀。指定 --live 才发起在线推理。裁判存档和夜间决定不公开。"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
-import os
 import random
-import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable
@@ -20,6 +14,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from yawn_agent import (
@@ -29,12 +24,13 @@ from yawn_agent import (
     Message,
     Model,
     ModelError,
-    ModelRequest,
-    Reply,
     SessionGroup,
     SharedBudget,
     Structured,
 )
+
+if TYPE_CHECKING:
+    from yawn_inference import Route
 
 ROLES = ("狼人", "狼人", "预言家", "守卫", "村民", "村民", "村民")
 STYLES = (
@@ -156,12 +152,27 @@ class Save:
         self.revision = revision
 
 
+class MatchBudget(SharedBudget):
+    """模型发送前先记账。发生进程中断时，不会退还已用轮次。"""
+
+    save: Save | None = None
+
+    def begin(self) -> None:
+        super().begin()
+        if self.save:
+            try:
+                self.save.write(self)
+            except BaseException:
+                self.settle(None)
+                raise
+
+
 class Village:
     """裁判只向存活成员交付已公开的信息。原始存档不交给模型或观众。"""
 
     def __init__(
         self,
-        model: Model,
+        model: Model | Route,
         seed: int,
         emit: Callable[[str], None] = print,
         *,
@@ -173,7 +184,7 @@ class Village:
     ):
         if save and save.revision:
             raise ValueError("接管时请使用独立的 Save 实例")
-        self.model, self.emit, self.save = model, emit, save
+        self.emit, self.save = emit, save
         cap = Budget(rounds=2, model_seconds=timeout, max_output_tokens=384)
         rules = json.dumps(
             [ROLES, STYLES, RULES, RULE_HINTS, cap.rounds, cap.max_output_tokens],
@@ -195,11 +206,13 @@ class Village:
                 raise ValueError(
                     "存档版本、规则、种子或模型目标不匹配，旧局请用原版本完成"
                 )
-            self.budget = SharedBudget.restore(usage, limit=LIMIT)
+            self.budget = MatchBudget.restore(usage, limit=LIMIT)
             roles = state["roles"]
         else:
-            self.budget = SharedBudget(LIMIT)
+            self.budget = MatchBudget(LIMIT)
             roles = random.Random(seed).sample(ROLES, len(ROLES))
+        assert isinstance(self.budget, MatchBudget)
+        self.budget.save = save
         self.roles = dict(enumerate(roles, 1))
         saved = {int(i): row for i, row in state.get("seats", {}).items()}
         self.public: list[str] = state.get("public", [])
@@ -219,7 +232,7 @@ class Village:
         self.team = SessionGroup(
             {
                 i: Agent(
-                    self if save else model,
+                    model=model,
                     instructions=f"{RULES} 你的个人风格是{STYLES[i - 1]}。",
                     budget=cap,
                 ).session(
@@ -240,11 +253,6 @@ class Village:
     @property
     def alive(self) -> set[int]:
         return set(self.team)
-
-    async def complete(self, request: ModelRequest) -> Reply:
-        assert self.save
-        self.save.write(self.budget)
-        return await self.model.complete(request)
 
     def commit(self, *changed: int) -> None:
         if self.save is None:
@@ -432,107 +440,14 @@ class Village:
         return winner
 
 
-class Offline:
-    """只读取当前玩家所见。用公开指认、反驳和查验结果模拟一桌玩家。"""
-
-    def __init__(self, seed: int):
-        self.seed = seed
-
-    async def complete(self, request: ModelRequest) -> Reply:
-        # 结构修正时末条可能是校验提示，找到最近的裁判数据。
-        notices = [m.text for m in request.messages if m.role == "user"]
-        view = next(json.loads(row) for row in reversed(notices) if row.startswith("{"))
-        phase, me = view["阶段"], view["座位"]
-        allies = view.get("狼队", [])
-        checks = {int(i): team for i, team in view.get("查验", {}).items()}
-        suspects = {int(i): j for i, j in view["今日指认"].items()}
-        options = [
-            i for i in view["候选"] if i not in allies and checks.get(i) != "好人"
-        ] or view["候选"]
-        votes = Counter(suspects.values())
-        rng = random.Random(f"{self.seed}/{me}/{view['第几天']}/{phase}")
-        rng.shuffle(options)
-        # 只相信裁判的票型行。“某人说自己是预言家”不算发言者跳身份。
-        ballots = [
-            (int(a), int(b))
-            for row in notices
-            if row.startswith("投票　")
-            for a, b in re.findall(r"(\d+)→(\d+)", row.splitlines()[0])
-        ]
-        previous, record = dict(ballots), Counter(ballots)
-        claims = {
-            int(m[1]): int(m[2])
-            for row in notices
-            if (m := re.match(r"(\d+) 号质疑 (\d+) 号　我(?:是|跳)预言家", row))
-        }
-        target = options[0]
-        speech = ""
-        if phase in ("袭击", "守护"):
-            target = next((i for i in options if i in claims), target)
-        if phase == "袭击" and len(allies) > 1:
-            for row in reversed(notices):
-                if offer := re.match(r"狼队私信：\d+ 号提议袭击 (\d+) 号", row):
-                    if int(offer[1]) in options:
-                        target = int(offer[1])
-                    break
-        if phase in ("发言", "投票"):
-            # 跟票者也可能被怀疑。平分时沿用事先洗好的顺序。
-            def score(i: int) -> int:
-                follows = votes[suspects.get(i, 0)] >= 2
-                return (
-                    20 * (checks.get(i) == "狼人")
-                    + 2 * (previous.get(i) == me)
-                    + (record[i, me] >= 2)
-                    + 4 * (checks.get(claims.get(i, 0)) == "好人")
-                    + (previous.get(me) == i)
-                    + 3 * (claims.get(i) == me)
-                    + 2 * (i in claims and len(claims) > 1)
-                    + min(2, votes[i])
-                    + 2 * (suspects.get(i) == me)
-                    + 2 * (suspects.get(me) == i)
-                    + 3 * (follows and me in (3, 5, 6))
-                    + (phase == "发言" and i == options[0])
-                )
-
-            target = max(options, key=score)
-        if phase == "发言":
-            if checks.get(target) == "狼人":
-                speech = f"我是预言家，验到 {target} 号是狼，今天请跟我投。"
-            elif checks.get(claims.get(target, 0)) == "好人":
-                speech = f"{target} 号，你报的查杀和我的查验矛盾。请解释 {claims[target]} 号的身份。"
-            elif record[target, me] >= 2:
-                speech = f"{target} 号，你已经投过我 {record[target, me]} 次了，哪句发言让你坚持这个判断？"
-            elif previous.get(target) == me:
-                speech = f"{target} 号上轮投我，今天有什么新的证据？"
-            elif target in claims and len(claims) > 1:
-                speech = f"{target} 号和别人都报了预言家，请按顺序说出查验。"
-            elif suspects.get(target) == me:
-                speech = f"{target} 号，你点我的依据是什么？别只报个号码。"
-            elif allies and not votes[target]:
-                speech = f"我跳预言家，昨晚查了 {target} 号，是狼。"
-            elif target in suspects and votes[suspects[target]] >= 2:
-                speech = f"好几个人都点了 {suspects[target]} 号，{target} 号能给个独立理由吗？"
-            elif votes[target]:
-                first = next(i for i, j in suspects.items() if j == target)
-                speech = rng.choice(
-                    (
-                        f"我也怀疑 {target} 号，想听听你怎么回应 {first} 号。",
-                        f"先记下 {first} 号和 {target} 号的对立关系，看他们最后怎么投。",
-                        f"先给 {target} 号压力票。如果你是好人，想把票改给谁？",
-                    )
-                )
-            else:
-                speech = f"先听 {target} 号说说，你觉得谁最值得守？"
-        return Reply(
-            json.dumps({"target": target, "speech": speech}, ensure_ascii=False)
-        )
-
-
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=int, default=7, help="固定发牌和离线策略")
+    parser.add_argument("--seed", type=int, default=7, help="固定发牌")
     parser.add_argument(
-        "--live", action="store_true", help="使用配置的真实模型，会产生请求"
+        "--live",
+        action="store_true",
+        required=True,
+        help="确认运行一局在线游戏，最多 120 轮推理",
     )
     files = parser.add_mutually_exclusive_group()
     files.add_argument("--save", type=Path, help="新建裁判私有存档")
@@ -546,47 +461,28 @@ async def main() -> None:
     args = parser.parse_args()
     if args.pause_after and not (args.save or args.resume):
         parser.error("暂停需要 --save 或 --resume")
+    from settings import route
+
     store = (
         Save(args.save or args.resume, resume=bool(args.resume))
         if args.save or args.resume
         else None
     )
 
-    async def play(model: Model, destination: str = "") -> None:
-        game = Village(
-            model,
-            args.seed,
-            save=store,
-            resume=bool(args.resume),
-            live=args.live,
-            destination=destination,
-            timeout=args.timeout,
-        )
-        if game.phase == "结束":
-            print(f"本局已结束，{game.public[-1]}")
-        elif await game.play(args.pause_after) == "暂停":
-            print("已暂停，请用 --resume 续做。")
-
-    if not args.live:
-        await play(Offline(args.seed))
-        return
-
-    try:
-        from yawn_agent_inference import InferenceModel
-        from yawn_inference import Client, Route
-
-        route = Route(
-            os.environ["YAWN_DEMO_MODEL"],
-            os.environ["YAWN_DEMO_URL"],
-            os.environ["YAWN_DEMO_KEY"],
-        )
-    except ModuleNotFoundError as error:
-        parser.error(f"缺少 {error.name}，请安装 yawn-agent-inference 及其依赖")
-    except KeyError as error:
-        parser.error(f"请先设置 {error.args[0]}")
-    async with Client({"default": route}) as client:
-        target = json.dumps([route.base_url, route.model, route.api])
-        await play(InferenceModel(client), sha256(target.encode()).hexdigest())
+    target = json.dumps([route.base_url, route.model, route.api])
+    game = Village(
+        route,
+        args.seed,
+        save=store,
+        resume=bool(args.resume),
+        live=True,
+        destination=sha256(target.encode()).hexdigest(),
+        timeout=args.timeout,
+    )
+    if game.phase == "结束":
+        print(f"本局已结束，{game.public[-1]}")
+    elif await game.play(args.pause_after) == "暂停":
+        print("已暂停，请用 --resume 续做。")
 
 
 if __name__ == "__main__":

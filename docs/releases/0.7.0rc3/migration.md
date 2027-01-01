@@ -1,6 +1,6 @@
 # YawnAgent 0.7.0rc3 公开 API 审计与迁移
 
-第一次接入时，如果已有实现 `async complete(request)` 的模型，只需导入 `Agent`。复用定义，每个身份单独建立会话。没有显式的流式、纠偏或委派需求时，直接 `await session.run("问题")`。自写模型端口时再导入 `Reply`。推理适配器持有的客户端由宿主管理，可参考[适配器示例](../../../integrations/yawn-agent-inference/examples/calculator.py)。
+第一次接入时，如果已有实现 `async complete(request)` 的模型，只需导入 `Agent`。复用定义，每个身份单独建立会话。没有显式的流式、纠偏或委派需求时，直接 `await session.run("问题")`。自写模型端口时再导入 `Reply`。推理适配器持有的客户端由宿主管理，可参考[适配器示例](https://github.com/Wohaokunr/yawn-agent/blob/1b81da3575a962847feb5418b59b227fb4982797/integrations/yawn-agent-inference/examples/calculator.py)。
 
 ## 类型推导与迁移
 
@@ -25,7 +25,7 @@ note = (await session.run("写一句批注", output=Note)).require()    # Note
 
 按 AST 统计直接导入和子模块导入后的读取，识别 `from ... import X as Y`、`import yawn_agent as ya` 及 `from yawn_agent import context` 后的属性访问。类型注解、`TYPE_CHECKING` 和函数内导入均计入，同一文件只计一次。未读取的 import、字符串里的程序、反射、经其他模块转出和对象字段间接访问不计。按文件处理别名，不做跨作用域的数据流追踪。数字描述源码依赖范围，不能当作线上调用频次或覆盖率。
 
-有三个名称的四列均为零。`Pending` 作为返回值被 [organize.py](../../../examples/organize.py) 等通过 `result.waiting` 读取。`parse_batch` 与 `InvalidToolCall` 在[批次预检](../../../src/yawn_agent/batch.py)成对使用。保留这对接口，已有原生消息的宿主可以复用框架的整批解码和索引错误处理。常规应用无需导入。
+有三个名称的四列均为零。`Pending` 作为返回值被 [organize.py](../../../tests/scenarios/organize.py) 等通过 `result.waiting` 读取。`parse_batch` 与 `InvalidToolCall` 在[批次预检](../../../src/yawn_agent/batch.py)成对使用。保留这对接口，已有原生消息的宿主可以复用框架的整批解码和索引错误处理。常规应用无需导入。
 
 ### 1. 会话和常用配置
 

@@ -545,7 +545,7 @@ class Batch:
             await trace.emit("reused", call, retain=True)
             return ToolOutput(cache.duplicate(source[1]))
 
-        async with slots or nullcontext():
+        async with slots.slot(call.name) if slots else nullcontext():
             blocked = trace.queue is not None and trace.queue.full()
             await trace.emit("tool", call, retain=True)
             if (

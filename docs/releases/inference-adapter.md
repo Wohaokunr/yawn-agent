@@ -1,4 +1,6 @@
-# Changelog
+# 独立适配包历史变更
+
+本页归档 `yawn-agent-inference` 的发布记录。当前入口和迁移步骤见[新版指南](migration-rc10.md)。
 
 ## [0.7.0rc4](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc7) · 预发布版
 

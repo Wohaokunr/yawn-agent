@@ -1,10 +1,15 @@
-"""从仓库根目录运行 python examples/level.py，默认离线。"""
+"""从仓库根目录运行 python examples/level.py，仅运行一个工期方案。"""
+
+from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from yawn_agent import Agent, AgentResult, Model, Structured, Team, tool
+
+if TYPE_CHECKING:
+    from yawn_inference import Route
 
 
 @dataclass
@@ -20,7 +25,13 @@ class Plan:
 
 
 async def design_level(
-    model: Model, limit: int, *, asset="gate_07", reuse=3, pool=None, on_event=None
+    model: Model | Route,
+    limit: int,
+    *,
+    asset="gate_07",
+    reuse=3,
+    pool=None,
+    on_event=None,
 ):
     # 每个项目独享一份业务证据。模型的口头保证不能代替查询。
     quotes = {}
@@ -97,15 +108,14 @@ async def design_level(
 
 
 async def main():
-    from offline_team import LevelModel
+    from settings import route
 
     def trace(event):
         if event.kind == "request":
             print(f"  {event.member} → {event.target}  {event.status}")
 
-    for limit in (5, 4, 2):
-        result = await design_level(LevelModel(), limit, on_event=trace)
-        print(limit, result.reason, result.text)
+    result = await design_level(route, 4, on_event=trace)
+    print(result.reason, result.text)
 
 
 if __name__ == "__main__":

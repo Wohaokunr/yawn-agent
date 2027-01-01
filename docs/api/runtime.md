@@ -1,6 +1,6 @@
 # 运行条件、资源计量与事件
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 `Budget` 定义上限。一次执行的 `AgentResult` 记录同一逻辑任务截至本次结束的累计消耗。多个会话一起花费的额度由同一个 `SharedBudget` 实例管理。审批恢复沿用已发生的费用，按 `task_id` 汇总时取最新结果即可。
 
@@ -69,7 +69,7 @@ Budget.load(data: dict[str, Any]) -> Budget
 
 ## ToolLimits
 
-[源码](../../src/yawn_agent/tools.py#L300)
+[源码](../../src/yawn_agent/tools.py#L308)
 
 ```text
 ToolLimits(calls: int = 16, arguments: int = 65536, parallel: int = 4)
@@ -155,7 +155,7 @@ SharedBudget.begin() -> None
 SharedBudget.settle(message: Reply | ModelError | None) -> None
 ```
 
-减少在途计数，累计 `Reply` 或 `ModelError` 报告的用量，无法核实则保留未知。模型端口抛错或迟到的回复仍需结算。标准执行在 [推理退出时](../../src/yawn_agent/agent.py#L606) 同步更新任务与共享账户。
+减少在途计数，累计 `Reply` 或 `ModelError` 报告的用量，无法核实则保留未知。模型端口抛错或迟到的回复仍需结算。标准执行在 [推理退出时](../../src/yawn_agent/agent.py#L622) 同步更新任务与共享账户。
 
 ### SharedBudget.claim
 
@@ -171,7 +171,7 @@ SharedBudget.claim(count: int, *, final: bool = False) -> None
 SharedBudget.admission(limit: Budget) -> tuple[asyncio.Lock | None, float | None]
 ```
 
-返回请求需要取得的计量锁与有效模型时限。只有设置共享 token 上限时才串行计量。
+返回请求需要取得的计量锁与有效模型时限。只有设置共享 Token 上限时才串行计量。锁覆盖排队后的授权、复核余额、估算、请求及用量结算，动态上下文准备与工具执行在锁外。最后一个活跃执行结束且锁已释放时丢弃旧锁，保留累计用量。
 
 ## AgentRound
 
@@ -268,11 +268,11 @@ AgentResult.cost(input_rate: float, output_rate: float) -> float | None
 
 观察回调的普通异常被隔离，持久化使用 `persist`。清理期间的补存异常产生 `persist_failed`，之后仍尝试发出 `end`。
 
-[事件流](../../src/yawn_agent/agent.py#L223) 的队列容量为 32。慢消费者会阻塞发布。取出 `text` 和 `progress` 时再次检查可见权限。撤权、代次变化或取消后，队列中尚未交付的正文和进度会被过滤。提前退出上下文会停止未完成的执行，继续排空队列并等待生产者完成异步清理。
+[事件流](../../src/yawn_agent/agent.py#L233) 对前 32 个常规事件提供缓冲，缓冲满后慢消费者会阻塞发布。取消、失败和结束等有限的收尾通知可继续入队，以免父任务和消费者相互等待。取出 `text` 和 `progress` 时再次检查可见权限。撤权、代次变化或取消后，队列中尚未交付的正文和进度会被过滤。提前退出上下文会停止未完成的执行，继续排空队列并等待生产者完成异步清理。
 
 ## Receipt
 
-[源码](../../src/yawn_agent/events.py#L65)
+[源码](../../src/yawn_agent/events.py#L74)
 
 ```text
 Receipt(run_id: str)

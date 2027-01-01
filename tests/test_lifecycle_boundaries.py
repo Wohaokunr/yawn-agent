@@ -6,7 +6,7 @@ from time import perf_counter
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from examples.offline_team import ask, propose
+from tests.scenarios.offline_team import ask, propose
 from yawn_agent import (
     Agent,
     AgentRun,
@@ -60,7 +60,7 @@ class Ownership(IsolatedAsyncioTestCase):
     async def test_latest_saved_task_after_failed_validation(self):
         writes, durable = [], []
 
-        @tool(confirm=lambda _: Wait("confirm", "Save?", "v1"))
+        @tool(version="1", confirm=lambda _: Wait("confirm", "Save?", "v1"))
         def save():
             writes.append("saved")
             return "ok"
@@ -508,8 +508,6 @@ class Reservations(IsolatedAsyncioTestCase):
                 if native
                 else Agent(model, [save])
             )
-            run = AgentRun(
-                agent, permit=permit, current=current, stop_tools=stop_tools
-            )
+            run = AgentRun(agent, permit=permit, current=current, stop_tools=stop_tools)
             result = await run.run()
             self.assertEqual((result.text, result.dispatched), ("done", 0))

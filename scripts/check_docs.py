@@ -74,7 +74,7 @@ def check_links(pages):
                         yield f"{page.name}: invalid line range {url}"
 
 
-def signature(name, obj, package):
+def signature(name, obj):
     """Render runtime defaults without evaluating code from the manual or factories."""
     sig = inspect.signature(obj)
     params = [
@@ -82,11 +82,6 @@ def signature(name, obj, package):
         for p in sig.parameters.values()
         if p.name != "self" and not p.name.startswith("_")
     ]
-    if name == "AgentSession.run" and params[-1].kind == inspect.Parameter.VAR_KEYWORD:
-        # The documented options are forwarded to turn() in Python 3.10 too.
-        params[-1:] = list(
-            inspect.signature(package.AgentSession.turn).parameters.values()
-        )[1:]
     result = inspect.Signature.empty if inspect.isclass(obj) else sig.return_annotation
     text = str(sig.replace(parameters=params, return_annotation=result))
     for ann in [p.annotation for p in params] + [result]:
@@ -188,7 +183,7 @@ def check_api(pages, package):
             yield f"{key}: undocumented in source"
             continue
         obj = methods[key] if key in methods else getattr(package, key)
-        actual = signature(key, obj, package)
+        actual = signature(key, obj)
         try:
             if normalized(text) != normalized(actual):
                 yield f"{key}: expected {actual}"
@@ -216,10 +211,7 @@ def check_archive(path):
         "examples/*.py",
         "scripts/*.py",
         "integrations/*/README.md",
-        "integrations/yawn-agent-inference/examples/*.py",
-        "integrations/yawn-agent-inference/src/**/*.py",
-        "integrations/yawn-agent-inference/tests/*.py",
-        "tests/*.py",
+        "tests/**/*.py",
         "docs/**/*.md",
         "docs/**/*.json",
     ):
@@ -237,44 +229,25 @@ def check_archive(path):
     print(f"{len(files)} source archive files compared")
 
 
-def run_examples(guide):
-    """Only execute the reviewed offline guide chapters, never the provider setup."""
-    offline = {
-        "第一次对话",
-        "独立并发",
-        "第一支团队",
-        "管理会话和上下文",
-        "让模型调用工具",
-        "结构化回答和自动纠错",
-        "流式输出",
-        "运行中纠偏",
-        "审批和写入对账",
-        "保存和恢复",
-        "多成员协作",
-        "接入已有应用",
-        "排查未完成的任务",
-    }
-    count = 0
+def run_examples():
+    """Run trusted tutorials in isolation. No provider request leaves this machine."""
+    import yawn_inference
+
     with tempfile.TemporaryDirectory() as directory:
-        for section in re.split(r"(?m)^## ", guide)[1:]:
-            title = section.splitlines()[0]
-            if title not in offline:
-                continue
-            for code in re.findall(
-                r"^```python\n(.*?)^```", section, re.MULTILINE | re.DOTALL
-            ):
-                prefix = f"import sys; sys.path[:0] = [{str(ROOT / 'src')!r}, {str(ROOT)!r}]\n"
-                subprocess.run(
-                    [sys.executable, "-I", "-B", "-X", "utf8", "-c", prefix + code],
-                    check=True,
-                    cwd=directory,
-                    timeout=20,
-                )
-                count += 1
-                offline.discard(title)
-    print(f"{count} offline guide scripts passed")
-    if offline:
-        raise SystemExit(f"Missing offline guide scripts: {sorted(offline)}")
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-X",
+                "utf8",
+                str(ROOT / "tests/inference/check_guide.py"),
+                str(Path(yawn_inference.__file__).resolve().parents[1]),
+            ],
+            cwd=directory,
+            check=True,
+            timeout=40,
+        )
 
 
 def main():
@@ -285,7 +258,9 @@ def main():
         help="compare local files with a .tar.gz built from this tree",
     )
     parser.add_argument(
-        "--examples", action="store_true", help="run trusted offline guide scripts"
+        "--examples",
+        action="store_true",
+        help="run README and guide with the SDK and local HTTP fixtures",
     )
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT / "src"))
@@ -301,7 +276,7 @@ def main():
     if errors:
         raise SystemExit("\n".join(errors))
     if args.examples:
-        run_examples(pages[DOCS / "guide" / "README.md"])
+        run_examples()
     print(f"{len(pages)} Markdown pages checked")
 
 

@@ -1,11 +1,17 @@
 """换一个业务。运行 python examples/editorial.py。"""
 
+from __future__ import annotations
+
 import asyncio
+from typing import TYPE_CHECKING
 
 from yawn_agent import Agent, Model, Team, tool
 
+if TYPE_CHECKING:
+    from yawn_inference import Route
 
-async def edit_notice(model: Model, *, on_event=None):
+
+async def edit_notice(model: Model | Route, *, on_event=None):
     hours = "9:00 至 17:00"
     checked = False
 
@@ -36,6 +42,7 @@ async def edit_notice(model: Model, *, on_event=None):
 
 
 if __name__ == "__main__":
-    from offline_team import EditorialModel
+    from settings import route
 
-    print(asyncio.run(edit_notice(EditorialModel())).text)
+    result = asyncio.run(edit_notice(route))
+    print(result.reason, result.text)

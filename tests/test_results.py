@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from examples.investigate import SIZE, investigate
+from tests.scenarios.investigate import SIZE, investigate
 from yawn_agent import Agent, Reply, ToolCall, ToolOutput, Wait, tool
 from yawn_agent.results import Results
 
@@ -42,7 +42,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             loop.call_soon_threadsafe(writing.set)
             release.wait(2)
 
-        @tool(writes=True)
+        @tool(writes=True, version="1")
         def archive():
             return "private" * 5000
 
@@ -131,7 +131,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         store = self.reopen()
         calls = []
 
-        @tool
+        @tool(version="1")
         def load():
             return "PRIVATE" * 40000
 
@@ -144,7 +144,9 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             Reply(tool_calls=(ToolCall("b", "publish", "{}"),)),
         ]
         session = Agent(
-            model, [load, tool(publish, writes=True)], project=store.project
+            model,
+            [load, tool(publish, writes=True, version="1")],
+            project=store.project,
         ).session(
             scope=store.scope,
             current=store.current,
@@ -171,7 +173,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         store = self.reopen()
         error = "PRIVATE ERROR LOG\n" * 5000
 
-        @tool
+        @tool(version="1")
         def inspect():
             return ToolOutput(error, status="failed")
 
@@ -187,7 +189,11 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             model,
             [
                 inspect,
-                tool(retry, confirm=lambda _: Wait("confirm", "retry?", store.scope)),
+                tool(
+                    retry,
+                    version="1",
+                    confirm=lambda _: Wait("confirm", "retry?", store.scope),
+                ),
             ],
             project=store.project,
         ).session(scope=store.scope, current=store.current)

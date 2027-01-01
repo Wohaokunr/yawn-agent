@@ -2,6 +2,14 @@ import json
 import unittest
 from types import SimpleNamespace
 
+from yawn_inference import (
+    Completion,
+    Delta,
+    Invocation,
+    StreamCollector,
+    request_params,
+)
+
 from yawn_agent import (
     Media,
     Message,
@@ -11,9 +19,7 @@ from yawn_agent import (
     ToolCall,
     ToolSpec,
 )
-from yawn_inference import Completion, Delta, Invocation, StreamCollector
-
-from yawn_agent_inference import (
+from yawn_agent.integrations.inference import (
     assistant_message,
     provider_reply,
     replay_batch,
@@ -76,6 +82,18 @@ class MappingTests(unittest.TestCase):
         data = assistant_message(turn, include_reasoning=True)
         self.assertEqual([item["id"] for item in data["tool_calls"]], ["b", "a"])
         self.assertEqual(data["reasoning_content"], "private")
+
+    def test_provider_mutations_do_not_change_future_schemas_or_other_tools(self):
+        schema = {"type": "object", "properties": {"value": {"type": "integer"}}}
+        tools = tuple(ToolSpec(name, name, schema) for name in ("read", "add"))
+        req = ModelRequest((Message("user", "hello"),), tools)
+        wire = request_params("m", translate(req), responses=True, stream=False)
+        wire["tools"][0]["parameters"]["properties"].clear()
+        self.assertEqual(wire["tools"][1]["parameters"], schema)
+        self.assertEqual(tools[0].parameters, schema)
+        again = translate(req)
+        self.assertEqual(again.tools[0]["function"]["parameters"], schema)
+        self.assertEqual([t["function"]["name"] for t in again.tools], ["read", "add"])
 
     def test_roles_media_and_tool_declarations(self):
         request = ModelRequest(

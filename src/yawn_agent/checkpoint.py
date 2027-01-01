@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import warnings
 from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -19,6 +21,25 @@ if TYPE_CHECKING:
 
     from .budget import SharedBudget
     from .tools import Structured, Tool
+
+
+def warn_local_tools(bindings: Iterable[tuple[str, str]]) -> None:
+    local = dict.fromkeys(name for name, key in bindings if key.startswith("local:"))
+    if local:
+        warnings.warn(
+            f"Tools {', '.join(local)} require the original registration. "
+            'Use a stable @tool(version="1") before saving for cross-process recovery.',
+            stacklevel=3,
+        )
+
+
+def check_tool_binding(name: str, saved: str, current: str) -> None:
+    if not saved or saved != current:
+        raise ValueError(
+            f"Tool binding changed for {name!r}. Restore the original registration, "
+            "version, schema and permissions. For future snapshots set a stable "
+            '@tool(version="1") before saving.'
+        )
 
 
 def tool_bindings(
@@ -229,6 +250,13 @@ class Checkpoint(Totals):
     reconciliation_only: bool = False
     _spent: bool = field(default=False, init=False, compare=False)
 
+    def _bindings(self) -> Iterable[tuple[str, str]]:
+        history = (
+            call for row in self.history[self.protected_from :] for call in row.calls
+        )
+        names = (call.name for call in chain(self.operations, history))
+        return zip(names, self.binding, strict=True)
+
     def _check_owner(
         self, scope: str, shared: SharedBudget | None, parent_id: str = ""
     ) -> None:
@@ -376,6 +404,7 @@ class Checkpoint(Totals):
         """Only store a snapshot if its content is safe for the target store."""
         if self._spent or accept(self) is not True:
             raise ValueError("Snapshot rejected")
+        warn_local_tools(self._bindings())
         return json.dumps(
             {"format": 3, **_encode(self)},
             default=_encode,

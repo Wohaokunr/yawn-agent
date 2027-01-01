@@ -1,6 +1,7 @@
 """Interruptions at ownership, authorization, settlement and replay boundaries."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
@@ -173,7 +174,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
         async def fast():
             effects.append("fast")
             run.steer(kind="pause")
-            read._slots.release()
+            await held.aclose()
 
         calls = tuple(ToolCall(n, n, "{}") for n in ("read", "fast"))
         model = AsyncMock()
@@ -182,7 +183,8 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
             model, [read, fast], Budget(batch=ToolLimits(parallel=2))
         ).session()
         run = session.turn()
-        await read._slots.acquire()
+        held = AsyncExitStack()
+        await held.enter_async_context(read._slots.slot("read"))
         result = await run.run("go")
         self.assertEqual(
             (result.calls, result.dispatched, result.reason), (1, 1, "paused")
@@ -194,15 +196,15 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
     async def test_noncontiguous_dispatch_keeps_the_queued_read(self):
         effects = []
 
-        @tool(writes=True)
+        @tool(writes=True, version="1")
         def save():
             effects.append("save")
 
-        @tool(parallel_safe=True, thread_limit=1)
+        @tool(version="1", parallel_safe=True, thread_limit=1)
         def blocked():
             effects.append("blocked")
 
-        @tool(parallel_safe=True)
+        @tool(version="1", parallel_safe=True)
         async def fails():
             effects.append("fails")
             raise OSError
@@ -214,7 +216,7 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
             model, [save, blocked, fails], Budget(batch=ToolLimits(parallel=2))
         ).session()
         assert blocked._slots
-        async with blocked._slots:
+        async with blocked._slots.slot("blocked"):
             with self.assertRaises(OSError):
                 await session.run("go")
         assert session.checkpoint
@@ -386,7 +388,9 @@ class ResumeInterruptions(IsolatedAsyncioTestCase):
                 run.steer(kind="pause")
 
         agent = Agent(
-            model, [tool(write, writes=True)], project=lambda i, r: "projected"
+            model,
+            [tool(write, writes=True, version="1")],
+            project=lambda i, r: "projected",
         )
         session = agent.session(
             on_event=observe,

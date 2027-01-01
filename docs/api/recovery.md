@@ -1,6 +1,6 @@
 # 审批、检查点与恢复协议
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 需要审批、写入或中断恢复时，请保留 `session = agent.session(...)`。每次执行结束后先读 `session.recovery`。团队通过 `TeamSession.recovery` 找到待处理的成员，再读取成员会话。原生 `RunPlan` 的确认和恢复事务由宿主维护。
 
@@ -14,11 +14,11 @@
 | `discard` | 检查点已被其他运行消费，或仅供对账的状态已核实。保存业务结论后用 `session.discard()` 释放本地引用，不影响新所有者 |
 | `clear` | 撤权后 `epoch` 已失效且无待办。核实权限后用 `session.clear()` 开启新代次，或为新身份另建会话 |
 
-动作由 [SessionState](../../src/yawn_agent/session.py#L181) 根据当前占用、检查点和代次计算。完成对账或放弃后再读一次。`resume` 仍需满足权限、剩余额度和绑定要求。
+动作由 [SessionState](../../src/yawn_agent/session.py#L182) 根据当前占用、检查点和代次计算。完成对账或放弃后再读一次。`resume` 仍需满足权限、剩余额度和绑定要求。
 
 ## Wait
 
-[源码](../../src/yawn_agent/checkpoint.py#L102)
+[源码](../../src/yawn_agent/checkpoint.py#L123)
 
 ```text
 Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
@@ -36,7 +36,7 @@ Wait(kind: Literal['confirm', 'ask', 'external'], prompt: str, reference: str)
 
 ## Pending
 
-[源码](../../src/yawn_agent/checkpoint.py#L115)
+[源码](../../src/yawn_agent/checkpoint.py#L136)
 
 | 属性 | 类型 | 含义 |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## WriteReceipt
 
-[源码](../../src/yawn_agent/checkpoint.py#L144)
+[源码](../../src/yawn_agent/checkpoint.py#L165)
 
 单项写入凭据。执行本地写入的工具应将 `ToolContext.operation_id` 传给目标端。外部交接的写入沿用 `Pending.id`。目标端应按这个 ID 查询和去重。`ToolCall.id` 仅配对模型消息。凭据不保存未经投影的工具返回正文。
 
@@ -74,7 +74,7 @@ Pending.respond(value: str | bool) -> Pending
 
 ## Checkpoint
 
-[源码](../../src/yawn_agent/checkpoint.py#L205)
+[源码](../../src/yawn_agent/checkpoint.py#L226)
 
 未决任务的一次性恢复状态。运行构造检查点，会话保存当前引用。请使用 `session.checkpoint` 获取最新版本。已被新运行领取的旧引用不能再次恢复或导出。以下为格式 3 的逻辑字段，持久化请使用 `dumps` 和 `load`。
 
@@ -93,7 +93,7 @@ Pending.respond(value: str | bool) -> Pending
 | `binding`、`guards`、`contract` | 待执行及受保护交换中所有工具的绑定标识、检查种类（含投影）、输出约束及临时上下文存在性 |
 | `writes`、`reconciliation_only` | 有序写入凭据及是否只允许对账 |
 
-已经关闭可选组的历史读工具仍需在定义及授权中，待办与写入工具须保持可用。绑定校验只比较可表达的结构。检查函数的实现、校验谓词引用的数据库版本、动态上下文内容和真实身份必须由宿主复核。工具重新注册时应提供稳定版本标识，改变实现或授权范围时更新版本。
+已经关闭可选组的历史读工具仍需在定义及授权中，待办与写入工具须保持可用。绑定校验只比较可表达的结构。检查函数的实现、校验谓词引用的数据库版本、动态上下文内容和真实身份必须由宿主复核。工具重新注册时应提供稳定版本标识，改变实现或授权范围时更新版本。未声明版本的绑定带 `local:`，保存会话或导出检查点会列出相关工具并告警。重建时绑定不匹配会指明工具名，不能通过改写摘要跳过复核。
 
 答复由 [AgentSession.resume](core.md#agentsessionresume) 在领取时合并。可部分答复，标记为 `redeliver` 的结果必须重新提交原文。恢复先校验归属、工具和输出约束、总上限与答复，再同步消费本地版本。已领取的任务沿用 `task_id`、操作凭据和累计计量，每次恢复使用新的 `run_id`。
 
@@ -148,7 +148,7 @@ Checkpoint.load(source: str, claim: Callable[[str, str], bool]) -> Checkpoint
 - 已写入后发生输出校验失败等情况，清理阶段会保存最新可恢复状态，包含已付出的推理成本。未知写入、仅对账记录以及刚刚失败的持久化不在清理阶段自动重存。
 - 最终补存失败会发出 `persist_failed` 并传播异常。原本的 `paused` 或 `waiting` 结果会改为 `failed`。请核对存储中的当前版本与本地 `session.checkpoint`，暂停对外分发审批。
 
-实现见 [等待与复核](../../src/yawn_agent/agent.py#L698)、[封存](../../src/yawn_agent/session.py#L127) 和 [退出补存](../../src/yawn_agent/agent.py#L1113)。
+实现见 [等待与复核](../../src/yawn_agent/agent.py#L717)、[封存](../../src/yawn_agent/session.py#L128) 和 [退出补存](../../src/yawn_agent/agent.py#L1149)。
 
 ## 写入故障处理
 
@@ -168,4 +168,4 @@ Checkpoint.load(source: str, claim: Callable[[str, str], bool]) -> Checkpoint
 
 ## 验证依据
 
-[封存与接管](../../tests/test_lifecycle_boundaries.py) · [恢复再中断](../../tests/test_resume_interruptions.py) · [恢复测试](../../tests/test_recovery.py) · [领取与交接](../../tests/test_claims.py) · [文件整理及持久化实例](../../examples/organize.py)
+[封存与接管](../../tests/test_lifecycle_boundaries.py) · [恢复再中断](../../tests/test_resume_interruptions.py) · [恢复测试](../../tests/test_recovery.py) · [领取与交接](../../tests/test_claims.py) · [文件整理及持久化实例](../../tests/scenarios/organize.py)

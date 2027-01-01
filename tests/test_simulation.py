@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 from examples.forest import ADULT, TIMBER, Forest
 from examples.town import summary
@@ -77,6 +78,58 @@ def camp(model, **kwargs):
 
 
 class SimulationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incremental_run_only_copies_a_full_record_on_request(self):
+        scripts = {(1, "A"): {"action": "pick", "target": "tree", "steps": 2}}
+
+        def orchard():
+            return Simulation(
+                world=Orchard(),
+                model=Script(scripts),
+                agents=[Agent(name="A")],
+                seed=42,
+            )
+
+        stepped, bulk = orchard(), orchard()
+        with patch.object(Simulation, "snapshot", side_effect=AssertionError):
+            for _ in range(4):
+                self.assertIsNone(await stepped.run(1))
+            self.assertIsNone(await bulk.run(4))
+        self.assertEqual(stepped.state, bulk.state)
+        record = stepped.snapshot()
+        self.assertEqual(len(record["frames"]), 4)
+        self.assertEqual(record["frames"], bulk.snapshot()["frames"])
+        fresh = orchard()
+        fresh.replay(json.loads(json.dumps(record)))
+        self.assertEqual(fresh.state, stepped.state)
+        record["frames"][0].clear()
+        stepped.state["bags"]["A"] = -1
+        self.assertEqual(stepped.state["bags"]["A"], 1)
+        self.assertEqual(stepped.snapshot()["frames"], bulk.snapshot()["frames"])
+
+    async def test_failed_settlement_rolls_back_world_and_minds_not_usage(self):
+        model = Script(
+            {(1, "A"): {"action": "pick", "target": "tree", "remember": "uncommitted"}}
+        )
+        world = Orchard()
+        sim = Simulation(world=world, agents=[Agent(name="A")], model=model)
+        original = sim.state
+
+        def fail(state, step, actions):
+            state["bags"]["A"] = 100
+            raise ValueError("settlement")
+
+        with (
+            patch.object(world, "advance", side_effect=fail),
+            self.assertRaisesRegex(ValueError, "settlement"),
+        ):
+            await sim.run(1)
+        self.assertEqual((sim.step, sim.state), (0, original))
+        self.assertEqual(sim.snapshot()["frames"], [])
+        self.assertEqual(sim.snapshot()["budget"]["rounds"], 1)
+        await sim.run(1)
+        self.assertEqual(model.views[0], model.views[1])
+        self.assertEqual(sim.state["bags"]["A"], 1)
+
     async def test_same_view_same_winner(self):
         async def trial(slow):
             views, replies = {}, []
@@ -104,7 +157,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
                 model=Pick(),
                 agents=[Agent(name=n) for n in ["A", "B", "far"]],
             )
-            trace = await sim.run(steps=1)
+            await sim.run(steps=1)
+            trace = sim.snapshot()
             self.assertEqual([views[n]["seen"]["fruit"] for n in "AB"], [1, 1])
             self.assertNotIn("fruit", str(views["far"]))
             self.assertNotIn("A", str(views["far"]))
@@ -146,7 +200,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         sim = camp(script)
-        snapshot = json.loads(json.dumps(await sim.run(2)))
+        await sim.run(2)
+        snapshot = json.loads(json.dumps(sim.snapshot()))
         first, second = snapshot["frames"]
         self.assertFalse(first["observations"]["B"]["heard"])
         self.assertEqual(
@@ -161,8 +216,10 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.observe("A")["heard"][0]["text"], "同意")
         self.assertEqual(restored.observe("A")["notes"], ["亲眼见过木箱"])
         self.assertEqual(restored.observe("A")["remaining"], 2)
-        trace = await restored.run(2)
-        original = await sim.run(2)
+        await restored.run(2)
+        trace = restored.snapshot()
+        await sim.run(2)
+        original = sim.snapshot()
         self.assertEqual(trace["frames"], original["frames"])
         self.assertEqual(trace["budget"]["tokens"], original["budget"]["tokens"])
         self.assertEqual(summary(trace)["food_given"], 0)
@@ -184,7 +241,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
                 Script({(1, "B"): {"action": "wait", "say": "secret", "to": to}}),
                 talk=talk,
             )
-            trace = await sim.run(1)
+            await sim.run(1)
+            trace = sim.snapshot()
             self.assertFalse(trace["frames"][0]["mail"])
             self.assertFalse(trace["frames"][0]["outcomes"]["B"]["ok"])
 
@@ -197,7 +255,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         sim = camp(script)
-        trace = await sim.run(4)
+        await sim.run(4)
+        trace = sim.snapshot()
         third = trace["frames"][2]
         self.assertNotIn("A", third["decisions"])
         self.assertEqual(third["outcomes"]["A"]["reason"], "blocked")
@@ -227,7 +286,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
         )
         sim = camp(model)
         self.assertEqual(sim.observe("A")["seen"]["distances"]["east"], 4)
-        trace = await sim.run(6)
+        await sim.run(6)
+        trace = sim.snapshot()
         self.assertEqual(
             [f["state"]["bridge"] for f in trace["frames"]], [0, 0, 1, 2, 3, 4]
         )
@@ -248,7 +308,9 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
                 (4, "A"): {"action": "eat"},
             }
         )
-        trace = await camp(model).run(4)
+        sim = camp(model)
+        await sim.run(4)
+        trace = sim.snapshot()
         self.assertEqual(
             [f["state"]["box"]["food"] for f in trace["frames"]], [1, 0, 0, 0]
         )
@@ -256,7 +318,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary(trace)["food_eaten"], {"A": 1, "B": 0, "far": 0})
         sleepy = Script({(1, "A"): {"action": "wait", "steps": 5}})
         sim = Simulation(world=Forest(), agents=[Agent(name="A")], model=sleepy)
-        trace = await sim.run(4)
+        await sim.run(4)
+        trace = sim.snapshot()
         self.assertTrue(any(not f["decisions"] for f in trace["frames"]))
         idle = next(f for f in trace["frames"] if not f["decisions"])
         before = trace["frames"][idle["step"] - 2]["state"]
@@ -277,7 +340,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        trace = await sim.run(1)
+        await sim.run(1)
+        trace = sim.snapshot()
         counts = summary(trace)
         self.assertEqual(counts["decision_failures"], {"refusal": 1, "timeout": 1})
         self.assertEqual(counts["action_failures"], {"invalid_action": 1})
@@ -317,14 +381,16 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
         grant = Budget(rounds=3, tool_calls=1)
         roster = [Agent(name="A", model=reader, tools=[query])]
         sim = Simulation(world=Orchard(), agents=roster, budget=grant)
-        first = await sim.run(5)
+        await sim.run(5)
+        first = sim.snapshot()
         self.assertEqual(
             (reader.answer, sim.step, first["budget"]["calls"]), ("7", 1, 1)
         )
         self.assertEqual(first["budget"]["rounds"], 2)
         restored = Simulation(world=Orchard(), agents=roster, budget=grant)
         restored.replay(first)
-        after = await restored.run(2)
+        await restored.run(2)
+        after = restored.snapshot()
         self.assertEqual(after["budget"]["rounds"], 3)
         self.assertEqual(after["budget"]["calls"], 1)
         self.assertEqual(after["frames"][-1]["decisions"]["A"]["reason"], "budget")

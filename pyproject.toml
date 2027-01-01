@@ -4,13 +4,16 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-agent"
-version = "0.7.0rc9"
+version = "0.7.0rc10"
 description = "Asynchronous agent runs, tool orchestration and model ports"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10,<4"
 dependencies = []
+
+[project.optional-dependencies]
+inference = ["yawn-inference>=0.1.16rc1,<0.2"]
 
 [project.urls]
 Repository = "https://github.com/Wohaokunr/yawn-agent"
@@ -22,12 +25,9 @@ source-include = [
     "CHANGELOG.md",
     "ORIGIN.md",
     "examples/*.py",
-    "tests/*.py",
+    "tests/**/*.py",
     "scripts/*.py",
     "docs/**/*.md",
     "docs/**/*.json",
     "integrations/*/README.md",
-    "integrations/yawn-agent-inference/examples/*.py",
-    "integrations/yawn-agent-inference/src/**/*.py",
-    "integrations/yawn-agent-inference/tests/*.py",
 ]

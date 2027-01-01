@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 from examples.editorial import edit_notice
 from examples.level import design_level
-from examples.offline_team import EditorialModel, LevelModel, ask, propose
+from tests.scenarios.offline_team import EditorialModel, LevelModel, ask, propose
 from yawn_agent import (
     Agent,
     Budget,

@@ -54,4 +54,4 @@ async def continue_task(chat, answers, external_results):
     return await chat.resume(answers)
 ```
 
-缺少外部结果时让查找失败，先核对目标。异常后重新读取会话，不能还原旧检查点。需要重绑动态约束时改用 `chat.turn(output=..., context=...).resume(answers)`。可运行示例见[保存和恢复](../../guide/README.md#保存和恢复)。
+缺少外部结果时让查找失败，先核对目标。异常后重新读取会话，不能还原旧检查点。需要重绑动态约束时改用 `chat.turn(output=..., context=...).resume(answers)`。可运行示例见[保存和恢复](../../guide/README.md#13-暂停与恢复)。

@@ -1,8 +1,19 @@
 import asyncio
 import unittest
+from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock
 
-from yawn_agent import Agent, AgentRun, ModelError, Reply, ToolCall, Wait, tool
+from yawn_agent import (
+    Agent,
+    AgentRun,
+    Budget,
+    ModelError,
+    Reply,
+    SharedBudget,
+    ToolCall,
+    Wait,
+    tool,
+)
 
 
 class Flood:
@@ -77,10 +88,41 @@ class Streams(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(model.released.is_set())
         self.assertFalse(session.messages)
         assert run.result
-        self.assertEqual((run.result.reason, run.result.committed), ("cancelled", False))
+        self.assertEqual(
+            (run.result.reason, run.result.committed), ("cancelled", False)
+        )
         self.assertEqual((await session.run("retry")).text, "complete")
 
-    async def test_disconnecting_while_terminal_event_waits_for_capacity(self):
+    async def test_parent_can_close_before_reading_full_child_stream(self):
+        flood = Flood()
+        feeds = []
+
+        @tool
+        async def delegate():
+            child = parent.child(Agent(flood))
+            feeds.append(await streams.enter_async_context(child.stream("subtask")))
+            await flood.busy.wait()
+            return "queued"
+
+        model = AsyncMock()
+        model.complete.side_effect = [
+            Reply(tool_calls=(ToolCall("id", "delegate", "{}"),)),
+            Reply("ok"),
+        ]
+        parent = (
+            Agent(model, tools=[delegate]).session(shared=SharedBudget(Budget())).turn()
+        )
+        async with AsyncExitStack() as streams:
+            task = asyncio.create_task(parent.run("parent"))
+            done, _ = await asyncio.wait([task], timeout=1)
+            self.assertTrue(done, "Parent is waiting for the child stream consumer")
+            self.assertTrue(flood.released.is_set())
+            self.assertEqual((await task).text, "ok")
+            events = [e.kind async for e in feeds[0]]
+            self.assertNotIn("text", events)
+            self.assertEqual(events[-2:], ["cancelled", "end"])
+
+    async def test_disconnecting_after_cancel_on_full_queue(self):
         model = Flood()
         session = Agent(model).session()
         run = session.turn()

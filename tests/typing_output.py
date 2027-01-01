@@ -28,6 +28,21 @@ if TYPE_CHECKING:
 
     async def check(model: Model) -> None:
         from typing_extensions import assert_type
+        from yawn_inference import Route
+
+        async def display(text: str) -> None:
+            pass
+
+        route = Route("m", "https://test.invalid", "test")
+        official = Agent(model=route, output=Answer)
+        assert_type((await official.run("one", on_text=display)).require(), Answer)
+        chat_run = official.session().turn(on_text=display)
+        assert_type(chat_run, AgentRun[Answer])
+        assert_type(
+            (await official.session().run("two", on_text=display)).require(), Answer
+        )
+        Agent(model=1)  # pyright: ignore[reportArgumentType]
+        await official.run("bad", on_text=str)  # pyright: ignore[reportArgumentType]
 
         @dataclass
         class Note:

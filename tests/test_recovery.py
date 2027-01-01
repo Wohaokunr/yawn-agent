@@ -46,7 +46,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 return Wait("confirm", "approve?", item.call.id)
 
         calls = tuple(ToolCall(str(i), "save", "{}") for i in range(3))
-        agent = Agent(Offline(Reply(tool_calls=calls)), (tool(save, writes=True),))
+        agent = Agent(
+            Offline(Reply(tool_calls=calls)), (tool(save, writes=True, version="1"),)
+        )
         session = agent.session(review=review)
         first, second = (await session.run("save")).waiting
         await session.turn().resume({second.id: False})
@@ -139,7 +141,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             raise ValueError("projection")
 
         model = Offline(write(), Reply("saved"))
-        agent = Agent(model, (tool(save, writes=True),), project=project)
+        agent = Agent(model, (tool(save, writes=True, version="1"),), project=project)
         session = SessionState()
         with self.assertRaisesRegex(ValueError, "projection"):
             await AgentRun(agent, session).run("save")
@@ -165,7 +167,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 return "ok"
 
             agent = Agent(
-                Offline(write(), write("new"), Reply("ok")), (tool(save, writes=True),)
+                Offline(write(), write("new"), Reply("ok")),
+                (tool(save, writes=True, version="1"),),
             )
             session = SessionState()
             result = await AgentRun(agent, session).run("save")
@@ -419,7 +422,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 raise OSError("storage")
 
         session = Agent(
-            Offline(write(), Reply("verified")), [tool(save, writes=True)]
+            Offline(write(), Reply("verified")), [tool(save, writes=True, version="1")]
         ).session(persist=persist)
         run = session.turn()
         with self.assertRaisesRegex(OSError, "storage"):

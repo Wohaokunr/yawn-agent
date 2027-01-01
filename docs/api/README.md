@@ -1,8 +1,8 @@
 # YawnAgent API 参考
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / YawnAgent 0.7.0rc10
 
-本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 56 个顶层导出。按职责划分为九个领域。适配器和第三方客户端的接口由各自的包定义。
+本参考覆盖 Python 包 [`yawn_agent`](../../src/yawn_agent/__init__.py) 的 56 个顶层导出。按职责划分为十个领域。查找常用入口可先看[公开接口分层](surface.md)。`Route` 来自 `yawn_inference`，高级转换函数见[可选推理集成](inference.md)。
 
 ## 签名约定
 

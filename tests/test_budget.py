@@ -396,7 +396,7 @@ class TaskBudgets(unittest.IsolatedAsyncioTestCase):
             Reply(tool_calls=(ToolCall("x", "save", "{}"),), tokens=1),
             Reply("ok", tokens=4),
         ]
-        async with definition._slots:
+        async with definition._slots.slot("save"):
             task = asyncio.create_task(
                 Agent(model, [definition])
                 .session(shared=account, permit=permit)

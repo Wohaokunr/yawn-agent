@@ -1,6 +1,6 @@
 # 系统架构
 
-[项目文档](../README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / YawnAgent 0.7.0rc10
 
 ## 定位与设计目标
 
@@ -10,7 +10,7 @@ YawnAgent 在宿主的 Python 异步事件循环中运行，核心仅依赖标�
 | --- | --- | --- |
 | 一次只读问答 | `await agent.run(text)` | `Agent` 可供多个用户并发复用 |
 | 连续对话、写入、审批或恢复 | `chat = agent.session(...)`，`await chat.run(text)` | 每个身份和对话范围各保留一个 `AgentSession` |
-| 流、纠偏、取消或送达确认 | `run = chat.turn()` | 当次 `AgentRun`。恢复时创建新执行 |
+| 事件流、纠偏、取消或送达确认 | `run = chat.turn()` | 当次 `AgentRun`。恢复时创建新执行 |
 | 沿用宿主原生消息和工具流程 | `await AgentRun(plan).run()` | `RunPlan` 和宿主业务记录 |
 | 独立请求并发、限流、有序返回 | `await pool.map(work, items)` | 同一事件循环内共用 `WorkerPool` |
 | 宿主指定发言人、问题和接纳规则 | `await group.collect(prompts)` | `SessionGroup` 引用已有会话 |
@@ -30,14 +30,19 @@ flowchart TB
     Team["Team 定义"] --> Thread["TeamSession"]
     Thread -->|为成员创建私有会话| Chat
     Thread -->|指派| Group
-    Sim["Simulation"] -->|每步的临时会话| Group
+    Sim["Simulation"] -->|每次唤醒独立执行| Run
     Group -->|预留与接纳| Chat
     Group -->|可选| Pool["WorkerPool"]
     Host -->|map 或 slot| Pool
     Thread --> Shared["SharedBudget"]
     Run -->|计量| Usage["本地用量"]
     Usage -->|可选| Shared
-    Run -->|一轮| Model["Model.complete 或 RunPlan.complete"]
+    Run -->|自有模型或原生计划| Model["Model.complete 或 RunPlan.complete"]
+    Run -->|Route| Models["外层任务的路由表"]
+    Models --> Bridge["InferenceModel"]
+    Bridge --> Client["Client 与连接池"]
+    Client --> Endpoint["每次请求独立 Endpoint"]
+    Endpoint -->|协议转换| Reply
     Model --> Reply["Reply"]
     Reply -->|工具提案| Batch["Batch"]
     Batch -->|ask_team| Thread
@@ -58,6 +63,8 @@ flowchart TB
 | [agent.py](../../src/yawn_agent/agent.py) | `AgentRun` 协调请求、工具批次、干预、暂停和退出。`Transcript` 保留本次未提交的增量 |
 | [engine.py](../../src/yawn_agent/engine.py) | `AgentRound`、`AgentResult`、累计计量字段与中断信号 |
 | [budget.py](../../src/yawn_agent/budget.py) | `Budget` 规定上限。本地和共享账本共用余额检查、请求限制和模型用量结算 |
+| [integrations](../../src/yawn_agent/integrations/__init__.py) | 校验模型类型，在一次外层任务中延迟建立和关闭路由资源 |
+| [integrations/inference.py](../../src/yawn_agent/integrations/inference.py) | 可选的消息、工具、流回调、用量与失败映射 |
 | [model.py](../../src/yawn_agent/model.py) | 消息、单次请求、模型协议、回复和模型错误 |
 | [batch.py](../../src/yawn_agent/batch.py) | 批量预检、审批、派发、候选工具目录、有序结算、恢复后缀和 `RunPlan` |
 | [tools.py](../../src/yawn_agent/tools.py) | 工具函数绑定、副作用声明、读复用、写入登记和结构化输出 |
@@ -75,7 +82,15 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    simulation --> team
+    simulation --> agent
+    simulation --> concurrency
+    simulation --> integrations
+    team --> integrations
+    agent --> integrations
+    definition --> integrations
+    integrations -.仅使用路由时.-> inference["integrations.inference"]
+    inference --> model
+    inference --> yawn_inference
     simulation --> definition
     team --> definition
     team --> collaboration
@@ -112,6 +127,7 @@ flowchart LR
 | `SessionState` 的提交历史、独占权、代次和检查点 | `_claim` 领取，`_publish` 发布，`_release` 释放 | 按会话保留。宿主直接管理原始状态时可把它交给 `AgentRun`，普通对话直接使用绑定会话 |
 | 逻辑任务的 `task_id`、已见调用和本地累计量 | 首次取得执行权后创建。`Transcript` 与 `_Usage` 在运行中更新 | 暂停后由 `Checkpoint` 移交。成功或明确放弃时结束 |
 | `AgentRun` 的 `run_id`、收件箱、事件、截止时刻和当次结果 | 构造时生成 `run_id`，执行时绑定计时与控制 | 每次执行独立创建。已消费的执行不能复用 |
+| 外层任务的 `Models` | 第一轮获准推理时按完整 Route 查找或创建 Client | 子任务借用，同一任务的所有子执行退出后关闭。外部 Model 不接管 |
 | 一次模型请求的可见消息、工具和余额 | `_request` 准备，`_infer` 入场后复核 | 调用结束即结算，保留的请求对象不再持有可用的执行回调 |
 | `Batch` 的原始位置、审批答复、已启动调用和完成前缀 | 预检、审批、派发和按序结算 | 中断时将仍需处理的后缀及原位置保存到检查点 |
 | `WriteReceipt` 的操作 ID 和状态 | 写入前登记意图，执行后记录结果，未知时由宿主核对 | 同一操作沿用同一个 ID。失权后仍保留必要的对账信息 |
@@ -119,7 +135,7 @@ flowchart LR
 | `Team` 的协作关系和 `TeamSession` 的私有成员会话 | 定义时固定 `peers` 与 `allowed_tools`，每次 `team.session()` 新建成员会话 | 同一段协作延续各人历史。单次指派才持有上级关系、借用的名额和未解决工具失败 |
 | `SharedBudget` 的用量和活跃时间 | 获准派发时认领，模型结束时结算 | 相关执行共用同一实例。恢复时同一账户 ID 只恢复一次 |
 | `WorkerPool` 的活跃数和等待顺序 | `slot(key)` 同时认领总量与每键名额 | 退出时释放。嵌套委派先交还名额，返回时重新取得 |
-| `Simulation` 的世界、成员记忆和记录 | `_settle` 成功后统一发布 | 每步使用临时会话。`replay` 用可信记录重建，不重复推理 |
+| `Simulation` 的世界、成员记忆和记录 | `_settle` 成功后统一发布 | 每次决策独立执行。只有 `snapshot()` 导出完整历史。`replay` 用可信记录重建，不重复推理 |
 
 ## 执行模型
 
@@ -148,7 +164,7 @@ flowchart LR
 
 流提前关闭时继续排空队列，避免已阻塞的发布者无法退出。撤席和清空先使旧代次失效。运行、预留与时限通过当前工作者发出中断，已在收尾的工作只需等待。正在执行的同步线程需要等到底层函数真正结束。
 
-模型、工具闭包、数据库和交付连接由宿主创建、隔离并关闭。会话历史、检查点、摘要、外置结果和导出副本各有保留与清理义务。可选的 `yawn-agent-inference` 负责模型协议转换，`yawn-inference` 处理客户端、传输与重试。
+传入 `Route` 时框架管理当次任务使用的连接。自定义模型、外部注入的 Client、工具闭包、数据库和交付连接由宿主管理。会话历史、检查点、摘要、外置结果和导出副本各有保留与清理义务。核心不加载 SDK。可选 [`yawn_agent.integrations.inference`](../api/inference.md) 在两种请求类型间转换。`yawn-inference` 独立负责客户端、提供方协议、传输与重试，完全不依赖 Agent。
 
 ## 相关规范
 

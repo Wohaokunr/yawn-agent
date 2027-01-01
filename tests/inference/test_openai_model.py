@@ -4,10 +4,10 @@ import json
 import unittest
 from unittest.mock import patch
 
-from yawn_agent import Agent, ModelError, ModelRequest, Team
 from yawn_inference import Client, Completion, Invocation, Route
 
-from yawn_agent_inference import InferenceModel, openai_model
+from yawn_agent import Agent, ModelError, ModelRequest, Team
+from yawn_agent.integrations.inference import InferenceModel
 
 
 class Offline:
@@ -32,29 +32,22 @@ class Ownership(unittest.IsolatedAsyncioTestCase):
             clients.append(client)
             return client
 
-        with (
-            patch("yawn_agent_inference.Client", side_effect=create),
-            self.assertRaisesRegex(RuntimeError, "host"),
-        ):
-            async with openai_model(
-                "local",
-                base_url="https://example.invalid",
-                api_key="offline",
-                api="responses",
-            ) as model:
-                lead, reviewer = (
-                    Agent(name="Lead"),
-                    Agent(name="Reviewer"),
-                )
-                result = await Team(
-                    model=model,
-                    members=[lead, reviewer],
-                    leader=lead,
-                    peers={"Lead": ["Reviewer"]},
-                ).run("draft")
+        route = Route("local", "https://example.invalid", "offline", api="responses")
+        lead, reviewer = Agent(name="Lead"), Agent(name="Reviewer")
+        team = Team(
+            model=route,
+            members=[lead, reviewer],
+            leader=lead,
+            peers={"Lead": ["Reviewer"]},
+        )
+        with patch("yawn_inference.Client", side_effect=create):
+
+            def fail(result):
                 self.assertEqual(result.text, "reviewed")
-                self.assertEqual((await Agent(model).run("again")).text, "reviewed")
                 raise RuntimeError("host")
+
+            with self.assertRaisesRegex(RuntimeError, "host"):
+                await team.run("draft", check=fail)
         self.assertEqual(len(clients), 1)
         with self.assertRaisesRegex(ModelError, "closed"):
             await InferenceModel(clients[0]).complete(ModelRequest(()))

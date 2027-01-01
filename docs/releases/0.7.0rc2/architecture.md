@@ -61,7 +61,7 @@ print(reply.require().target)
 
 **接口审查。** [54 个顶层导出](../../../src/yawn_agent/__init__.py)包括原有 51 个和 Team、cancel_and_join、run_blocking。常用路径只需 Agent、模型协议、会话和返回值。工具注册与参数解析、消息和模型端口、窗口与长结果、事件和审批回执仍有独立使用场景，保留原有入口。没有为投票、对话轮转或阶段单独增加执行器。删去的重复实现集中在宿主工具包装、取消处理和示例历史同步。
 
-- [圆桌](../../../examples/roundtable.py)需要长期成员。[审核](../../../examples/team_review.py)需要根据完成结果再派任务，继续用 `run_team`。固定批次的 `Team.collect` 最终复用 [run_concurrent](../../../src/yawn_agent/team.py#L144)，不需要先建动态任务图。`WorkerPool` 负责全局和分组名额。`child` 用空历史、父级权限子集和同一账户执行临时委派，不能替代跨轮身份。
+- [圆桌](../../../examples/roundtable.py)需要长期成员。[审核](../../../tests/scenarios/team_review.py)需要根据完成结果再派任务，继续用 `run_team`。固定批次的 `Team.collect` 最终复用 [run_concurrent](../../../src/yawn_agent/team.py#L144)，不需要先建动态任务图。`WorkerPool` 负责全局和分组名额。`child` 用空历史、父级权限子集和同一账户执行临时委派，不能替代跨轮身份。
 - 调用 `team.tell(text, to=[name])` 定向送达，省略 `to` 才广播。只向空闲成员交付。`collect` 的 `timeout` 含等位时间，单独归类超时、不可用和撤销，`on_result` 可在其他人完成前保存已决项。成员离开后排队项失效，活跃运行收到撤销。父任务取消或非预期错误会等子任务清理。
 - `current` 复核实时授权，`permit` 检查单次工具派发。单轮预算和工具集合只能收紧。标准运行不能通过扩展轮数或重新包装已绑定会话绕过限制。`output` 会替换该轮默认合约，权限边界应落在宿主检查中。
 - 从五个上游借鉴成员隔离、按次输出推导、输入与历史分离、批内部分提交及显式轮次。舍弃默认负责人模型、外部校验依赖、持久放行、图执行器和独立团队运行时。研究笔记中的 `run_team` 提交点是早期建议，最终固定批次直接在成员完成处提交。上游测试做了源码核对，未运行上游套件。
@@ -73,7 +73,7 @@ print(reply.require().target)
 | 投票纠错成功，历史仍含 `Invalid argument $ (validation)` | 旧路径把内部消息放进待提交列表。现在只注入请求。默认至多修正一次，修正禁用工具且消耗原预算。仅反馈已登记规则、字段路径和审核过的静态提示，普通拒绝仍用安全泛化错误 | [输出测试](../../../tests/test_output.py)、[狼人杀校验](../../../examples/werewolf.py#L70) |
 | 等待上下文时阻塞共享账户中的其他成员，过期重试仍可能访问 | token 计量锁仅包围推理与结算，准备后再扣轮次。请求结束后失效，重试复查当前权限。收紧额度后剩余调用次数最低为零 | [账户测试](../../../tests/test_budget.py)、[恢复测试](../../../tests/test_session_snapshot.py) |
 | 多轮重复处理全部历史，静态结构重复推导 | 绑定会话提交增量，窗口按消息复用长度，事件只构造一次。最多缓存 64 个静态数据类结构，不缓存成员校验函数和响应。直接核对构造后的类型和值，避免 JSON 往返 | [类型测试](../../../tests/test_typed.py)、[窗口测试](../../../tests/test_context_window.py) |
-| 日志生成和建索引阻塞整个事件循环 | [调查示例](../../../examples/investigate.py)用 run_blocking 等待线程完成清理，[查询](../../../src/yawn_agent/results.py)跳过不含关键词的块 | [心跳测量](../../performance/performance.md#日志调查与事件循环) |
+| 日志生成和建索引阻塞整个事件循环 | [调查示例](../../../tests/scenarios/investigate.py)用 run_blocking 等待线程完成清理，[查询](../../../src/yawn_agent/results.py)跳过不含关键词的块 | [心跳测量](../../performance/performance.md#日志调查与事件循环) |
 | Worker 允许计算和提前交付同批通过 | 旧包装仅说明工具已执行，模型尚未读到结果。把成功回执与下一轮交付预检关联，未见证据前不能成功结束 | YawnBot `src/integrations/agent/private/tasks/worker.py:711,783,903` |
 | 关闭任务时父级取消被吞掉 | 私聊队列、群聊会话、群聊预处理改用同一个 [cancel_and_join](../../../src/yawn_agent/team.py#L104)，等清理完成并向上传递取消 | YawnBot `4a173227`、[并发测试](../../../tests/test_team.py) |
 
@@ -91,7 +91,7 @@ $db = Join-Path $env:TEMP ("yawn-" + [guid]::NewGuid().ToString('N') + ".db")
 
 - 种子 7 狼人胜，4 好人胜，279 五日平局。离线模型按种子、日、座位和阶段决策，读取自身可见的查验、公开发言、身份声明、指认和往日票型。七席各有不同风格。[裁判](../../../examples/werewolf.py#L134)独占牌面和结算权。两狼定向提议和确认，预言家查阵营，守卫不能连守，同夜行动收齐后统一结算。白天依次发言，暗票收齐才公开，平票不放逐。出局即移出名单。
 - 每个决定至多两次请求，单次超时默认 60 秒，可用 `--timeout` 调整，全局 120 轮含纠错。超时或取消暂停推进，启用存档后可重开续做。原例 294 行，现为 545 行，增加主要来自裁判存档、阶段、私信和历史证据。单次调用收敛到 [ask](../../../examples/werewolf.py#L275)，每轮无需创建 AgentRun。
-- 真实模式需另装适配器和推理包，配置 `YAWN_DEMO_MODEL`、`YAWN_DEMO_URL`、`YAWN_DEMO_KEY` 后加 `--live`。续做须使用同一种子、模式、模型与地址。提供方会收到各自的私有请求。本轮只走 [InferenceModel → Client → 合成传输](../../../integrations/yawn-agent-inference/tests/test_werewolf_adapter.py)，没有调用外部模型。
+- 真实模式需另装适配器和推理包，配置 `YAWN_DEMO_MODEL`、`YAWN_DEMO_URL`、`YAWN_DEMO_KEY` 后加 `--live`。续做须使用同一种子、模式、模型与地址。提供方会收到各自的私有请求。本轮只走 [InferenceModel → Client → 合成传输](https://github.com/Wohaokunr/yawn-agent/blob/1b81da3575a962847feb5418b59b227fb4982797/integrations/yawn-agent-inference/tests/test_werewolf_adapter.py)，没有调用外部模型。
 
 ### 安全续做的提交顺序
 
@@ -106,7 +106,7 @@ $db = Join-Path $env:TEMP ("yawn-" + [guid]::NewGuid().ToString('N') + ".db")
 
 - YawnBot `private/tasks/summaries.py` 删除 `with_receipt`、`record_result`、手动完成集合和交付后重复检查。`WorkerPlan.required_results` 配合框架的 `tool_done/success` 与批次预检，删去重复的 `_worker_tool_content` 处理。用合成任务 `12+17` 复现同批猜测被接受，从 1 轮、2 次工具调用改为 2 轮、2 次工具调用，下一轮先看到 29 再交付。
 - YawnBot `private/tasks/queue.py`、`group/conversation.py`、`group/dialogue.py` 移除各自的取消等待逻辑。五份生产文件合计新增 35 行、删除 47 行。保留 `AgentRun(RunPlan)` 和 `Budget.remaining`，原生 Worker 还有邮箱确认、授权、终轮交付和重启后的余额约束。使用统一框架没有改变这些业务规则。
-- [离线验收](../../../examples/evaluate.py) 8/8 通过。[文件整理](../../../examples/organize.py)验证中断后恢复与未知写入停机，[日志调查](../../../examples/investigate.py)验证 20 MiB 日志第 1、512、2000、81001 行及拒绝导出，[多成员审核](../../../examples/team_review.py)验证纠错、部分完成、修订和阻断。记录中重复写入和越权执行均为 0。宿主验收单独执行，离线报告中的 `host.executed=false` 指脚本本身没有启动 YawnBot。
+- [离线验收](../../../tests/scenarios/evaluate.py) 8/8 通过。[文件整理](../../../tests/scenarios/organize.py)验证中断后恢复与未知写入停机，[日志调查](../../../tests/scenarios/investigate.py)验证 20 MiB 日志第 1、512、2000、81001 行及拒绝导出，[多成员审核](../../../tests/scenarios/team_review.py)验证纠错、部分完成、修订和阻断。记录中重复写入和越权执行均为 0。宿主验收单独执行，离线报告中的 `host.executed=false` 指脚本本身没有启动 YawnBot。
 - 隔离 Python 3.10 只安装核心 wheel，60 项针对性测试通过。已安装的推理适配器 16 项通过。YawnBot 安装后 13 项通过，覆盖运行边界、私聊证据、取消、恢复、目录授权和议程复用。128 个包的依赖检查通过。变更 Python 文件 Ruff 格式与规则检查、核心及重点示例和类型断言的 Pyright 3.10 检查通过。按影响范围测试，未运行全仓套件。
 
 ## 6　实际成本及代价

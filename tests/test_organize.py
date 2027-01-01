@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 import yawn_agent
-from examples.organize import APPROVED, NAMES, Job, fixture, organize
+from tests.scenarios.organize import APPROVED, NAMES, Job, fixture, organize
 from yawn_agent import (
     Agent,
     AgentRun,
@@ -30,7 +30,7 @@ CHILD = """
 import asyncio, sys, threading
 from pathlib import Path
 sys.path.insert(0, sys.argv.pop())
-from examples.organize import organize
+from tests.scenarios.organize import organize
 import yawn_agent
 
 folder, point, previous, installed = sys.argv[1:]
@@ -243,7 +243,7 @@ class Binding(unittest.IsolatedAsyncioTestCase):
     async def test_format_guard_tighter_budget_and_no_forged_parent(self):
         calls = []
 
-        @tool
+        @tool(version="1")
         def read():
             calls.append("read")
             return "ok"

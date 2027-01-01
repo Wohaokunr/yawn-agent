@@ -8,14 +8,18 @@ from collections.abc import Sequence
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from random import Random
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from .agent import AgentRun
 from .budget import Budget, SharedBudget
-from .concurrency import WorkerPool
+from .concurrency import map_bounded
 from .definition import Agent
-from .model import Model
-from .team import SessionGroup
+from .integrations import Models, check_model
+from .model import Model, ModelError
 from .tools import Structured
+
+if TYPE_CHECKING:
+    from .integrations import Route
 
 Row = dict[str, Any]
 
@@ -100,7 +104,7 @@ class Simulation:
         *,
         world: World,
         agents: Sequence[Agent],
-        model: Model | None = None,
+        model: Model | Route | None = None,
         seed: int = 0,
         talk: bool = True,
         concurrency: int = 8,
@@ -108,6 +112,8 @@ class Simulation:
     ) -> None:
         if not agents or type(concurrency) is not int or concurrency < 1:
             raise ValueError("Provide residents and positive concurrency")
+        check_model(model)
+        output = Structured(_Speech if talk else _Action)
         self._agents: dict[str, Agent] = {}
         for agent in agents:
             name = agent.name
@@ -123,6 +129,7 @@ class Simulation:
             self._agents[name] = replace(
                 agent,
                 model=agent.model if agent.model is not None else model,
+                output=output,
                 instructions="\n".join(
                     filter(None, (agent.instructions, _RULES + (_TALK if talk else "")))
                 ),
@@ -130,8 +137,7 @@ class Simulation:
         self._world = world
         self._seed = seed
         self._talk = talk
-        self._output = Structured(_Speech if talk else _Action)
-        self._pool = WorkerPool(lambda: (concurrency, 1))
+        self._concurrency = concurrency
         self._meter = SharedBudget(budget or Budget(rounds=10000, tool_calls=10000))
         self._minds = {name: _Mind() for name in self._agents}
         self._initial = world.initial(tuple(self._agents))
@@ -165,35 +171,40 @@ class Simulation:
             if mind.awake(self.step)
         }
 
-    async def _decide(self, views: dict[str, Row]) -> dict[str, Row]:
-        # No uncommitted model transcript survives an interrupted wave.
+    async def _decide(self, views: dict[str, Row], models: Models) -> dict[str, Row]:
         order = sorted(views)
         Random(f"{self._seed}:admission:{self.step + 1}").shuffle(order)
-        sessions = {
-            name: self._agents[name].session(scope=name, shared=self._meter)
-            for name in order
-        }
-        results = await SessionGroup(sessions, pool=self._pool).collect(
-            {
-                name: json.dumps(views[name], ensure_ascii=False, separators=(",", ":"))
-                for name in order
-            },
-            output=self._output,
-        )
-        return {
-            name: {
-                "reason": r.reason,
-                "intent": asdict(r.value) if r.value else None,
-                "rounds": r.rounds,
-                "attempts": r.attempts,
-                "tokens": r.tokens,
-                "reported_tokens": r.reported_tokens,
-                "calls": r.calls,
-                "dispatched": r.dispatched,
-                "repairs": r.repairs,
+
+        async def decide(name: str) -> Row:
+            # Each observation is a fresh task. Only _settle can publish the wave.
+            run = AgentRun(self._agents[name], scope=name, shared=self._meter)
+            prompt = json.dumps(views[name], ensure_ascii=False, separators=(",", ":"))
+            try:
+                result = await run._start(prompt, models=models)
+                reason = result.reason
+            except (ModelError, asyncio.TimeoutError) as error:
+                result = run.result
+                if result is None:
+                    raise
+                reason = (
+                    "timeout"
+                    if isinstance(error, asyncio.TimeoutError)
+                    or str(error) == "timeout"
+                    else "unavailable"
+                )
+            return {
+                "reason": reason,
+                "intent": asdict(result.value) if result.value else None,
+                "rounds": result.rounds,
+                "attempts": result.attempts,
+                "tokens": result.tokens,
+                "reported_tokens": result.reported_tokens,
+                "calls": result.calls,
+                "dispatched": result.dispatched,
+                "repairs": result.repairs,
             }
-            for name, r in results.items()
-        }
+
+        return await map_bounded(order, decide, self._concurrency)
 
     def _settle(self, views: dict[str, Row], decisions: dict[str, Row]) -> None:
         tick = self.step + 1
@@ -293,24 +304,24 @@ class Simulation:
         """Finish this wave and permanently close this instance."""
         self._status = "stopped" if self._status in {"ready", "stopped"} else "stopping"
 
-    async def run(self, steps: int) -> Row:
-        """Run additional steps, returning a detached record of the entire experiment."""
+    async def run(self, steps: int) -> None:
+        """Advance the world. Call snapshot() explicitly to export the full record."""
         if self._status != "ready":
             raise RuntimeError("Simulation running or stopped")
         if type(steps) is not int or steps < 0:
             raise ValueError("Expected a nonnegative step count")
         self._status = "running"
         try:
-            for _ in range(steps):
-                if self._status != "running":
-                    break
-                views = self._views()
-                decisions = await self._decide(views) if views else {}
-                self._settle(views, decisions)
-                await asyncio.sleep(0)
+            async with Models() as models:
+                for _ in range(steps):
+                    if self._status != "running":
+                        break
+                    views = self._views()
+                    decisions = await self._decide(views, models) if views else {}
+                    self._settle(views, decisions)
+                    await asyncio.sleep(0)
         finally:
             self._status = "stopped" if self._status == "stopping" else "ready"
-        return self.snapshot()
 
     def snapshot(self) -> Row:
         """Research log, including private inputs. Use only at a settled boundary."""

@@ -10,7 +10,6 @@ on:
         required: true
         options:
           - yawn-agent
-          - yawn-agent-inference
           - yawn-agent-mcp
 
 permissions: {}

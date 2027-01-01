@@ -5,7 +5,7 @@
 ## Simulation
 
 ```text
-Simulation(*, world: World, agents: Sequence[Agent], model: Model | None = None, seed: int = 0, talk: bool = True, concurrency: int = 8, budget: Budget | None = None)
+Simulation(*, world: World, agents: Sequence[Agent], model: Model | Route | None = None, seed: int = 0, talk: bool = True, concurrency: int = 8, budget: Budget | None = None)
 ```
 
 按离散时步运行的一组独立居民。无需负责人。`step` 是已经结算的步数，`state` 返回当前世界的深拷贝，仅供研究者读取。下文 `Row` 为 `dict[str, Any]`，使用可在 JSON 中往返的值和字符串键。
@@ -44,10 +44,12 @@ Simulation.observe(name: str) -> Row
 ## Simulation.run
 
 ```text
-async Simulation.run(steps: int) -> Row
+async Simulation.run(steps: int) -> None
 ```
 
-额外运行给定步数并返回截至当前的完整快照。每一步先生成同一边界的局部观察，再由 `SessionGroup.collect`、`WorkerPool` 和 `SharedBudget` 收集决策。所有请求结束后同步结算，成功后才发布整步。行为尚未完成时默认不唤醒，收到新消息、世界设置 `wake` 或动作失败时复查。每个决策使用短会话，跨步记忆由模拟保留，避免累积完整工具记录。
+推进给定步数并返回 `None`。同一 `run` 内跨居民、跨步复用同配置 Route 的客户端。每步先在同一边界生成局部观察，再按种子排列准入顺序。`map_bounded` 限制独立 `AgentRun` 的并发，`SharedBudget` 记录实际消耗。成功收齐决策后同步结算，全部完成才发布本步。居民使用新执行，跨步记忆只保留在模拟中。持续动作默认跳过推理，新消息、`wake` 或动作失败会触发复查。
+
+多次 `await sim.run(1)` 可以逐步检查 `sim.step`，不会隐式复制全历史。若无需干预，`await sim.run(n)` 还有跨步连接复用的好处。需要导出时再调用 `sim.snapshot()`。
 
 重复并发运行同一实例会报错。外部取消会回收在途任务，不提交未完成的世界步。已发生的推理消耗继续记入共享账户。模型拒绝、结构化输出无效、超时、工具或预算失败均保留原原因。它们不产生主动等待事件。
 

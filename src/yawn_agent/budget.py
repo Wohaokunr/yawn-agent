@@ -1,4 +1,4 @@
-"""Optional task-wide accounting for related runs on the same event loop."""
+"""Optional task-wide accounting for related runs, one active event loop at a time."""
 
 from __future__ import annotations
 
@@ -421,6 +421,9 @@ class SharedBudget(_Meter):
             self._active -= 1
             if not self._active:
                 self.elapsed += perf_counter() - self._started
+                # A contended asyncio lock retains its loop after the last waiter.
+                if self.limit.tokens is not None and not self._meter.locked():
+                    self._meter = asyncio.Lock()
 
     @property
     def remaining_calls(self) -> int | None:

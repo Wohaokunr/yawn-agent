@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yawn_agent
-from examples.investigate import OneCall, investigate
+from tests.scenarios.investigate import OneCall, investigate
 from yawn_agent import Agent, AgentRun
 
 from yawn_agent_mcp import Stdio

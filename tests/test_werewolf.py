@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from examples.werewolf import Offline, Save, Village
+from examples.werewolf import Save, Village
+from tests.scenarios.werewolf import Offline
 from yawn_agent import Message, ModelError, ModelRequest, Reply
 
 
@@ -18,8 +19,15 @@ class AuditedGame(Village):
         self.log = path.with_suffix(".jsonl")
         self.stop = stop
         resume = path.exists()
+
+        class Player(Offline):
+            async def complete(player, request):
+                reply = await super().complete(request)
+                self.audit("request", [(m.role, m.text) for m in request.messages])
+                return Reply(reply.content, tokens=3)
+
         super().__init__(
-            Offline(7),
+            Player(7),
             7,
             lambda line: self.audit("emit", line),
             save=Save(path, resume=resume),
@@ -29,11 +37,6 @@ class AuditedGame(Village):
     def audit(self, *row):
         with self.log.open("a", encoding="utf-8") as out:
             print(json.dumps(row), file=out)
-
-    async def complete(self, request):
-        reply = await super().complete(request)
-        self.audit("request", [(m.role, m.text) for m in request.messages])
-        return Reply(reply.content, tokens=3)
 
     def record(self, seat, result):
         super().record(seat, result)
@@ -402,7 +405,8 @@ asyncio.run(AuditedGame(Path(sys.argv[1]), int(sys.argv[2])).play())
         script = """
 import asyncio, os, sys
 from pathlib import Path
-from examples.werewolf import Save, Village, Offline
+from examples.werewolf import Save, Village
+from tests.scenarios.werewolf import Offline
 class Interrupt(Save):
     def write(self, account, state=None):
         super().write(account, state)

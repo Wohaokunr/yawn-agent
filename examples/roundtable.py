@@ -1,19 +1,15 @@
-"""《退潮前》三人策划会。python roundtable.py "4 防守"
+"""《退潮前》三人策划会。每轮含一次提案、两次评审和一次定稿。
 
-输入 5 看团队怎样调整排期，输入 4 探索改方向，直接回车结束。
-python roundtable.py --research 探索
-python roundtable.py --live "给一款双人合作游戏设计第一关" --once
-
-默认离线运行，只需 yawn-agent。加 --live 后可输入任意议题，需要安装
-yawn-agent-inference 并设置 YAWN_DEMO_MODEL、YAWN_DEMO_URL、YAWN_DEMO_KEY。
-URL 为兼容 Chat Completions 的接口根地址，例如 http://127.0.0.1:8000/v1。
+python examples/roundtable.py "设计一个双人合作游戏的第一关" --once
+python examples/roundtable.py --research 探索
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
 import json
-import os
-import re
+from typing import TYPE_CHECKING
 
 from yawn_agent import (
     Agent,
@@ -22,14 +18,14 @@ from yawn_agent import (
     Budget,
     Model,
     ModelError,
-    ModelRequest,
-    Reply,
     SessionGroup,
     SharedBudget,
-    ToolCall,
     WorkerPool,
     tool,
 )
+
+if TYPE_CHECKING:
+    from yawn_inference import Route
 
 ROLES = {
     "策划": "提案时描述玩家的选择。定稿时逐一回应两位评审，明确保留、舍弃和原因。",
@@ -68,7 +64,7 @@ async def discuss(team: SessionGroup[str], requirement: str) -> None:
     publish("定稿", await lead.run(prompt("定稿", **reviews)))
 
 
-async def workshop(model: Model, requirement: str, *, once: bool) -> None:
+async def workshop(model: Model | Route, requirement: str, *, once: bool) -> None:
     sessions: dict[str, AgentSession] = {}
     for name, role in ROLES.items():
         prompt = f"你是游戏{name}。{role}结合之前的讨论，用中文发言，不超过100字。"
@@ -76,19 +72,8 @@ async def workshop(model: Model, requirement: str, *, once: bool) -> None:
         sessions[name] = agent.session(scope=name)
     team = SessionGroup(sessions)
 
-    focus = "防守"
     while requirement:
-        if isinstance(model, Tabletop):
-            match = re.fullmatch(r"([1-9])(?:\s*(防守|探索|生产))?", requirement)
-            if not match:
-                print("请输入天数和方向，例如 4 探索。也可以只输入天数。")
-                if once:
-                    raise SystemExit(2)
-            else:
-                focus = match[2] or focus
-                await discuss(team, f"{match[1]} {focus}")
-        else:
-            await discuss(team, requirement)
+        await discuss(team, requirement)
         if once:
             return
         try:
@@ -97,7 +82,6 @@ async def workshop(model: Model, requirement: str, *, once: bool) -> None:
             return
 
 
-# 离线模型用这套桌游规则代替语言模型。每行依次是主玩法和两个候选配套玩法。
 PLANS = {
     "防守": ("架炮守堤", "潮汐发电", "回收弹壳"),
     "探索": ("潜入沉船", "打捞吊机", "标记退路"),
@@ -114,73 +98,9 @@ DAYS = {
     "标记退路": 1,
     "手动扳道": 1,
 }
-PLAYER = {
-    "架炮守堤": ("潮汐发电", "能不能让我在给炮台充电和给水闸供电之间做选择？"),
-    "潜入沉船": ("标记退路", "如果涨潮会淹掉来路，我能不能留下浮标，赌一把再搜一间？"),
-    "铺设矿轨": ("手动扳道", "矿车快到岔口时，能不能临时把矿石送去修堤？"),
-}
 
 
-class Tabletop:
-    """同一个 Model 接口，用可复现的报价和投票演示消息如何影响决策。"""
-
-    async def complete(self, request: ModelRequest) -> Reply:
-        note = json.loads(request.messages[-1].text)
-        step = note["阶段"]
-        if step == "提案":
-            focus = note["要求"].split()[-1]
-            return Reply(" + ".join(PLANS[focus]))
-        if step == "玩家":
-            main = note["提案"].split()[0]
-            vote, question = PLAYER[main]
-            previous = request.messages[-2]
-            if previous.role == "assistant" and vote in previous.text:
-                return Reply(f"上次我提的{vote}，这轮能排进去吗？")
-            return Reply(f"我想保留{vote}。{question}")
-        if step == "程序":
-            features = note["提案"].split(" + ")
-            estimate = "，".join(f"{name} {DAYS[name]}天" for name in features)
-            total = sum(DAYS[name] for name in features)
-            over = total - int(note["要求"].split()[0])
-            advice = f"需要砍掉 {over} 天的工作量。" if over > 0 else "排得下。"
-            return Reply(f"{estimate}，合计 {total} 天。{advice}")
-
-        # 定稿时，策划从自己的会话找回原案，只接收两份新评审。
-        main, *extras = request.messages[-2].text.split(" + ")
-        days = int(note["要求"].split()[0])
-        costs = {k: int(v) for k, v in re.findall(r"(\w+) (\d+)天", note["程序"])}
-        vote = next(name for name in extras if name in note["玩家"])
-        if costs[main] > days:
-            return Reply(f"仅做{main}就要 {costs[main]} 天。预算不足，暂不开工。")
-        chosen = [main]
-        used = costs[main]
-        for name in sorted(extras, key=lambda name: name != vote):
-            if used + costs[name] <= days:
-                chosen.append(name)
-                used += costs[name]
-        cut = "、".join(name for name in extras if name not in chosen)
-        decision = "按玩家的建议做" if vote in chosen else "工期不够，先保住核心玩法"
-        return Reply(
-            f"{decision}。{' + '.join(chosen)}，用时 {used}/{days} 天。"
-            + (f"延期做{cut}。" if cut else "")
-        )
-
-
-class Research:
-    """离线模拟研究员调工具查工期，撰稿人只能使用交接的工期。"""
-
-    async def complete(self, request: ModelRequest) -> Reply:
-        last = request.messages[-1]
-        if last.role == "tool":
-            return Reply(last.text)
-        if request.tools:
-            args = json.dumps({"feature": last.text}, ensure_ascii=False)
-            return Reply(tool_calls=(ToolCall("cost", "estimate", args),))
-        feature, days = json.loads(last.text)
-        return Reply(f"本轮优先做「{feature}」，预计占用 {days} 人天。")
-
-
-async def research(focus: str) -> None:
+async def research(model: Model | Route, focus: str) -> None:
     feature = PLANS[focus][0]
 
     @tool
@@ -188,16 +108,24 @@ async def research(focus: str) -> None:
         """检索已授权玩法的开发工期。"""
         return DAYS[feature]
 
-    agent = Agent(Research(), (estimate.restrict(feature=[feature]),))
+    agent = Agent(
+        model=model,
+        tools=[estimate.restrict(feature=[feature])],
+        instructions="调用 estimate 核实工期，只输出一个整数。",
+    )
     account = SharedBudget(Budget(rounds=3, tool_calls=1))
     lead = AgentRun(agent, shared=account)
     researcher = lead.child(agent, allowed_tools=frozenset({"estimate"}))
-    writer = lead.child(agent)
+    writer = lead.child(Agent(instructions="把给出的玩法名称和天数写成一句排期建议。"))
     pool = WorkerPool(lambda: (1, 1))
     # 负责人等待时不占工作名额。两名成员各用自己的会话。
     async with pool.slot("workshop"):
         result = await researcher.run(feature)
-    if result.reason != "stop" or result.text != str(DAYS[feature]):
+    if (
+        not result.completed
+        or result.dispatched != 1
+        or result.text.strip() != str(DAYS[feature])
+    ):
         raise ModelError("研究结果未通过核验")
     # 只传核实过的玩法和天数，不转发模型原文、历史或工具权限。
     facts = json.dumps([feature, int(result.text)], ensure_ascii=False)
@@ -212,44 +140,17 @@ async def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "requirement", nargs="?", help="离线示例为 '4 防守'，联网时可自由提问"
-    )
+    parser.add_argument("requirement", nargs="?", help="本轮需要讨论的议题")
     parser.add_argument("--once", action="store_true", help="讨论一轮后退出")
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument(
-        "--research", nargs="?", const="防守", choices=PLANS, help="演示受限检索和撰稿"
-    )
-    modes.add_argument(
-        "--live", action="store_true", help="通过 YawnInference 调用语言模型"
-    )
+    parser.add_argument("--research", choices=PLANS, help="演示受限检索和撰稿")
     args = parser.parse_args()
+    from settings import route
+
     if args.research:
-        await research(args.research)
+        await research(route, args.research)
         return
-    if not args.live:
-        print(
-            "《退潮前》离线规则演示  |  1 到 9 天 + 防守 / 探索 / 生产，单输数字只改工期。"
-        )
-        await workshop(Tabletop(), args.requirement or "4 防守", once=args.once)
-        return
-
-    try:
-        from yawn_agent_inference import InferenceModel
-        from yawn_inference import Client, Route
-
-        route = Route(
-            os.environ["YAWN_DEMO_MODEL"],
-            os.environ["YAWN_DEMO_URL"],
-            os.environ["YAWN_DEMO_KEY"],
-        )
-    except ModuleNotFoundError as error:
-        parser.error(f"缺少 {error.name}，请安装 yawn-agent-inference 及其依赖。")
-    except KeyError as error:
-        parser.error(f"请先设置环境变量 {error.args[0]}")
     topic = args.requirement or "为《退潮前》设计一个潮汐防守玩法，只有4人天。"
-    async with Client({"default": route}) as client:
-        await workshop(InferenceModel(client), topic, once=args.once)
+    await workshop(route, topic, once=args.once)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,23 @@ from unittest.mock import AsyncMock
 from yawn_agent import Agent, AgentRun, Reply, ToolCall, Wait, tool
 
 
+class ThreadLimits(unittest.TestCase):
+    def test_contended_tool_reused_on_a_new_loop(self):
+        @tool(thread_limit=1, parallel_safe=True)
+        def read(value: int):
+            return str(value)
+
+        calls = tuple(
+            ToolCall(str(i), "read", json.dumps({"value": i})) for i in range(2)
+        )
+        model = AsyncMock()
+        model.complete.side_effect = [Reply(tool_calls=calls), Reply("ok")] * 2
+        agent = Agent(model, [read])
+        for _ in range(2):
+            result = asyncio.run(agent.run("go"))
+            self.assertEqual((result.text, result.dispatched), ("ok", 2))
+
+
 class Directory(unittest.IsolatedAsyncioTestCase):
     async def test_stale_tool_selection_rejected_before_claim(self):
         @tool
@@ -148,7 +165,8 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(one.uncertain)
         self.assertEqual(effects, ["write"])
         assert definition._slots is not None
-        self.assertFalse(definition._slots.locked())
+        self.assertFalse(definition._slots._active)
+        self.assertFalse(definition._slots._waiting)
 
     async def test_heartbeat(self):
         async def probe(limit):

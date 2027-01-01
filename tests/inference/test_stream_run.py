@@ -1,10 +1,10 @@
 import unittest
 from types import SimpleNamespace
 
-from yawn_agent import Agent, AgentRun, Message, ModelRequest, SessionState, ToolCall
 from yawn_inference import Client, Delta, Endpoint, Request
 
-from yawn_agent_inference import InferenceModel, provider_reply, translate
+from yawn_agent import Agent, AgentRun, Message, ModelRequest, SessionState, ToolCall
+from yawn_agent.integrations.inference import InferenceModel, provider_reply, translate
 
 
 class Stream(Client):

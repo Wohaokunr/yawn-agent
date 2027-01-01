@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 
-from examples.team_review import SCOPE, Offline, Project, proposal
+from tests.scenarios.team_review import SCOPE, Offline, Project, proposal
 from yawn_agent import Agent, ModelError, ModelRequest, Reply, WorkerPool
 from yawn_agent.results import Results
 

@@ -88,6 +88,54 @@ class SessionRecovery(IsolatedAsyncioTestCase):
         self.assertEqual((await restored.run("again")).reason, "budget")
         self.assertEqual(model.complete.await_count, 3)
 
+    async def test_tool_registration_is_diagnosed_at_export_and_before_restore(self):
+        def save():
+            return "saved"
+
+        def review(_):
+            return Wait("confirm", "save?", "one")
+
+        model = AsyncMock()
+        model.complete.return_value = Reply(tool_calls=(ToolCall("c", "save", "{}"),))
+        original = Agent(model, [tool(save, writes=True)])
+        chat = original.session(scope="owner", review=review)
+        (pending,) = (await chat.run("write")).waiting
+        with self.assertWarnsRegex(UserWarning, "save.*version"):
+            snapshot = chat.snapshot()
+        with self.assertWarnsRegex(UserWarning, "save.*version"):
+            exported = chat.checkpoint.dumps(lambda _: True)
+        checkpoint = Checkpoint.load(exported, lambda *_: True)
+        rebuilt = Agent(model, [tool(save, writes=True)])
+        with self.assertRaisesRegex(ValueError, "save.*version"):
+            rebuilt.session(
+                scope="owner", snapshot=snapshot, checkpoint=checkpoint, review=review
+            )
+        restored = rebuilt.session(scope="owner", checkpoint=checkpoint, review=review)
+        with self.assertRaisesRegex(ValueError, "save.*version"):
+            await restored.resume({pending.id: True})
+        self.assertFalse(checkpoint._spent)
+        model.complete.assert_awaited_once()
+
+    def test_stable_versions_still_require_matching_schema_and_writes(self):
+        def save(value: str):
+            return value
+
+        def changed(value: int):
+            return value
+
+        changed.__name__ = "save"
+        model = AsyncMock()
+        snapshot = (
+            Agent(model, [tool(save, version="1")]).session(scope="owner").snapshot()
+        )
+        for modified in (
+            tool(save, version="2"),
+            tool(save, version="1", writes=True),
+            tool(changed, version="1"),
+        ):
+            with self.assertRaisesRegex(ValueError, "binding changed for 'save'"):
+                Agent(model, [modified]).session(scope="owner", snapshot=snapshot)
+
     async def test_guard_cannot_be_omitted_or_outlive_revocation(self):
         model = AsyncMock()
         model.complete.return_value = Reply("private")

@@ -1,24 +1,20 @@
 """Exercise the live game path with only the provider transport replaced."""
 
 import json
-import runpy
 import unittest
 from collections import defaultdict
-from pathlib import Path
 
-from yawn_agent import Message, ModelRequest
 from yawn_inference import Client, Completion, InferenceError, Request, Route
 
-from yawn_agent_inference import InferenceModel
+from examples.werewolf import Village
+from tests.scenarios.werewolf import Offline
+from yawn_agent import Message, ModelRequest
+from yawn_agent.integrations.inference import InferenceModel
 
 
 class WerewolfAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_match_over_one_client(self):
-        script = Path(__file__).resolve().parents[3] / "examples/werewolf.py"
-        if not script.is_file():
-            self.skipTest("The game is part of the core source distribution")
-        demo = runpy.run_path(str(script))
-        model = demo["Offline"](4)
+        model = Offline(4)
         exchanges: list[tuple[Request, str]] = []
 
         class Transport:
@@ -38,7 +34,7 @@ class WerewolfAdapterTests(unittest.IsolatedAsyncioTestCase):
             {"default": Route("m", "https://example.invalid", "k")},
             transport=Transport(),
         ) as client:
-            game = demo["Village"](InferenceModel(client), 4, lines.append, live=True)
+            game = Village(InferenceModel(client), 4, lines.append, live=True)
             wolves = set(game.living("狼人"))
             self.assertEqual(await game.play(), game.winner() or "平局")
             with self.assertRaisesRegex(InferenceError, "revoked"):

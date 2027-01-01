@@ -1,16 +1,16 @@
 # 核心 API · 定义、会话与运行
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 本页定义标准会话的创建、调用、恢复与结果访问契约。所有公开名称均从 `yawn_agent` 导入。`T` 为定义的默认输出类型，`U` 为单次运行指定的输出类型。
 
 ## Agent
 
-[源码](../../src/yawn_agent/definition.py#L34)
+[源码](../../src/yawn_agent/definition.py#L41)
 
 ```text
 Agent(
-    model: Model | None = None,
+    model: Model | Route | None = None,
     tools: Sequence[Tool] = (),
     budget: Budget = Budget(),
     instructions: str = '',
@@ -27,7 +27,7 @@ Agent(
 
 | 参数及同名属性 | 语义 |
 | --- | --- |
-| `model` | 实现异步 [Model](model.md#model) 协议。缺省继承团队模型。单独运行或创建会话时必须已配置。由应用管理连接生命周期 |
+| `model` | 传入 `yawn_inference.Route` 或异步 [Model](model.md#model) 实例。成员可继承团队或模拟的默认值。单独运行或创建会话时必须有模型。定义和会话不申请连接，Route 按任务自动绑定，外部模型由应用管理 |
 | `name` | 成员在团队内唯一的名称，不能有首尾空白。独立运行时可省略 |
 | `description` | 可公开给获准联系本成员的队友的能力说明。不会自动复制 `instructions` |
 | `tools` | 有序工具集合。未指定分组的工具默认启用，仍受会话和运行允许名单限制 |
@@ -42,10 +42,12 @@ Agent(
 ### Agent.run
 
 ```text
-async Agent.run(message: Message | str) -> AgentResult[T]
+async Agent.run(message: Message | str, *, on_text: Callable[[str], Awaitable[None]] | None = None) -> AgentResult[T]
 ```
 
 在临时状态上执行一次独立任务，不继承之前的历史。使用带写入或确认的工具时需保留 `chat = agent.session()` 并调用 `await chat.run(message)`，以便处理取消后的检查点。一次性入口遇到写工具会在执行前抛出 `ValueError`。
+
+`on_text` 是逐片段等待的异步预览回调，同样适用于 `session.turn` 和 `session.run`。结构化输出和预检禁用文字预览。回调异常原样传播，最终成功以结果和业务提交为准。每次独立运行在任务结束后关闭自建连接，历史与网络资源分开管理。
 
 ### Agent.session
 
@@ -86,7 +88,7 @@ Agent.session(
 
 ## AgentSession
 
-[源码](../../src/yawn_agent/definition.py#L221)
+[源码](../../src/yawn_agent/definition.py#L234)
 
 通过 [`agent.session(...)`](#agentsession) 创建，绑定一个定义、一份不可扩大的授权和一个 `scope`。每个用户、可见范围或独立工作流各持有自己的会话。一个会话同一时刻只允许一次执行或预留。需要改变身份时新建会话。
 
@@ -113,6 +115,7 @@ AgentSession.turn(
     *, output: Structured[U] | type[U] | None = None,
     context: Sequence[Message] = (), budget: Budget | None = None,
     allowed_tools: frozenset[str] | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> AgentRun[U]  # 未指定 output 时为 AgentRun[T]
 ```
 
@@ -126,6 +129,7 @@ async AgentSession.run(
     output: Structured[U] | type[U] | None = None,
     context: Sequence[Message] = (), budget: Budget | None = None,
     allowed_tools: frozenset[str] | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> AgentResult[U]  # 未指定 output 时为 AgentResult[T]
 ```
 
@@ -153,7 +157,7 @@ AgentSession.snapshot() -> dict[str, Any]
 
 ## SessionState
 
-[源码](../../src/yawn_agent/session.py#L30)
+[源码](../../src/yawn_agent/session.py#L31)
 
 ```text
 SessionState(
@@ -207,7 +211,7 @@ SessionState.clear() -> None
 
 ## AgentRun
 
-[源码](../../src/yawn_agent/agent.py#L55)
+[源码](../../src/yawn_agent/agent.py#L61)
 
 ```text
 AgentRun(
@@ -306,7 +310,7 @@ AgentRun.child(
 ) -> AgentRun[U]
 ```
 
-从共享账户创建空会话子运行。默认无工具。授权名称必须绑定父运行当前持有的同一工具实例。父运行关闭、无共享账户、预览、原生计划、扩大授权或持久父任务直接委派写工具都会触发 `ValueError`。恢复子运行要求原父运行仍有效。
+从共享账户创建空会话子运行。默认无工具。授权名称必须绑定父运行当前持有的同一工具实例。父运行关闭、无共享账户、预览、原生计划、扩大授权或持久父任务直接委派写工具都会触发 `ValueError`。恢复子运行要求原父运行仍有效。活跃父子共享当次的路由连接，退出前等待子任务收尾。
 
 ### AgentRun.stream
 

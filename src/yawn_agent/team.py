@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack, ExitStack, suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from inspect import iscoroutine
@@ -19,6 +19,7 @@ from .concurrency import WorkerPool, map_bounded
 from .definition import AgentSession
 from .engine import AgentResult, StopRun
 from .events import Event
+from .integrations import Models, check_model
 from .model import Message, ModelError
 from .session import Decision, withhold
 
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from .agent import AgentRun
     from .definition import Agent
     from .events import Receipt
+    from .integrations import Route
     from .model import Model
     from .tools import Structured, ToolContext
 
@@ -51,12 +53,13 @@ class Team(Generic[T]):
         members: Sequence[Agent],
         *,
         leader: Agent[T],
-        model: Model | None = None,
+        model: Model | Route | None = None,
         peers: Mapping[str, Collection[str]] | None = None,
         allowed_tools: Mapping[str, Collection[str]] | None = None,
         budget: Budget | None = None,
         pool: WorkerPool | None = None,
     ):
+        check_model(model)
         if not any(a is leader for a in members):
             raise ValueError("Include the leader in members")
         self._leader = leader.name
@@ -212,6 +215,7 @@ class SessionGroup(Generic[K]):
         *,
         timeout: float | None = None,
         deadline: float | None = None,
+        models: Models | None = None,
     ) -> dict[K, AgentResult[T]]:
         """Reserve the whole wave before admission. A parent deadline never restarts."""
         pool = self._pool
@@ -230,7 +234,7 @@ class SessionGroup(Generic[K]):
                 run = prepare(name, slot)
                 if not active(name, member):
                     return False
-                await member.submit(run, due)
+                await member.submit(run, due, active_models)
             # Cancellation may have been translated by the provider. Never begin
             # a new authorization or host transaction once the batch is stopped.
             return not aborted and (on_result is None or await member.current())
@@ -285,7 +289,8 @@ class SessionGroup(Generic[K]):
             for member in requests.values():
                 member.interrupt()
 
-        with ExitStack() as reservations:
+        async with AsyncExitStack() as reservations:
+            active_models = models or await reservations.enter_async_context(Models())
             for member in requests.values():
                 reservations.enter_context(member)
             width = pool._capacity()[0] if pool else len(requests)
@@ -476,7 +481,9 @@ class TeamSession(Generic[T]):
             )
             for target, message in prompts.items()
         }
-        results = await self._decide(requests, context.deadline)
+        results = await self._decide(
+            requests, context.deadline, models=assignment.run._models
+        )
         for target, result in results.items():
             record(target, "response", result.reason)
         for result in results.values():
@@ -496,6 +503,8 @@ class TeamSession(Generic[T]):
         requests: dict[str, Assignment],
         deadline: float | None,
         check: Callable[[AgentResult[T]], str | None] | None = None,
+        *,
+        models: Models | None = None,
     ) -> dict[str, AgentResult]:
         rejected: dict[str, str] = {}
 
@@ -525,7 +534,7 @@ class TeamSession(Generic[T]):
             return None
 
         results = await self._sessions._collect(
-            requests, prepare, approve, deadline=deadline
+            requests, prepare, approve, deadline=deadline, models=models
         )
         for name, blocker in rejected.items():
             result = results[name]

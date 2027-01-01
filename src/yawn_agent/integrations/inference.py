@@ -1,19 +1,17 @@
-"""The only package that imports both APIs."""
+"""Optional bridge between YawnAgent and YawnInference."""
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import json
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
-from yawn_agent import ModelError, Reply, ToolCall
 from yawn_inference import (
     Client,
     Completion,
     Endpoint,
     InferenceError,
     Request,
-    Route,
     assistant_payload,
     classify_llm_error,
     collect_stream,
@@ -21,10 +19,10 @@ from yawn_inference import (
     usage_tokens,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+from ..model import ModelError, Reply, ToolCall
 
-    from yawn_agent import Media, Message, ModelRequest
+if TYPE_CHECKING:
+    from ..model import Media, Message, ModelRequest
 
 
 def _media(part: Media) -> dict[str, Any]:
@@ -114,8 +112,11 @@ def replay_batch(
 
 
 def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Request:
-    limits = (request.max_output_tokens, request.remaining_tokens)
-    limit = min((n for n in limits if n is not None), default=None)
+    # Decode the offered schemas together, but never share mutable provider data.
+    specs = request.tools
+    schemas = (
+        json.loads("[" + ",".join(t._schema for t in specs) + "]") if specs else ()
+    )
     return Request(
         tuple(_message(item, include_reasoning) for item in request.messages),
         tuple(
@@ -124,12 +125,12 @@ def translate(request: ModelRequest, *, include_reasoning: bool = False) -> Requ
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters,
+                    "parameters": schema,
                 },
             }
-            for tool in request.tools
+            for tool, schema in zip(specs, schemas, strict=True)
         ),
-        limit,
+        request.max_output_tokens,
         frozenset(
             {"text", *(part.kind for msg in request.messages for part in msg.media)}
         ),
@@ -159,13 +160,13 @@ def usage_fields(usage: dict[str, int], *, attempts: int | None = None) -> Usage
     }
 
 
-def reply(value: Completion) -> Reply:
+def reply(value: Completion, *, attempts: int | None = None) -> Reply:
     return Reply(
         value.text,
         tuple(ToolCall(item.id, item.name, item.arguments) for item in value.calls),
         value.finish,
         continuation=value.continuation,
-        **usage_fields(value.usage),
+        **usage_fields(value.usage, attempts=attempts),
     )
 
 
@@ -214,7 +215,7 @@ class InferenceModel:
             else:
                 stream = self.client.stream(data, route=self.route)
                 result = await collect_stream(stream, on_text=on_text)
-            return replace(reply(result), attempts=attempts)
+            return reply(result, attempts=attempts)
         except InferenceError as exc:
             counts = usage_fields(exc.usage, attempts=attempts)
             if exc.kind in {"budget", "usage_missing"}:
@@ -240,25 +241,10 @@ class InferenceModel:
             ) from None
 
 
-@asynccontextmanager
-async def openai_model(
-    model: str,
-    *,
-    api_key: str,
-    base_url: str = "https://api.openai.com/v1",
-    api: Literal["chat", "responses"] = "chat",
-) -> AsyncIterator[InferenceModel]:
-    """Own one OpenAI-compatible connection for the enclosing block."""
-    route = Route(model, base_url, api_key, api=api)
-    async with Client({"default": route}) as client:
-        yield InferenceModel(client)
-
-
 __all__ = [
     "InferenceModel",
     "UsageFields",
     "assistant_message",
-    "openai_model",
     "provider_reply",
     "replay_batch",
     "reply",

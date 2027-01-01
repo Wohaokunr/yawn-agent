@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     from .definition import Agent
+    from .integrations import Route
     from .model import Model
     from .tools import ToolContext
 
@@ -33,7 +34,7 @@ def _grant(
 
 def resolve(
     members: Sequence[Agent],
-    model: Model | None,
+    model: Model | Route | None,
     peers: Mapping[str, Collection[str]] | None,
     allowed_tools: Mapping[str, Collection[str]] | None,
 ) -> dict[str, tuple[Agent, ToolSpec | None]]:

@@ -1,57 +1,62 @@
 # 小镇实验 · 32 名居民和一片果林
 
-[模拟 API](../api/simulation.md) · [树林规则](../../examples/forest.py) · [运行入口](../../examples/town.py) · [独立小世界与验收测试](../../tests/test_simulation.py)
-
-如果工作有负责人和交付目标，使用 [Team](../api/team.md)。如果每个参与者自行决定目标、仅能了解周边，且所有人的行动都要等到同一个时间点结算，使用 `Simulation`。该接口从本地候选 0.7.0rc8 起提供，rc7 尚不包含。
+有负责人和明确交付目标时用 [Team](../api/team.md)。每位参与者只能看到周边，所有行动要在同一时点结算时用 [Simulation](../api/simulation.md)。先体验一个居民的[采摘程序](../../examples/orchard.py)，再扩大到小镇。
 
 ## 直接运行
 
-从本仓库根目录启动 PowerShell。需要 Python 3.10 至 3.x。默认离线模型只做规则采样。核心和林地示例只用标准库。
+按[安装说明](../releases/migration-rc10.md#从-pypi-安装)安装推理扩展，设置 `OPENAI_API_KEY`。在仓库根目录执行。第一次用一个种子、一个安静的世界、一步，不启用工具。**这会向配置的服务发送私有观察并产生费用**。一轮决策可能需要纠错，单步也可能触发数十次模型调用。
 
-```powershell
-uv venv --python 3.10 .venv-town
-$python = '.\.venv-town\Scripts\python.exe'
-uv pip install --python $python .
-& $python -X utf8 examples/town.py --seeds 42 73 101 --steps 96 --out town-results
+```bash
+python -X utf8 examples/town.py --steps 1 --mode silent --seeds 42 --tokens 50000 --calls 64 --tools 0 --out town-results
 ```
 
-如果已有本地 wheel，把安装命令中的 `.` 换成本地 wheel 路径，并保留两个示例文件在同一目录。得到六份日志和一份汇总 `town-results/summary.json`。用不同的输出目录保留不同批次，同名结果会被覆盖。
+`--tokens` 和 `--steps` 要显式指定正数。`--calls` 和 `--tools` 限制整个世界的推理轮数和工具提议数。`--mode talk` 允许同地交谈，`both` 对每个种子分别跑两个世界，各有一份完整额度。每次模型调用限制 45 秒、最大输出 512 Token。共享 Token 额度会让出站推理顺序结算。已发请求用量缺失时预算账户停止推理。输入可能在响应后才能准确计量，不能保证账单硬上限。
 
-## 最短入口
+## 观察进度与保存
 
-在仓库根目录保存为 `demo.py`。已有模型时直接替换 `Offline(42)`。可向不同的 `Agent` 分别传入 `model`、`instructions`、`budget` 和只读工具 `tools`。
+在仓库根目录保存为 `demo.py`。两个居民在同一次 `run` 中复用连接，历史与观察相互隔离。只需要当前世界时使用 `sim.state`，需要全程记录时才导出 `sim.snapshot()`。
 
 ```python
 import asyncio
-from yawn_agent import Agent, Simulation
+
 from examples.forest import Forest
-from examples.town import Offline
+from examples.settings import route
+from examples.town import RULES
+from yawn_agent import Agent, Budget, Simulation
+
 
 async def main():
     sim = Simulation(
-        model=Offline(42), world=Forest(seed=42), seed=42,
-        agents=[Agent(name=f"居民{i:02d}") for i in range(32)],
+        model=route,
+        world=Forest(seed=42),
+        seed=42,
+        talk=False,
+        agents=[Agent(name=name, instructions=RULES) for name in ("小林", "小安")],
+        budget=Budget(rounds=4, tokens=8000, max_output_tokens=512),
     )
-    await sim.run(steps=96)
-    print(sim.observe("居民03"))
-    print((await sim.run(steps=4))["frames"][-1]["step"])
+    await sim.run(1)
+    print(sim.step, sim.state["people"])
+    trace = sim.snapshot()
+    print(trace["frames"][-1]["outcomes"])
+
 
 asyncio.run(main())
 ```
 
-此例会输出居民 03 的局部视野，再从原世界继续到第 100 步。配对实验使用 `examples/town.py` 里的 `town` 函数，额外向模型说明饥饿、采集、种植和建造的物理规则。
-
 ## 追踪和续跑
 
-```powershell
-& $python -X utf8 examples/town.py --replay town-results/42-talk-96.json
-& $python -X utf8 examples/town.py --replay town-results/42-talk-96.json --resident 居民03 --step 1
-& $python -X utf8 examples/town.py --replay town-results/42-talk-96.json --event build
-& $python -X utf8 examples/town.py --replay town-results/42-talk-96.json --event mail
-& $python -X utf8 examples/town.py --resume town-results/42-talk-96.json --steps 12 --out town-continued
+下面两条命令只读可信的本地存档，重做结算并核对统计，不使用凭据或模型。`--event` 可按动作、结果原因或 `mail` 筛选。`incoming` 是本步发送、下一步才看见的话。居民持续原计划时本步 `decision` 和 `observed` 为空。
+
+```bash
+python -X utf8 examples/town.py --replay town-results/42-silent-1.json --resident 居民03 --step 1
+python -X utf8 examples/town.py --replay town-results/42-silent-1.json --event build
 ```
 
-`--replay` 按原始意图重做结算并核对统计，不发起模型请求。`--event` 可按动作、结果原因或 `mail` 筛选。`incoming` 表示本步发送、下一步会看见的话。若居民持续原计划，则本步的 `decision` 和 `observed` 为空。`--resume` 先重放再进行新的决策，示例将原世界推进到 108 步。程序内也可在另一个协程中调用 `sim.pause()`，等待当前 `run` 返回，再保存 `sim.snapshot()`。
+续跑先重放，再在**原预算剩余额度**内继续决策，可能收费。保持模型、规则、提示及预算不变，改用新的输出目录。程序内可以从另一个协程调用 `sim.pause()`，等待当前 `run` 返回再保存。`stop()` 会永久停止当前实例。
+
+```bash
+python -X utf8 examples/town.py --resume town-results/42-silent-1.json --steps 1 --tokens 50000 --calls 64 --tools 0 --out town-continued
+```
 
 ## 世界怎么写
 
@@ -79,7 +84,7 @@ class Room:
 
 ## 如何解读研究日志
 
-首个问题是允许同地交谈时，果林和食物分配有什么变化。每个种子只切换 `talk`。两边初始世界、模型、物理规则、行动成本、预算与采样规则一致。两边都可以观察行为、赠送或取放物资。交谈和行动可在同一步发生，不另占时步。收到消息会触发下一次复查，因此实际模型调用量可能不同。环境、行动、语言、准入和争抢分别使用独立随机序列。
+首个问题是允许同地交谈时，果林和食物分配有什么变化。每个种子只切换 `talk`。两边初始世界、模型、物理规则、行动成本、预算与模型配置一致。两边都可以观察行为、赠送或取放物资。交谈和行动可在同一步发生，不另占时步。收到消息会触发下一次复查，因此实际模型调用量可能不同。环境、准入和争抢独立派生随机序列。外部模型的选择不由种子控制。
 
 | 指标 | 定义 |
 | --- | --- |
@@ -89,19 +94,9 @@ class Room:
 | `food_eaten` | 按人记录成功进食量，包含零次居民，不包括种植、动物取食和树被砍掉的损失 |
 | `speech`、`deliveries` | 分别统计至少送达一人的话语和收件人数。提议、接受和拒绝均为原话自报。履行要另查成功动作、物资变化与对象 |
 | `decision_failures`、`action_failures` | 前者记录拒绝、超时、格式和预算等决策失败。后者记录不合法目标、受阻或竞争落败。两者均不计入主动等待 |
-| `wakes`、`model_calls`、`attempts` | 已结算唤醒次数、实际推理轮数和提供方报告的尝试数。多轮查询、纠错和被拒绝的准入使这些数可能不同 |
-| `tokens`、`reported_tokens`、`unsettled_rounds` | 未知总量为 null，已报告下界单列。取消等造成的已计量未结算推理轮单列。离线模型没有计费 token |
+| `wakes`、`model_calls`、`attempts` | 已结算唤醒次数、实际推理轮数和传输前记录的尝试数。多轮查询、纠错和被拒绝的准入使这些数可能不同 |
+| `tokens`、`reported_tokens`、`unsettled_rounds` | 未知总量为 null，已报告下界单列。取消等造成的已计量未结算推理轮单列 |
 
 `settings` 保留模型名、规则说明、提示版本、参数和预算。`initial` 可核查所有居民的起点。审查某项约定时，先找发起者的 `decisions` 和各收件人的 `mail`，再核对日后对应人物在相应地点的 `outcomes` 和相邻帧库存。保留未履行、改口和反例。没有证据时不判定制度形成。
 
-离线采样器从局部可选动作中抽取，饥饿时提高进食、取物和采摘的权重，另用独立序列选择是否说出当下计划。它不会理解话语或预定参与者的职业和故事。对照差异可由唤醒时机引起。这些数据只检验实验管线，不能回答真实模型是否会合作。
-
-## 显式启用真实模型
-
-另行安装 `yawn-agent-inference 0.7.0rc4`、`yawn-inference 0.1.15` 和它们的依赖。准备环境变量 `YAWN_TOWN_KEY`，以下命令才会访问外部模型，可能产生费用。请仅使用可交给该服务的合成世界。
-
-```powershell
-& $python -X utf8 examples/town.py --online MODEL_ID --tokens 50000 --calls 64 --tools 0 --steps 2 --seeds 42 --out town-online
-```
-
-上限对每个世界分别生效，一个种子创建两个世界。模型请求限制为 45 秒，单次最多输出 512 tokens。总量依据服务实际报告，输入消耗可能在响应后才得知，不能保证精确的费用硬上限。未报告用量时有限额度账户不能继续推理。相同种子不能保证在线选择一致。复现已有路径使用 `--replay`。
+[本地采样器](../../tests/scenarios/town.py)只供[受控回归](../../tests/test_scenarios.py)使用。它能检验结算与记录能否复现，无法说明在线模型是否会合作。相同种子也不保证真实模型做出相同决定。要重建已有路径，请使用 `--replay`。

@@ -1,6 +1,6 @@
 # 原生宿主接入与扩展接口
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 原生计划适用于已有消息类型、工具协议、业务审批或交付事务的宿主。仅替换推理客户端时实现 [Model](model.md#model) 即可。需要由框架管理历史与检查点时使用标准会话。
 
@@ -56,7 +56,7 @@ RunPlan(
 
 ### 推理适配器
 
-配套的 `yawn-agent-inference` 通过 `InferenceModel` 适配标准请求或原生 `yawn_inference.Request`。原生请求由宿主构建时需显式传递以下信息。
+可选的 `yawn_agent.integrations.inference` 通过 `InferenceModel` 适配标准请求或原生 `yawn_inference.Request`。原生请求由宿主构建时需显式传递以下信息。
 
 | 原生请求字段 | 来源 |
 | --- | --- |
@@ -66,13 +66,13 @@ RunPlan(
 | `input_reserve` | 宿主可可靠估算的输入成本 |
 | 工具目录及消息 | 当前授权和轮次控制下的原生视图 |
 
-配套 `replay_batch` 校验提案和结果数量后追加助手与工具消息。宿主使用 `compact_tools` 压缩历史时传入 `on_compact=step.forget_reads`，使受影响的读记录失效。接口定义见[适配器源码](../../integrations/yawn-agent-inference/src/yawn_agent_inference/__init__.py)。
+配套 `replay_batch` 校验提案和结果数量后追加助手与工具消息。宿主使用 `compact_tools` 压缩历史时传入 `on_compact=step.forget_reads`，使受影响的读记录失效。接口定义见[适配器源码](../../src/yawn_agent/integrations/inference.py)。
 
 ## 参数解析与规范化
 
 ## unique_json_fields
 
-[源码](../../src/yawn_agent/tools.py#L312)
+[源码](../../src/yawn_agent/tools.py#L320)
 
 ```text
 unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]
@@ -82,7 +82,7 @@ unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 ## parse_arguments
 
-[源码](../../src/yawn_agent/tools.py#L328)
+[源码](../../src/yawn_agent/tools.py#L336)
 
 ```text
 parse_arguments(raw: str) -> dict[str, object]
@@ -92,7 +92,7 @@ parse_arguments(raw: str) -> dict[str, object]
 
 ## decode_arguments
 
-[源码](../../src/yawn_agent/tools.py#L413)
+[源码](../../src/yawn_agent/tools.py#L421)
 
 ```text
 decode_arguments(raw: str) -> dict[str, object] | None
@@ -121,4 +121,4 @@ normalize_arguments(
 
 ## 验证依据
 
-[原生计划测试](../../tests/test_plans.py) · [适配器说明](../../integrations/yawn-agent-inference/README.md) · [原生窗口与工具压缩](context.md)
+[原生计划测试](../../tests/test_plans.py) · [适配器说明](inference.md) · [原生窗口与工具压缩](context.md)

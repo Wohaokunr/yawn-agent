@@ -1,7 +1,7 @@
 """Run offline A/B/D cases using unittest. No bot or provider packages required.
 
-python -I examples/evaluate.py --case A --case D_correct --output run.json
-python -I examples/evaluate.py --failed run.json
+python -I tests/scenarios/evaluate.py --case A --case D_correct --output run.json
+python -I tests/scenarios/evaluate.py --failed run.json
 """
 
 import argparse
@@ -15,14 +15,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-# With -I, load only the examples and test fixtures next to this file. The
+# With -I, load only the test fixtures next to this file. The
 # library itself must still be importable from the installed environment.
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from examples.investigate import SIZE, investigate
-from examples.organize import APPROVED, NAMES, fixture
-from examples.team_review import SCOPE, Project
+from tests.scenarios.investigate import SIZE, investigate
+from tests.scenarios.organize import APPROVED, NAMES, fixture
+from tests.scenarios.team_review import SCOPE, Project
 from tests.test_organize import child
 from tests.test_team_review import Probe
 from yawn_agent import ModelError, Reply, WorkerPool

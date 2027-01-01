@@ -1,6 +1,6 @@
 """Offline file organizer. The host owns the workspace, durable claims and delivery.
 
-Run with python -I examples/organize.py after installation. See test_organize.py for
+Run with python -I tests/scenarios/organize.py after installation. See test_organize.py for
 the process-crash driver. Use only the private synthetic directory made by fixture().
 """
 

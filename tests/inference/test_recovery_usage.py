@@ -2,6 +2,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from yawn_inference import (
+    Client,
+    Completion,
+    Endpoint,
+    InferenceError,
+    Invocation,
+    Request,
+    Route,
+)
+
 from yawn_agent import (
     Agent,
     AgentRun,
@@ -13,17 +23,7 @@ from yawn_agent import (
     SharedBudget,
     tool,
 )
-from yawn_inference import (
-    Client,
-    Completion,
-    Endpoint,
-    InferenceError,
-    Invocation,
-    Request,
-    Route,
-)
-
-from yawn_agent_inference import InferenceModel
+from yawn_agent.integrations.inference import InferenceModel
 
 
 class RecoveryUsageTests(unittest.IsolatedAsyncioTestCase):

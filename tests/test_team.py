@@ -637,7 +637,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
             effects.append("write")
             return "private receipt"
 
-        agent = Agent(ReadModel(), [tool(read, writes=True)])
+        agent = Agent(ReadModel(), [tool(read, writes=True, version="1")])
         session = agent.session(scope="a")
         team = SessionGroup({"a": session})
 

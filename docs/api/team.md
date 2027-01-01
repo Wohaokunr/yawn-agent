@@ -1,6 +1,6 @@
 # 团队协作、并发与任务调度
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 | 谁决定下一项工作 | 使用方式 | 调用方保留什么 |
 | --- | --- | --- |
@@ -11,13 +11,13 @@
 
 ## Team
 
-[源码](../../src/yawn_agent/team.py#L46) · [成员与授权](../../src/yawn_agent/collaboration.py#L34)
+[源码](../../src/yawn_agent/team.py#L48) · [成员与授权](../../src/yawn_agent/collaboration.py#L35)
 
 ```text
 Team(
     members: Sequence[Agent], *,
     leader: Agent[T],
-    model: Model | None = None,
+    model: Model | Route | None = None,
     peers: Mapping[str, Collection[str]] | None = None,
     allowed_tools: Mapping[str, Collection[str]] | None = None,
     budget: Budget | None = None,
@@ -73,11 +73,11 @@ async Team.run(
 Team.session() -> TeamSession[T]
 ```
 
-为每位成员创建独立会话。借用的模型客户端、工具及其闭包仍由宿主管理。涉及外部私有数据时，由宿主隔离各身份可访问的资料并在真实操作前复核权限。
+为每位成员创建独立会话。`Team.run`、`TeamSession.run` 及嵌套委派在一次任务内共享同配置 Route 的连接。成员自带的模型优先。借用的模型客户端、工具及其闭包仍由宿主管理。涉及外部私有数据时，由宿主隔离各身份可访问的资料并在真实操作前复核权限。
 
 ## TeamSession
 
-[源码](../../src/yawn_agent/team.py#L352)
+[源码](../../src/yawn_agent/team.py#L357)
 
 ```text
 TeamSession(team: Team[T])
@@ -136,7 +136,7 @@ async TeamSession.run(
 
 ## SessionGroup
 
-[源码](../../src/yawn_agent/team.py#L84)
+[源码](../../src/yawn_agent/team.py#L87)
 
 ```text
 SessionGroup(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = None)
@@ -144,7 +144,7 @@ SessionGroup(sessions: Mapping[K, AgentSession], *, pool: WorkerPool | None = No
 
 ### 显式会话映射
 
-`SessionGroup[K]` 接收宿主已经创建的会话。`K` 是可哈希的席位键。`group[key]` 返回对应会话，`iter(group)` 按当前映射顺序遍历键。组内保留会话本身的授权、历史与账本。共享计量时，应将同一个 `SharedBudget` 实例传给各会话。
+`SessionGroup[K]` 接收宿主已经创建的会话。`K` 是可哈希的席位键。`group[key]` 返回对应会话，`iter(group)` 按当前映射顺序遍历键。组内保留会话本身的授权、历史与账本。同一批 `collect` 只复用配置相同的连接资源，批次结束时自动关闭自建客户端。共享计量时，应将同一个 `SharedBudget` 实例传给各会话。
 
 ```python
 from yawn_agent import SessionGroup
@@ -322,7 +322,7 @@ async cancel_and_join(
 
 ## run_blocking
 
-[源码](../../src/yawn_agent/tools.py#L154)
+[源码](../../src/yawn_agent/tools.py#L159)
 
 ```text
 async run_blocking(function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T

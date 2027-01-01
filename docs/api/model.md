@@ -1,6 +1,6 @@
 # 模型协议与结构化输出
 
-[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc9
+[项目文档](../README.md) / [API 参考](README.md) / YawnAgent 0.7.0rc10
 
 本规范定义核心与模型实现之间的消息格式、工具提案、用量上报及结构化结果校验。核心包不依赖供应商 SDK。
 
@@ -118,7 +118,7 @@ Reply(
 
 `content` 保存完整正文，`tool_calls` 保存有序提案，`continuation` 用于当前协议回放。`tokens`、`input_tokens`、`output_tokens` 和 `attempts` 分别为本次端口调用的总量、输入量、输出量和传输尝试次数，含实际发生的重试。缺失计量保留 `None`。仅关键字参数 `reported_tokens` 用于总量缺失时的已报告部分。整轮完整时只结算 `tokens`，不会叠加下界。只接受非负整数作为有效计量。
 
-适配器 0.7.0rc4 使用 yawn-inference 0.1.15。明确未发送的路由失败可计零，已发送但未获报告的尝试保留未知量。总量限额下不得以缺报为零重试。无总量限额时若服务明确拒绝协议选项，回退会记录尝试次数，拒绝请求是否收费须核对供应商账单。详见[适配契约](../../integrations/yawn-agent-inference/README.md)。
+官方集成使用 `yawn-inference>=0.1.16rc1,<0.2`。明确未发送的路由失败可计零，已发送但未获报告的尝试保留未知量。总量限额下不得以缺报为零重试。无总量限额时若服务明确拒绝协议选项，回退会记录尝试次数，拒绝请求是否收费须核对供应商账单。详见[适配契约](inference.md)。
 
 | `finish` 与内容 | 执行行为 |
 | --- | --- |
@@ -147,7 +147,7 @@ ModelError(
 
 ## Structured
 
-[源码](../../src/yawn_agent/tools.py#L359)
+[源码](../../src/yawn_agent/tools.py#L367)
 
 ```text
 Structured(
@@ -209,4 +209,4 @@ ArgumentError(
 
 ## 实现与验证
 
-[类型绑定](../../src/yawn_agent/typed.py) · [模式校验](../../src/yawn_agent/schema.py) · [输出纠错](../../tests/test_output.py) · [静态类型用例](../../tests/typing_output.py) · [推理适配器](../../integrations/yawn-agent-inference/README.md)
+[类型绑定](../../src/yawn_agent/typed.py) · [模式校验](../../src/yawn_agent/schema.py) · [输出纠错](../../tests/test_output.py) · [静态类型用例](../../tests/typing_output.py) · [推理适配器](inference.md)

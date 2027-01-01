@@ -276,7 +276,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             Reply("done", tokens=2),
         )
         agent = Agent(
-            model, (tool(write, writes=True),), Budget(rounds=2, tokens=6, tool_calls=4)
+            model,
+            (tool(write, writes=True, version="1"),),
+            Budget(rounds=2, tokens=6, tool_calls=4),
         )
         session = SessionState()
 
@@ -488,7 +490,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
             calls = (ToolCall("1", "save", "{}"), ToolCall("2", "read", "{}"))
             model = Model(Reply(tool_calls=calls, continuation=object()), Reply("ok"))
-            agent = Agent(model, [tool(save, writes=True), tool(read)])
+            agent = Agent(
+                model, [tool(save, writes=True, version="1"), tool(read, version="1")]
+            )
             session = agent.session(persist=saved.append if durable else None)
             result = await session.run("go")
             self.assertEqual(result.reason, "unknown")
@@ -694,7 +698,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             Reply(tool_calls=(ToolCall("again", "save", '{ "n": 1 }'),)),
             Reply("done"),
         )
-        agent = Agent(model, (tool(save, writes=True),))
+        agent = Agent(model, (tool(save, writes=True, version="1"),))
         run = AgentRun(agent, review=review)
         (request,) = (await run.run("save")).waiting
         assert run.session.checkpoint is not None

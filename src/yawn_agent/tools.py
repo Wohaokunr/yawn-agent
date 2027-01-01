@@ -24,6 +24,7 @@ from typing import (
 )
 from uuid import uuid4
 
+from .concurrency import WorkerPool
 from .model import ToolSpec
 from .schema import ArgumentError, check_definition, validate
 from .typed import binding, default, encode
@@ -77,7 +78,7 @@ class Tool:
     confirm: Callable[[Invocation], Wait] | None = field(
         default=None, kw_only=True, repr=False
     )
-    _slots: asyncio.Semaphore | None = field(
+    _slots: WorkerPool | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
     context: str = field(default="", kw_only=True, repr=False)
@@ -105,7 +106,11 @@ class Tool:
                 self.spec._schema,
             )
         )
-        object.__setattr__(self, "binding", sha256(binding.encode()).hexdigest())
+        digest = sha256(binding.encode()).hexdigest()
+        # A data-only checkpoint needs to distinguish an ephemeral registration.
+        object.__setattr__(
+            self, "binding", digest if self.version else "local:" + digest
+        )
         parameters = {"type": "object", **self.spec.parameters}
         check_definition(parameters, root=True)
         if self.context and (
@@ -291,7 +296,10 @@ def tool(
         parallel_safe=parallel_safe,
         discoverable=discoverable,
         confirm=confirm,
-        _slots=asyncio.Semaphore(thread_limit) if thread_limit else None,
+        # Only active waiters belong to an event loop, never the reusable tool.
+        _slots=WorkerPool(lambda: (thread_limit, thread_limit))
+        if thread_limit
+        else None,
         context=context,
     )
 
