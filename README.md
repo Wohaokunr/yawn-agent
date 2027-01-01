@@ -2,11 +2,11 @@
 
 Python 3.10+ 的异步智能体开发库。核心只依赖标准库。模型、业务授权、持久化和最终交付由应用提供。
 
-**本地候选 0.7.0rc9** · [安装与指南](docs/guide/README.md) · [API](docs/api/README.md) · [从 rc7 或 rc8 迁移](docs/releases/0.7.0rc9/migration.md) · [English integration notes](docs/guide/advanced.md)
+**[预发布版 0.7.0rc9](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc9)** · [安装与指南](docs/guide/README.md) · [API](docs/api/README.md) · [从 rc7 或 rc8 迁移](docs/releases/0.7.0rc9/migration.md) · [English integration notes](docs/guide/advanced.md)
 
 ## 第一次问答
 
-在源码根目录用 `uv pip install .` 安装到当前虚拟环境。下面的程序离线运行。换成自己的模型时，实现同一个 [Model.complete](docs/api/model.md#modelcomplete) 协议。
+用 `python -m pip install yawn-agent==0.7.0rc9` 安装到当前虚拟环境。下面的程序离线运行。换成自己的模型时，实现同一个 [Model.complete](docs/api/model.md#modelcomplete) 协议。
 
 ```python
 import asyncio

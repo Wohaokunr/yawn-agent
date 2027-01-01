@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [变更日志](../../CHANGELOG.md)
 
-从 rc7 或 rc8 升级，先看[本地候选迁移](0.7.0rc9/migration.md)。[早期团队接口](team-migration.md)对应 rc5 至 rc7。当前规范见[系统架构](../architecture/overview.md)和 [API 参考](../api/README.md)。以下记录按对应候选版本归档。历史代码位置对应报告撰写时的源码，跨仓库证据链接需要原关联项目或本地构建目录。
+从 rc7 或 rc8 升级，先看[rc9 迁移指南](0.7.0rc9/migration.md)。[早期团队接口](team-migration.md)对应 rc5 至 rc7。当前规范见[系统架构](../architecture/overview.md)和 [API 参考](../api/README.md)。以下记录按对应候选版本归档。历史代码位置对应报告撰写时的源码，跨仓库证据链接需要原关联项目或本地构建目录。
 
 | 版本 | 架构记录 | API 与迁移 | 团队协作 | 验收 |
 | --- | --- | --- | --- | --- |

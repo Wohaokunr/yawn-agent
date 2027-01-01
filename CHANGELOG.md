@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0rc9 · 本地候选
+## [0.7.0rc9](https://github.com/Wohaokunr/yawn-agent/releases/tag/v0.7.0rc9) · 预发布版
 
 - `WorkerPool.map` 处理有序并发，`SessionGroup` 收集已有会话的决定，`Team` 描述有负责人的协作。通信范围和工具上限跟随团队，允许同一份定义在不同团队隔离使用。
 - `agent.session()` 返回已绑定的会话。直接管理历史的宿主使用 `SessionState`。任务身份在领取时确立，恢复、撤权和对账以后可读取 `recovery`。见[迁移示例](docs/releases/0.7.0rc9/migration.md)。

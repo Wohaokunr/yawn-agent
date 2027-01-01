@@ -2,7 +2,7 @@
 
 [项目文档](../README.md) · [系统架构](../architecture/overview.md) · [API 参考](../api/README.md)
 
-本文对应本地候选 `0.7.0rc9`。从 rc7 或 rc8 升级先看[接口迁移](../releases/0.7.0rc9/migration.md)。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
+本文对应预发布版 `0.7.0rc9`。从 rc7 或 rc8 升级先看[接口迁移](../releases/0.7.0rc9/migration.md)。支持 Python 3.10 及以上的 Python 3 版本。核心包只依赖 Python 标准库。模型由应用提供，可以先用几行 Python 模拟模型，等工具和业务流程跑通后再接入推理服务。
 
 **第一次用**，从[安装](#安装)和[第一次对话](#第一次对话)开始。独立的多份输入看[独立并发](#独立并发)，已有会话需要接纳决定看[多成员协作](#多成员协作)，负责人自主委派看[第一支团队](#第一支团队)。只有[接入模型服务](#接入模型服务)会访问配置的服务，其余示例都能离线运行。
 
@@ -21,16 +21,16 @@
 | 沿用已有消息格式和工具协议 | [接入已有应用](#接入已有应用) |
 | 判断任务能不能重试 | [排查未完成的任务](#排查未完成的任务) |
 
-要运行没有负责人和共同目标的持续世界，请使用[小镇实验](town.md)所需的本地候选版。
+要运行没有负责人和共同目标的持续世界，请参考[小镇实验](town.md)。
 
 ## 安装
 
-从当前源码仓库根目录打开 PowerShell，用 `uv` 创建独立环境。下面的命令只安装核心库。示例默认离线，构建工具未缓存时安装过程可能需要联网。
+打开 PowerShell，用 `uv` 创建独立环境。下面的命令只安装核心库。安装需要联网，示例默认离线运行。
 
 ```powershell
 uv venv --python 3.10 .venv-guide
 $python = '.\.venv-guide\Scripts\python.exe'
-uv pip install --python $python .
+uv pip install --python $python yawn-agent==0.7.0rc9
 & $python -I -c "import yawn_agent as y; print(y.__file__, y.Agent.run)"
 ```
 
